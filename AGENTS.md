@@ -1,5 +1,19 @@
 # GridTwin Project Conventions
 
+## Agent workflow
+
+- At the end of each user-requested task, commit the changes made for that task. During longer tasks, create additional commits at meaningful checkpoints of your choosing.
+- Before staging or committing in a shared worktree, inspect `git status` and stage only files you changed for the current task. Never include another agent's or the user's changes, and do not amend or rewrite existing commits unless explicitly requested.
+- Use `python3`; do not assume a `python` executable exists. Create and use the project virtual environment with `python3 -m venv .venv`, `.venv/bin/python`, and `.venv/bin/pip`. Do not install project packages into the externally managed system Python.
+- After a mistake reveals a durable repository or environment pitfall, add a concise lesson and its prevention to the Lessons learned section below. Check existing lessons before repeating a potentially affected workflow; omit transient failures and sensitive information.
+
+## Lessons learned
+
+- This environment may not provide a `python` command, and system Python may reject global pip installs under PEP 668. Use `.venv` and its explicit executable paths.
+- This repository uses a `src/` layout. Install it editable (`.venv/bin/pip install -e '.[dev]'`) before running package-importing tests.
+- Anchor generated-output ignore patterns at the repository root (for example, `/results/`) so they do not hide the source package `src/gridtwin/results/`.
+- In a shared worktree, concurrent files can be untracked and concurrent edits can exist in files touched by this task. Review status and stage explicit owned paths only.
+
 ## Architecture
 
 - Keep the package boundaries in `src/gridtwin/`: component models, simulation, energy management, optimization, algorithms, network models, experiments, evaluation, statistics, and results.
