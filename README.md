@@ -48,3 +48,14 @@ The benchmark supplies `max_i_ka = 99999` for its lines, so its reported loading
 ## Configuration and checks
 
 See `examples/standalone.yaml`. Validate configuration with `gridtwin validate-config PATH`. Run the initial tests with `python -m pytest`.
+
+## Population-based optimization
+
+GridTwin exposes `ParticleSwarmOptimizer`, `GeneticAlgorithm`, `GreyWolfOptimizer`, and `FireflyAlgorithm` through the common `Optimizer.optimize(problem, random_seed)` interface. The optimizers accept `population_size`, `iterations`, and algorithm-specific parameters. They receive only `OptimizationProblem`; they do not import or mutate EMS or simulator state. Uniform initialization and all moves respect problem bounds. Candidates are ranked by feasibility, positive constraint violation, and then objective values.
+
+- **PSO:** $v_i^{t+1}=w v_i^t+c_1 r_1(p_i-x_i^t)+c_2 r_2(g-x_i^t)$ and $x_i^{t+1}=x_i^t+v_i^{t+1}$. Parameters are `inertia`, `cognitive`, `social`, and optional `velocity_clamp`.
+- **GA:** tournament selection, simulated-binary crossover $c_1=(p_a+p_b-\beta(p_b-p_a))/2$ and $c_2=(p_a+p_b+\beta(p_b-p_a))/2$, and bounded polynomial mutation. Parameters are `crossover_probability`, `mutation_probability`, `tournament_size`, `eta_c`, `eta_m`, and `elitism`.
+- **GWO:** $a=2(1-t/T)$, $A=2a r_1-a$, $C=2r_2$, $X_1=X_\alpha-A|C X_\alpha-X|$, with the same equations for beta and delta, and $X(t+1)=(X_1+X_2+X_3)/3$.
+- **FA:** $\beta=\beta_0e^{-\gamma r^2}$ and $x_i=x_i+\beta(x_j-x_i)+\alpha\epsilon$, where $\epsilon$ is uniform on $[-0.5,0.5]$. Parameters are `beta0`, `gamma`, `alpha`, and `alpha_decay`.
+
+Each run uses `numpy.random.Generator` seeded by `random_seed`, records initial and per-generation population summaries, tracks the ranked best candidate in the returned convergence history, and reports evaluation count and wall-clock execution time. Convergence entries do not include a distinct wall-clock target; `runtime_seconds` is measured once after the population search completes. Multiobjective problems use deterministic lexicographic objective ordering after feasibility and constraint violation. For infeasible populations, the lower sum of positive constraint violations ranks first.
