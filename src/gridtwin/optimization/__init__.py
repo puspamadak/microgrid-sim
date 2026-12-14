@@ -1,0 +1,1 @@
+"""Algorithm-independent optimization contracts."""

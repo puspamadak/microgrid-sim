@@ -1,0 +1,4 @@
+environment: ieee33
+duration_hours: 24
+timestep_minutes: 60
+random_seed: 1729
