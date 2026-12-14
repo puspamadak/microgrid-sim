@@ -12,6 +12,7 @@ dependencies = [
     "numpy>=2.0",
     "scipy>=1.13",
     "pandas>=2.2",
+    "pyarrow>=17",
     "pandapower>=2.14",
     "pyomo>=6.8",
     "highspy>=1.7",
