@@ -1,0 +1,25 @@
+# Example three-snapshot scenario layered over the unchanged case33bw network.
+min_voltage_pu: 0.95
+max_voltage_pu: 1.05
+max_line_loading_pct: 100.0
+# Scenario overlay on line 0 to demonstrate thermal-limit reporting.
+line_ratings_ka: [[1, 0.20]]
+load_scale: [0.8, 1.0, 1.15]
+timestep_hours: 1.0
+algorithm: nr
+max_iterations: 20
+tolerance_mva: 0.00000001
+pv:
+  - bus: 18
+    generation_kw: [0.0, 450.0, 0.0]
+wind:
+  - bus: 25
+    generation_kw: [120.0, 120.0, 100.0]
+batteries:
+  - bus: 30
+    injection_kw: [0.0, 150.0, -150.0]
+    capacity_kwh: 500.0
+    initial_soc: 0.5
+statcoms:
+  - bus: 18
+    q_injection_kvar: [0.0, 80.0, 40.0]

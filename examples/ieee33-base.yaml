@@ -1,0 +1,13 @@
+# Unmodified pandapower case33bw reference run.
+min_voltage_pu: 0.90
+max_voltage_pu: 1.10
+max_line_loading_pct: 100.0
+load_scale: [1.0]
+timestep_hours: 1.0
+algorithm: nr
+max_iterations: 20
+tolerance_mva: 0.00000001
+pv: []
+wind: []
+batteries: []
+statcoms: []
