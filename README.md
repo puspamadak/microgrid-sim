@@ -7,16 +7,18 @@ GridTwin is a Python research framework for renewable microgrid energy managemen
 Requires Python 3.12 or newer.
 
 ```bash
-python -m pip install -e ".[dev]"
-gridtwin --help
-gridtwin validate-config examples/standalone.yaml
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+source .venv/bin/activate
+.venv/bin/gridtwin --help
+.venv/bin/gridtwin validate-config examples/standalone.yaml
 ```
 
 The installation declares NumPy, SciPy, Pandas, pandapower, Pyomo, HiGHS, pymoo, Matplotlib, Pydantic, PyYAML, and pytest (development extra). Solver/network backends are intentionally not imported by the interface or CLI path.
 
 ## Initial scope
 
-The package separates component data, energy management, optimization, network simulation, experiments, statistics, and results. The standalone energy-balance simulator remains an interface contract; the IEEE 33-bus module performs steady-state AC power flow.
+The package separates component data, energy management, optimization, network simulation, experiments, statistics, and results. The time-series energy-balance simulator applies rule-based or optimizer-produced dispatch. The IEEE 33-bus module performs steady-state AC power flow independently at each requested interval.
 
 ## Model conventions
 
@@ -45,9 +47,59 @@ The base reference below was reproduced with pandapower 3.5.6, the standard `cas
 
 The benchmark supplies `max_i_ka = 99999` for its lines, so its reported loading percentages are not meaningful thermal ratings. The base file preserves those values. A study may provide `line_ratings_ka` overrides in YAML; these are applied only to the fresh simulation copy, never written back to `case33bw`. The modified example intentionally assigns line 1 a 0.20 kA rating to exercise thermal-overload reporting. Voltage and thermal violations are returned in each snapshot; a nonconvergent snapshot raises `PowerFlowConvergenceError` with its step index. Battery profiles here are AC power setpoints: storage SOC is not advanced between snapshots, and no energy-balance or transient model is implied.
 
-## Configuration and checks
+## CLI Simulation Workflow
 
-See `examples/standalone.yaml`. Validate configuration with `gridtwin validate-config PATH`. Run the initial tests with `python -m pytest`.
+The one-hour smoke case uses the existing pandapower IEEE 33-bus model, deterministic synthetic load/PV/wind profiles, configurable DERs, a battery, rule-based EMS, and five-minute steps:
+
+```bash
+gridtwin network list
+gridtwin network validate --case ieee33
+gridtwin scenario list
+gridtwin validate-config examples/ieee33-smoke.yaml
+gridtwin simulate --config examples/ieee33-smoke.yaml
+gridtwin visualize --run latest
+gridtwin results summary --run latest
+```
+
+Simulation durations accept values such as `30m`, `1h`, `6h`, and `24h`; time steps accept `5m` or `1h`. CLI overrides are available for the network, duration, time step, EMS, optimizer, seed, and output root. An optimization run requires a configured battery and both `--ems optimization` and an algorithm, for example:
+
+```bash
+gridtwin simulate --config examples/ieee33-smoke.yaml --duration 1h --timestep 5m --ems optimization --algorithm pso --seed 1729
+```
+
+The CLI optimizers reuse GridTwin's existing PSO, GA, GWO, FA, and experimental SMO-FA implementations. Their current run defaults are a population of 12 and 10 iterations. Infeasible optimizer dispatches are retained and reported; they are not silently replaced with a feasible result.
+
+Every simulation creates a unique directory under `results/` (or the configured output directory), for example:
+
+```text
+results/<run-id>/
+	configuration.json
+	metadata.json
+	timeseries.csv
+	bus_voltages.csv
+	line_loadings.csv
+	power_flow.csv
+	summary.json
+	execution.log
+	plots/
+		power_balance.png
+		battery_soc.png
+		bus_voltage_profiles.png
+		bus_voltage_heatmap.png
+		network_losses.png
+		maximum_line_loading.png
+		curtailment_unserved.png
+```
+
+`visualize` reads the saved CSV and JSON files only; it does not rerun the model. Failed AC intervals remain in `power_flow.csv` and the summary, while their missing values appear as gaps in plots. Metadata includes schema version `gridtwin.simulation.v1`, resolved configuration, seed, EMS/optimizer parameters, execution timing, and model scope.
+
+Successful AC power-flow convergence is reported separately from voltage and thermal constraint feasibility. The IEEE 33-bus network is used for independent steady-state AC snapshots only; this workflow does not claim transient stability or electromagnetic transient simulation.
+
+Run checks with:
+
+```bash
+.venv/bin/python -m pytest
+```
 
 ## Population-based optimization
 
