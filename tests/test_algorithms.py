@@ -6,16 +6,23 @@ import numpy as np
 import pytest
 
 from gridtwin.algorithms import (
+    ExperimentalSMOFA,
     FireflyAlgorithm,
     GeneticAlgorithm,
     GreyWolfOptimizer,
+    NSGAII,
     ParticleSwarmOptimizer,
 )
 from gridtwin.algorithms.fa import firefly_update
 from gridtwin.algorithms.ga import polynomial_mutation, sbx_crossover
 from gridtwin.algorithms.gwo import gwo_leader_position
 from gridtwin.algorithms.pso import update_pso_velocity
-from gridtwin.energy_management.optimization import EMSOptimizationInputs, EMSOptimizationProblem
+from gridtwin.energy_management.optimization import (
+    EMSNetworkMetrics,
+    EMSOptimizationInputs,
+    EMSOptimizationProblem,
+    MultiObjectiveEMSOptimizationProblem,
+)
 from gridtwin.components.models import BatterySpec
 from gridtwin.optimization.framework import (
     DecisionVariable,
@@ -60,6 +67,7 @@ def optimizers() -> tuple[object, ...]:
         GeneticAlgorithm(population_size=24, iterations=40),
         GreyWolfOptimizer(population_size=24, iterations=40),
         FireflyAlgorithm(population_size=24, iterations=40),
+        ExperimentalSMOFA(population_size=24, iterations=40, group_count=4),
     )
 
 
@@ -155,6 +163,7 @@ def ems_problem() -> EMSOptimizationProblem:
     GeneticAlgorithm(24, 40),
     GreyWolfOptimizer(24, 40),
     FireflyAlgorithm(24, 40),
+    ExperimentalSMOFA(24, 40, group_count=4),
 ))
 def test_all_algorithms_optimize_same_ems_problem(optimizer: object) -> None:
     problem = ems_problem()
@@ -170,3 +179,48 @@ def test_all_algorithms_optimize_same_ems_problem(optimizer: object) -> None:
         for candidate in first.candidates
         for i in range(problem.dimension)
     )
+
+
+def test_nsga2_is_reproducible_on_zdt1_and_records_generations() -> None:
+    problem = VectorOptimizationProblem(
+        variables=(DecisionVariable("x0", 0.0, 1.0), DecisionVariable("x1", 0.0, 1.0)),
+        objectives=(
+            FunctionalObjective("f1", lambda decision: decision[0]),
+            FunctionalObjective(
+                "f2",
+                lambda decision: (1.0 + 9.0 * decision[1])
+                * (1.0 - math.sqrt(decision[0] / (1.0 + 9.0 * decision[1]))),
+            ),
+        ),
+    )
+    optimizer = NSGAII(population_size=32, generations=12, reference_point=(1.1, 10.5))
+
+    first = optimizer.optimize(problem, 765)
+    second = optimizer.optimize(problem, 765)
+
+    assert first.candidates == second.candidates
+    assert len(first.candidates) > 1
+    assert len(first.convergence_history) == 12
+    assert all(record.pareto_front_size and record.hypervolume is not None for record in first.convergence_history)
+    assert all(candidate.evaluation.feasible for candidate in first.candidates)
+
+
+def test_nsga2_optimizes_four_objective_ems_problem() -> None:
+    ems = ems_problem()
+
+    def network_metrics(dispatch: object) -> EMSNetworkMetrics:
+        losses = 0.001 * sum(
+            (pv + wind) ** 2
+            for pv, wind in zip(dispatch.pv_used_kw, dispatch.wind_used_kw)  # type: ignore[attr-defined]
+        )
+        voltage_deviation = 0.001 * sum(dispatch.grid_import_kw)  # type: ignore[attr-defined]
+        return EMSNetworkMetrics(losses, voltage_deviation, (-1.0,))
+
+    problem = MultiObjectiveEMSOptimizationProblem(ems.inputs, network_metrics)
+    result = NSGAII(16, 5, (10000.0, 10.0, 10.0, 10.0)).optimize(problem, 42)
+
+    assert result.candidates
+    assert all(len(candidate.evaluation.objectives) == 4 for candidate in result.candidates)
+    assert all(candidate.evaluation.inequality_constraints[-1] == -1.0 for candidate in result.candidates)
+    assert len(result.convergence_history) == 5
+    assert all(record.pareto_front_size is not None for record in result.convergence_history)

@@ -39,11 +39,25 @@ class CandidateSolution:
 
 
 @dataclass(frozen=True)
+class ConvergenceRecord:
+    generation: int
+    evaluations: int
+    population_size: int
+    feasible_count: int
+    best_objectives: tuple[float, ...] | None
+    best_constraint_violation: float | None
+    pareto_front_size: int | None = None
+    hypervolume: float | None = None
+    mean_objectives: tuple[float, ...] | None = None
+
+
+@dataclass(frozen=True)
 class OptimizationResult:
     candidates: tuple[CandidateSolution, ...]
     evaluations: int
     runtime_seconds: float
     random_seed: int
+    convergence_history: tuple[ConvergenceRecord, ...] = ()
 
 
 def evaluate_candidate(problem: OptimizationProblem, decision: Sequence[float]) -> CandidateSolution:
