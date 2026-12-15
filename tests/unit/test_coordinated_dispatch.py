@@ -1,6 +1,6 @@
 import pytest
 
-from gridtwin.components.load import PriorityLoadSpec
+from gridtwin.components.load import DemandResponseScheduleSpec, PriorityLoadSpec
 from gridtwin.ems.load_priority import DemandResponseResult
 from gridtwin.ems.coordinated_dispatch import (
     CoordinatedDispatchPipeline,
@@ -222,3 +222,37 @@ def test_demand_response_result_tracks_unrecovered_energy_and_cost() -> None:
 
     assert result.actual_reduction_kw == 80
     assert result.unrecovered_energy_kwh == 8
+
+
+def test_scheduled_demand_response_is_executed_separately_from_shedding() -> None:
+    scheduled_load = PriorityLoadSpec(
+        id="industrial",
+        bus=25,
+        active_power_kw=300,
+        priority_weight=5,
+        interruptible=True,
+        demand_response_actions=(
+            DemandResponseScheduleSpec(
+                action="temporary_limit",
+                start_hour=1.0,
+                end_hour=3.0,
+                active_power_limit_kw=180.0,
+            ),
+        ),
+    )
+    manager = CoordinatedDispatchPipeline((scheduled_load,))
+    request = CoordinatedDispatchRequest(
+        pv_active_kw=180,
+        pv_available_kw=180,
+        loads=(LoadDispatchSetpoint("industrial", 300, 100),),
+    )
+
+    result = manager.execute(
+        request,
+        timestep_hours=1.0,
+        time_hours=1.5,
+    )
+
+    assert result.adjusted.loads[0].demand_active_kw == 180
+    assert result.demand_response
+    assert result.demand_response[0].actual_reduction_kw == 120

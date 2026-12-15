@@ -7,7 +7,11 @@ from math import isfinite
 from typing import Callable, Iterable, Sequence
 
 from gridtwin.components.load import PriorityLoadSpec
-from gridtwin.ems.load_priority import LoadPriorityManager
+from gridtwin.ems.load_priority import (
+    DemandResponseManager,
+    DemandResponseResult,
+    LoadPriorityManager,
+)
 
 
 @dataclass(frozen=True)
@@ -123,6 +127,7 @@ class CoordinatedDispatchResult:
     unserved_active_energy_kwh: float
     unserved_reactive_energy_kvarh: float
     feasible: bool
+    demand_response: tuple[DemandResponseResult, ...] = ()
 
 
 NetworkValidator = Callable[
@@ -150,16 +155,56 @@ class CoordinatedDispatchPipeline:
         self.network_validator = network_validator
         self._recovery_remaining_hours: dict[str, float] = {}
         self._previous_served_fraction: dict[str, float] = {}
+        self.demand_response_manager = DemandResponseManager()
+        self.demand_response_results: list[DemandResponseResult] = []
+
+    def apply_scheduled_demand_response(
+        self,
+        loads: tuple[LoadDispatchSetpoint, ...],
+        *,
+        time_hours: float,
+        timestep_hours: float,
+    ) -> tuple[LoadDispatchSetpoint, ...]:
+        """Apply configured DR schedules separately from involuntary shedding."""
+        specs = {spec.id: spec for spec in self.load_specs}
+        adjusted: list[LoadDispatchSetpoint] = []
+        for load in loads:
+            spec = specs.get(load.load_id)
+            nominal = load.demand_active_kw
+            actual = nominal
+            step_results: list[DemandResponseResult] = []
+            if spec is not None:
+                for schedule in spec.demand_response_actions:
+                    actual, result = self.demand_response_manager.execute_schedule(
+                        load.load_id,
+                        actual,
+                        schedule,
+                        time_hours=time_hours,
+                        timestep_hours=timestep_hours,
+                    )
+                    if result.requested_reduction_kw > 0:
+                        step_results.append(result)
+            adjusted.append(replace(load, demand_active_kw=actual))
+            self.demand_response_results.extend(step_results)
+        return tuple(adjusted)
 
     def execute(
         self,
         request: CoordinatedDispatchRequest,
         *,
         timestep_hours: float,
+        time_hours: float = 0.0,
     ) -> CoordinatedDispatchResult:
         if not isfinite(timestep_hours) or timestep_hours <= 0:
             raise ValueError("timestep_hours must be finite and positive")
-        accepted = self._apply_supply_limits(request)
+        self.demand_response_results = []
+        scheduled_loads = self.apply_scheduled_demand_response(
+            request.loads,
+            time_hours=time_hours,
+            timestep_hours=timestep_hours,
+        )
+        scheduled_request = replace(request, loads=scheduled_loads)
+        accepted = self._apply_supply_limits(scheduled_request)
         accepted, shortages = self._apply_shedding(accepted)
 
         violations = list(shortages)
@@ -253,6 +298,7 @@ class CoordinatedDispatchPipeline:
             unserved_active_energy_kwh=unserved_active,
             unserved_reactive_energy_kvarh=unserved_reactive,
             feasible=feasible,
+            demand_response=tuple(self.demand_response_results),
         )
 
     def _apply_supply_limits(

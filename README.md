@@ -127,6 +127,19 @@ separately from involuntary shedding.
 
 Reactive and network constraints do not imply dynamic frequency stability; network constraints
 refer only to independent steady-state AC power-flow snapshots.
+Demand-response schedules can be declared per load as time-bounded actions:
+
+```yaml
+demand_response_actions:
+  - action: temporary_limit
+    start_hour: 12
+    end_hour: 14
+    active_power_limit_kw: 160
+```
+
+Supported actions are `load_reduction`, `temporary_limit`, `load_shifting`, and `recovery`.
+For an IEEE-33 run, voltage and thermal violations trigger repeated steady-state coordinated
+load-scale revalidation; the resulting intervention scale is recorded in `power_flow.csv`.
 
 ## IEEE 33-Bus AC Power Flow
 

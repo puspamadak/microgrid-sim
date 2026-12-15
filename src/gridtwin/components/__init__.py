@@ -19,6 +19,7 @@ from gridtwin.components.inverter import (
 from gridtwin.components.load import (
     HouseholdLoadModel,
     HouseholdLoadSpec,
+    DemandResponseScheduleSpec,
     LoadSheddingRecommendation,
     LoadShiftState,
     PriorityLoadSpec,
@@ -44,6 +45,7 @@ __all__ = (
     "BatteryStepOutcome",
     "HouseholdLoadModel",
     "HouseholdLoadSpec",
+    "DemandResponseScheduleSpec",
     "InverterDispatch",
     "InverterPriorityMode",
     "InverterReactiveDevice",

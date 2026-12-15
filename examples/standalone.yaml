@@ -17,6 +17,11 @@ loads:
     priority_weight: 20
     min_served_fraction: 0.2
     interruptible: true
+    demand_response_actions:
+      - action: temporary_limit
+        start_hour: 12
+        end_hour: 14
+        active_power_limit_kw: 160
   - id: industrial_flexible
     bus: 25
     active_power_kw: 300

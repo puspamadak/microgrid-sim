@@ -19,6 +19,30 @@ HouseholdLoadModel = Literal[
 ]
 
 
+class DemandResponseScheduleSpec(BaseModel):
+    """A time-bounded demand-response action in simulation hours."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    action: Literal["load_reduction", "load_shifting", "temporary_limit", "recovery"] = "load_reduction"
+    start_hour: float = Field(ge=0)
+    end_hour: float = Field(gt=0)
+    active_power_limit_kw: float | None = Field(default=None, ge=0)
+    reduction_fraction: float = Field(default=0.0, ge=0, le=1)
+    shifted_recovery_delay_hours: float = Field(default=0.0, ge=0)
+    cancelled: bool = False
+
+    @model_validator(mode="after")
+    def validate_schedule(self) -> "DemandResponseScheduleSpec":
+        if self.end_hour <= self.start_hour:
+            raise ValueError("end_hour must be greater than start_hour")
+        if self.action in ("load_reduction", "temporary_limit") and (
+            self.active_power_limit_kw is None and self.reduction_fraction <= 0
+        ):
+            raise ValueError("load reduction requires active_power_limit_kw or reduction_fraction")
+        return self
+
+
 class HouseholdLoadSpec(BaseModel):
     """Aggregate household demand model in kW."""
 
@@ -97,6 +121,7 @@ class PriorityLoadSpec(BaseModel):
     max_interruption_duration_hours: float | None = Field(default=None, gt=0)
     recovery_delay_hours: float | None = Field(default=None, ge=0)
     demand_response_compensation_per_kwh: float = Field(default=0.0, ge=0)
+    demand_response_actions: tuple[DemandResponseScheduleSpec, ...] = ()
 
     @model_validator(mode="after")
     def validate_served_limits(self) -> "PriorityLoadSpec":

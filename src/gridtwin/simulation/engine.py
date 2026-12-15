@@ -71,6 +71,11 @@ class TimeSeriesMicrogridSimulator:
         balance_errors = []
         load_shedding_kw = []
         load_served_fraction = []
+        coordinated_pipeline = (
+            CoordinatedDispatchPipeline(inputs.load_specs)
+            if inputs.load_specs
+            else None
+        )
 
         pv_device = InverterReactiveDevice(
             device_id="pv",
@@ -231,7 +236,7 @@ class TimeSeriesMicrogridSimulator:
                         max(0.0, load_kw - pv_kw - wind_kw - battery_kw),
                         inputs.grid_import_limit_kw,
                     )
-                    dispatch = CoordinatedDispatchPipeline(inputs.load_specs).execute(
+                    dispatch = coordinated_pipeline.execute(
                         CoordinatedDispatchRequest(
                             pv_active_kw=pv_kw,
                             pv_available_kw=pv_kw,
@@ -245,6 +250,7 @@ class TimeSeriesMicrogridSimulator:
                             loads=load_setpoints,
                         ),
                         timestep_hours=inputs.timestep_hours,
+                        time_hours=step * inputs.timestep_hours,
                     )
                     step_shed_by_load = tuple(
                         load.demand_active_kw
@@ -328,7 +334,7 @@ class TimeSeriesMicrogridSimulator:
                             inputs.load_profiles_kw,
                         )
                     )
-                    dispatch = CoordinatedDispatchPipeline(inputs.load_specs).execute(
+                    dispatch = coordinated_pipeline.execute(
                         CoordinatedDispatchRequest(
                             pv_active_kw=pv_used_kw,
                             pv_available_kw=pv_available[step],
@@ -341,6 +347,7 @@ class TimeSeriesMicrogridSimulator:
                             loads=load_setpoints,
                         ),
                         timestep_hours=inputs.timestep_hours,
+                        time_hours=step * inputs.timestep_hours,
                     )
                     step_shed_by_load = tuple(
                         load.demand_active_kw

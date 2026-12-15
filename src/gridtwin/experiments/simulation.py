@@ -237,6 +237,7 @@ def _power_flow(
         switching=switching,
     )
     failure: PowerFlowConvergenceError | SwitchingOperationError | None = None
+    network_result = None
     try:
         network_result = simulator.simulate(NetworkInput(), step_config)
     except (PowerFlowConvergenceError, SwitchingOperationError) as error:
@@ -244,6 +245,25 @@ def _power_flow(
         snapshots = error.snapshots
     else:
         snapshots = network_result.snapshots
+
+    # Automatically revalidate voltage/thermal violations with progressively
+    # lower aggregate load. This is a steady-state redispatch intervention,
+    # not a claim of dynamic frequency or transient stability.
+    coordinated_load_scale = tuple(value / base_load for value in profiles["load_kw"])
+    for _ in range(20):
+        if not any(not snapshot.feasible for snapshot in snapshots):
+            break
+        coordinated_load_scale = tuple(max(0.0, value * 0.95) for value in coordinated_load_scale)
+        adjusted_config = replace(step_config, load_scale=coordinated_load_scale)
+        try:
+            adjusted_network_result = simulator.simulate(NetworkInput(), adjusted_config)
+        except (PowerFlowConvergenceError, SwitchingOperationError) as error:
+            failure = error
+            snapshots = error.snapshots
+            break
+        snapshots = adjusted_network_result.snapshots
+        if network_result is not None:
+            network_result = adjusted_network_result
 
     for step, snapshot in enumerate(snapshots):
         time_hours = step * timestep_hours
@@ -274,6 +294,8 @@ def _power_flow(
                 "topology_errors": json.dumps(snapshot.topology_errors),
                 "switch_states": json.dumps(dict(snapshot.switch_states), sort_keys=True),
                 "switching_cost": snapshot.switching_cost,
+                "coordinated_load_scale": coordinated_load_scale[step]
+                if step < len(coordinated_load_scale) else None,
                 "reactive_dispatch": json.dumps(
                     [
                         {
@@ -496,7 +518,7 @@ def run_simulation(
         "step", "time_hours", "converged", "constraint_feasible", "active_losses_kw",
         "reactive_losses_kvar", "maximum_line_loading_percent", "constraint_violations",
         "topology_valid", "topology_errors", "switch_states", "switching_cost",
-        "reactive_dispatch", "failure_reason",
+        "reactive_dispatch", "coordinated_load_scale", "failure_reason",
     )
     _write_csv(run_directory / "power_flow.csv", flow_rows, flow_fields)
     _write_csv(

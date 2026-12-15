@@ -7,6 +7,7 @@ from math import isfinite
 from typing import Iterable, Literal
 
 from gridtwin.components.load import (
+    DemandResponseScheduleSpec,
     LoadSheddingRecommendation,
     LoadShiftState,
     PriorityLoadSpec,
@@ -137,6 +138,77 @@ class DemandResponseManager:
 
     def __init__(self) -> None:
         self._shifts: dict[str, LoadShiftState] = {}
+
+    def execute_schedule(
+        self,
+        load_id: str,
+        nominal_demand_kw: float,
+        schedule: DemandResponseScheduleSpec,
+        *,
+        time_hours: float,
+        timestep_hours: float,
+    ) -> tuple[float, DemandResponseResult]:
+        """Execute one schedule and return actual demand plus accounting."""
+        if not schedule.start_hour <= time_hours + 1e-9 < schedule.end_hour:
+            return nominal_demand_kw, DemandResponseResult(
+                load_id,
+                requested_reduction_kw=0.0,
+                actual_reduction_kw=0.0,
+                deferred_energy_kwh=0.0,
+                recovered_energy_kwh=0.0,
+                unrecovered_energy_kwh=0.0,
+            )
+
+        if schedule.action == "recovery":
+            actual = nominal_demand_kw
+            recovered = 0.0
+        elif schedule.action in ("load_reduction", "temporary_limit"):
+            if schedule.active_power_limit_kw is not None:
+                actual = min(nominal_demand_kw, schedule.active_power_limit_kw)
+            else:
+                actual = nominal_demand_kw * (1.0 - schedule.reduction_fraction)
+            recovered = 0.0
+        elif schedule.action == "load_shifting":
+            actual = nominal_demand_kw * (1.0 - schedule.reduction_fraction)
+            deferred = max(0.0, nominal_demand_kw - actual) * timestep_hours
+            previous = self._shifts.get(load_id)
+            deferred_total = deferred + (previous.deferred_energy_kwh if previous else 0.0)
+            recovered_already = previous.recovered_energy_kwh if previous else 0.0
+            cancelled = (
+                previous.cancelled_energy_kwh if previous else 0.0
+            ) + (1.0 if schedule.cancelled else 0.0)
+            state = LoadShiftState(
+                load_id,
+                deferred_total,
+                recovered_already,
+                min(cancelled, deferred_total),
+            )
+            self._shifts[load_id] = state
+            actual = actual
+            recovered = 0.0
+        else:
+            raise ValueError(f"unsupported demand-response action: {schedule.action}")
+
+        requested = max(0.0, nominal_demand_kw - actual)
+        deferred_energy = (
+            self._shifts[load_id].deferred_energy_kwh
+            if schedule.action == "load_shifting" and load_id in self._shifts
+            else 0.0
+        )
+        state = self._shifts.get(load_id)
+        recovered_energy = state.recovered_energy_kwh if state else 0.0
+        unrecovered = max(
+            0.0,
+            deferred_energy - recovered_energy - (state.cancelled_energy_kwh if state else 0.0),
+        )
+        return actual, DemandResponseResult(
+            load_id=load_id,
+            requested_reduction_kw=requested,
+            actual_reduction_kw=max(0.0, nominal_demand_kw - actual),
+            deferred_energy_kwh=deferred_energy,
+            recovered_energy_kwh=recovered_energy,
+            unrecovered_energy_kwh=unrecovered,
+        )
 
     def apply_reduction(
         self,
