@@ -57,8 +57,14 @@ def _optimized_schedule(
     battery: BatterySpec,
     timestep_hours: float,
 ) -> tuple[ScheduledEnergyDispatch, ExperimentRecord]:
+    load_profiles = profiles.get("load_profiles_kw", ())
+    load_specs = config.loads
+    if load_profiles:
+        load_by_priority = tuple(load_profiles)
+    else:
+        load_by_priority = (profiles["load_kw"],)
     inputs = EMSOptimizationInputs(
-        load_by_priority_kw=(profiles["load_kw"],),
+        load_by_priority_kw=load_by_priority,
         pv_available_kw=profiles["pv_kw"],
         wind_available_kw=profiles["wind_kw"],
         import_price_per_kwh=(0.2,) * config.time_steps,
@@ -68,6 +74,11 @@ def _optimized_schedule(
         battery=battery,
         grid_import_limit_kw=config.grid_import_limit_kw,
         grid_export_limit_kw=config.grid_export_limit_kw,
+        load_specs=load_specs,
+        load_priority_weights=tuple(load.priority_weight for load in load_specs) if load_specs else (),
+        load_min_served_fractions=tuple(load.min_served_fraction for load in load_specs) if load_specs else (),
+        load_max_served_fractions=tuple(load.max_served_fraction for load in load_specs) if load_specs else (),
+        load_interruptible=tuple(load.interruptible for load in load_specs) if load_specs else (),
     )
     problem = EMSOptimizationProblem(inputs)
     record = run_experiment(
@@ -276,6 +287,8 @@ def run_simulation(
         grid_import_limit_kw=config.grid_import_limit_kw,
         grid_export_limit_kw=config.grid_export_limit_kw,
         scheduled_dispatch=schedule,
+        load_specs=config.loads,
+        load_profiles_kw=profiles.get("load_profiles_kw", ()) if config.loads else (),
     )
     simulation = TimeSeriesMicrogridSimulator().simulate(inputs)
     flow_rows, bus_rows, line_rows, flow_log = _power_flow(config, profiles, simulation)
@@ -295,6 +308,20 @@ def run_simulation(
             "renewable_curtailment_kw": simulation.pv_curtailed_kw[step]
             + simulation.wind_curtailed_kw[step],
             "unserved_load_kw": simulation.unserved_load_kw[step],
+            "load_shedding_kw": json.dumps(
+                {
+                    load.id: simulation.load_shedding_kw[step][index]
+                    for index, load in enumerate(config.loads)
+                } if simulation.load_shedding_kw else {},
+                sort_keys=True,
+            ),
+            "load_served_fraction": json.dumps(
+                {
+                    load.id: simulation.load_served_fraction[step][index]
+                    for index, load in enumerate(config.loads)
+                } if simulation.load_served_fraction else {},
+                sort_keys=True,
+            ),
             "power_balance_error_kw": simulation.power_balance_error_kw[step],
         }
         for step in range(config.time_steps)
@@ -306,7 +333,8 @@ def run_simulation(
             "step", "time_hours", "load_kw", "pv_generation_kw", "wind_generation_kw",
             "battery_power_kw", "battery_soc", "grid_import_kw", "grid_export_kw",
             "pv_curtailed_kw", "wind_curtailed_kw", "renewable_curtailment_kw",
-            "unserved_load_kw", "power_balance_error_kw",
+            "unserved_load_kw", "load_shedding_kw", "load_served_fraction",
+            "power_balance_error_kw",
         ),
     )
     flow_fields = (

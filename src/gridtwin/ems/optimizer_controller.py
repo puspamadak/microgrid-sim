@@ -7,6 +7,7 @@ from math import isfinite
 from typing import Callable, Sequence
 
 from gridtwin.components.battery import BatterySpec
+from gridtwin.components.load import PriorityLoadSpec
 from gridtwin.optimization.framework import (
     DecisionVariable,
     FunctionalConstraint,
@@ -40,6 +41,11 @@ class EMSOptimizationInputs:
     curtailment_penalty_per_kwh: float = 0.0
     unserved_energy_penalty_per_kwh: float = 1000.0
     balance_tolerance_kw: float = 1e-7
+    load_priority_weights: tuple[float, ...] = ()
+    load_min_served_fractions: tuple[float, ...] = ()
+    load_max_served_fractions: tuple[float, ...] = ()
+    load_interruptible: tuple[bool, ...] = ()
+    load_specs: tuple[PriorityLoadSpec, ...] = ()
 
     def __post_init__(self) -> None:
         horizon = len(self.pv_available_kw)
@@ -67,6 +73,18 @@ class EMSOptimizationInputs:
             raise ValueError("load demand must be nonnegative")
         if not isfinite(self.timestep_hours) or self.timestep_hours <= 0:
             raise ValueError("timestep_hours must be finite and positive")
+        priority_count = len(self.load_by_priority_kw)
+        for name, values, expected_type in (
+            ("load_priority_weights", self.load_priority_weights, float),
+            ("load_min_served_fractions", self.load_min_served_fractions, float),
+            ("load_max_served_fractions", self.load_max_served_fractions, float),
+            ("load_interruptible", self.load_interruptible, bool),
+        ):
+            if values and len(values) != priority_count:
+                raise ValueError(f"{name} must match load priority count")
+        if self.load_specs:
+            if len(self.load_specs) != priority_count:
+                raise ValueError("load_specs must match load priority count")
         if not self.battery.min_soc <= self.initial_soc <= self.battery.max_soc:
             raise ValueError("initial_soc must be within battery SOC limits")
         if not isfinite(self.grid_import_limit_kw) or self.grid_import_limit_kw < 0:
@@ -81,6 +99,18 @@ class EMSOptimizationInputs:
         ):
             if not isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
+        if self.load_priority_weights and any(
+            not isfinite(value) or value < 0 for value in self.load_priority_weights
+        ):
+            raise ValueError("load_priority_weights must be finite and nonnegative")
+        if self.load_min_served_fractions and any(
+            not 0 <= value <= 1 for value in self.load_min_served_fractions
+        ):
+            raise ValueError("load_min_served_fractions must be between 0 and 1")
+        if self.load_max_served_fractions and any(
+            not 0 <= value <= 1 for value in self.load_max_served_fractions
+        ):
+            raise ValueError("load_max_served_fractions must be between 0 and 1")
 
     @property
     def horizon_steps(self) -> int:
@@ -153,9 +183,36 @@ class EMSOptimizationProblem:
                 variables.append(DecisionVariable(f"{name}[{timestep}]", lower, upper, unit))
             shed_indices: list[int] = []
             for priority, profile in enumerate(inputs.load_by_priority_kw):
+                if inputs.load_specs:
+                    spec = inputs.load_specs[priority]
+                    minimum = spec.min_served_fraction
+                    maximum = spec.max_served_fraction
+                    interruptible = spec.interruptible
+                else:
+                    minimum = (
+                        inputs.load_min_served_fractions[priority]
+                        if inputs.load_min_served_fractions
+                        else 0.0
+                    )
+                    maximum = (
+                        inputs.load_max_served_fractions[priority]
+                        if inputs.load_max_served_fractions
+                        else 1.0
+                    )
+                    interruptible = (
+                        inputs.load_interruptible[priority]
+                        if inputs.load_interruptible
+                        else True
+                    )
+                upper_shed = profile[timestep] * (1.0 - minimum) if interruptible else 0.0
                 shed_indices.append(len(variables))
                 variables.append(
-                    DecisionVariable(f"load_shed_priority_{priority}[{timestep}]", 0.0, profile[timestep], "kW")
+                    DecisionVariable(
+                        f"load_shed_priority_{priority}[{timestep}]",
+                        0.0,
+                        upper_shed,
+                        "kW",
+                    )
                 )
             indices["load_shed"] = tuple(shed_indices)
             self._indices.append(indices)
@@ -207,13 +264,21 @@ class EMSOptimizationProblem:
             interval_hours = inputs.timestep_hours
             pv_curtailed = inputs.pv_available_kw[timestep] - self._value(decision, timestep, "pv_used")
             wind_curtailed = inputs.wind_available_kw[timestep] - self._value(decision, timestep, "wind_used")
-            shed = sum(self._shed(decision, timestep, priority) for priority in range(len(inputs.load_by_priority_kw)))
+            weighted_shed = 0.0
+            for priority in range(len(inputs.load_by_priority_kw)):
+                if inputs.load_specs:
+                    weight = inputs.load_specs[priority].priority_weight
+                elif inputs.load_priority_weights:
+                    weight = inputs.load_priority_weights[priority]
+                else:
+                    weight = 1.0
+                weighted_shed += weight * self._shed(decision, timestep, priority)
             total_cost += interval_hours * (
                 self._value(decision, timestep, "grid_import") * inputs.import_price_per_kwh[timestep]
                 - self._value(decision, timestep, "grid_export") * inputs.export_price_per_kwh[timestep]
                 + abs(self._value(decision, timestep, "battery_power")) * inputs.battery_degradation_per_kwh
                 + (pv_curtailed + wind_curtailed) * inputs.curtailment_penalty_per_kwh
-                + shed * inputs.unserved_energy_penalty_per_kwh
+                + weighted_shed * inputs.unserved_energy_penalty_per_kwh
             )
         return total_cost
 
@@ -305,6 +370,31 @@ class EMSOptimizationProblem:
                     ),
                 )
             )
+            for priority, profile in enumerate(inputs.load_by_priority_kw):
+                if inputs.load_specs:
+                    maximum = inputs.load_specs[priority].max_served_fraction
+                else:
+                    maximum = (
+                        inputs.load_max_served_fractions[priority]
+                        if inputs.load_max_served_fractions
+                        else 1.0
+                    )
+                minimum_shed_fraction = 1.0 - maximum
+                def max_shed(
+                    decision: tuple[float, ...],
+                    t: int = timestep,
+                    p: int = priority,
+                    demand: float = profile[timestep],
+                    floor: float = minimum_shed_fraction,
+                ) -> float:
+                    fraction = self._shed(decision, t, p) / demand if demand else 0.0
+                    return floor - fraction
+                constraints.append(
+                    FunctionalConstraint(
+                        f"load_max_served[{timestep},{priority}]",
+                        max_shed,
+                    )
+                )
             for priority in range(len(inputs.load_by_priority_kw) - 1):
                 higher_demand = inputs.load_by_priority_kw[priority][timestep]
                 lower_demand = inputs.load_by_priority_kw[priority + 1][timestep]

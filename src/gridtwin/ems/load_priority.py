@@ -1,0 +1,179 @@
+"""Rule-based partial load shedding and tracked demand-response state."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import isfinite
+from typing import Iterable, Literal
+
+from gridtwin.components.load import (
+    LoadSheddingRecommendation,
+    LoadShiftState,
+    PriorityLoadSpec,
+)
+
+
+@dataclass(frozen=True)
+class DemandResponseAction:
+    """One bounded demand-response setpoint or shift event."""
+
+    load_id: str
+    action: Literal["load_reduction", "load_shifting", "temporary_limit", "recovery"]
+    active_power_limit_kw: float | None = None
+    duration_hours: float | None = None
+    deferred_energy_kwh: float = 0.0
+    cancelled_energy_kwh: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.load_id:
+            raise ValueError("load_id must not be empty")
+        if self.active_power_limit_kw is not None:
+            if not isfinite(self.active_power_limit_kw) or self.active_power_limit_kw < 0:
+                raise ValueError("active_power_limit_kw must be finite and nonnegative")
+        if self.duration_hours is not None:
+            if not isfinite(self.duration_hours) or self.duration_hours <= 0:
+                raise ValueError("duration_hours must be finite and positive")
+        if not isfinite(self.deferred_energy_kwh) or self.deferred_energy_kwh < 0:
+            raise ValueError("deferred_energy_kwh must be finite and nonnegative")
+        if not isfinite(self.cancelled_energy_kwh) or self.cancelled_energy_kwh < 0:
+            raise ValueError("cancelled_energy_kwh must be finite and nonnegative")
+
+
+class LoadPriorityManager:
+    """Recommend lower-priority partial shedding while preserving hard limits."""
+
+    def recommend_shedding(
+        self,
+        loads: Iterable[PriorityLoadSpec],
+        active_demand_kw: tuple[float, ...],
+        required_shed_kw: float,
+    ) -> tuple[LoadSheddingRecommendation, ...]:
+        if not isfinite(required_shed_kw) or required_shed_kw < 0:
+            raise ValueError("required_shed_kw must be finite and nonnegative")
+        load_list = tuple(loads)
+        if len(load_list) != len(active_demand_kw):
+            raise ValueError("one active demand profile value is required per load")
+        if any(not isfinite(demand) or demand < 0 for demand in active_demand_kw):
+            raise ValueError("active demand must be finite and nonnegative")
+
+        remaining = required_shed_kw
+        fractions = [1.0] * len(load_list)
+        for position in sorted(
+            range(len(load_list)),
+            key=lambda item: (load_list[item].priority_weight, load_list[item].id),
+        ):
+            load = load_list[position]
+            demand = active_demand_kw[position]
+            if remaining <= 1e-12 or demand <= 0:
+                continue
+            if not load.interruptible:
+                continue
+            if load.max_served_fraction < 1.0:
+                fractions[position] = min(fractions[position], load.max_served_fraction)
+            available = demand * (fractions[position] - load.min_served_fraction)
+            shed_now = min(remaining, max(0.0, available))
+            if available > 0:
+                fractions[position] -= shed_now / demand
+                remaining -= shed_now
+
+        # Restore no more than the configured maximum served fraction.
+        recommendations = []
+        for position, (load, demand) in enumerate(zip(load_list, active_demand_kw)):
+            served_fraction = max(
+                load.min_served_fraction,
+                min(load.max_served_fraction, fractions[position]),
+            )
+            shed_fraction = 1.0 - served_fraction
+            reactive_demand = demand * (
+                load.nominal_reactive_power_kvar / load.active_power_kw
+                if load.active_power_kw
+                else 0.0
+            )
+            served_active = demand * served_fraction
+            served_reactive = reactive_demand * served_fraction
+            recommendations.append(
+                LoadSheddingRecommendation(
+                    load_id=load.id,
+                    served_fraction=served_fraction,
+                    shed_fraction=shed_fraction,
+                    demand_active_kw=demand,
+                    demand_reactive_kvar=reactive_demand,
+                    served_active_kw=served_active,
+                    served_reactive_kvar=served_reactive,
+                    shed_active_kw=demand * shed_fraction,
+                    shed_reactive_kvar=reactive_demand * shed_fraction,
+                )
+            )
+        return tuple(recommendations)
+
+
+class DemandResponseManager:
+    """Apply reversible reduction/shift actions and track deferred energy."""
+
+    def __init__(self) -> None:
+        self._shifts: dict[str, LoadShiftState] = {}
+
+    def apply_reduction(
+        self,
+        action: DemandResponseAction,
+        current_demand_kw: float,
+    ) -> float:
+        if action.action not in ("load_reduction", "temporary_limit", "recovery"):
+            raise ValueError("action must be load_reduction, temporary_limit, or recovery")
+        if not isfinite(current_demand_kw) or current_demand_kw < 0:
+            raise ValueError("current_demand_kw must be finite and nonnegative")
+        if action.action == "recovery":
+            return current_demand_kw
+        if action.active_power_limit_kw is not None:
+            return min(current_demand_kw, action.active_power_limit_kw)
+        return current_demand_kw
+
+    def apply_shift(self, action: DemandResponseAction) -> LoadShiftState:
+        if action.action != "load_shifting":
+            raise ValueError("apply_shift requires a load_shifting action")
+        previous = self._shifts.get(action.load_id)
+        deferred = action.deferred_energy_kwh + (previous.deferred_energy_kwh if previous else 0.0)
+        recovered = previous.recovered_energy_kwh if previous else 0.0
+        cancelled = action.cancelled_energy_kwh + (previous.cancelled_energy_kwh if previous else 0.0)
+        state = LoadShiftState(action.load_id, deferred, recovered, cancelled)
+        self._shifts[action.load_id] = state
+        return state
+
+    def recover_shift(self, load_id: str, recovered_energy_kwh: float) -> LoadShiftState:
+        if not isfinite(recovered_energy_kwh) or recovered_energy_kwh < 0:
+            raise ValueError("recovered_energy_kwh must be finite and nonnegative")
+        previous = self._shifts.get(load_id)
+        if previous is None:
+            raise ValueError(f"no shifted energy is tracked for load '{load_id}'")
+        new_recovered = previous.recovered_energy_kwh + recovered_energy_kwh
+        if new_recovered + previous.cancelled_energy_kwh > previous.deferred_energy_kwh + 1e-9:
+            raise ValueError(f"recovery exceeds deferred energy for load '{load_id}'")
+        state = LoadShiftState(
+            load_id,
+            previous.deferred_energy_kwh,
+            new_recovered,
+            previous.cancelled_energy_kwh,
+        )
+        self._shifts[load_id] = state
+        return state
+
+    def cancel_shift(self, load_id: str, cancelled_energy_kwh: float) -> LoadShiftState:
+        if not isfinite(cancelled_energy_kwh) or cancelled_energy_kwh < 0:
+            raise ValueError("cancelled_energy_kwh must be finite and nonnegative")
+        previous = self._shifts.get(load_id)
+        if previous is None:
+            raise ValueError(f"no shifted energy is tracked for load '{load_id}'")
+        new_cancelled = previous.cancelled_energy_kwh + cancelled_energy_kwh
+        if new_cancelled + previous.recovered_energy_kwh > previous.deferred_energy_kwh + 1e-9:
+            raise ValueError(f"cancellation exceeds deferred energy for load '{load_id}'")
+        state = LoadShiftState(
+            load_id,
+            previous.deferred_energy_kwh,
+            previous.recovered_energy_kwh,
+            new_cancelled,
+        )
+        self._shifts[load_id] = state
+        return state
+
+    def shift_state(self, load_id: str) -> LoadShiftState | None:
+        return self._shifts.get(load_id)

@@ -5,6 +5,7 @@ from typing import Protocol
 from gridtwin.components.battery import BatterySpec
 from gridtwin.ems.base import Dispatch, EnergyManagementInput, EnergyManager
 from gridtwin.ems.rule_based import RuleBasedEnergyManager
+from gridtwin.ems.load_priority import LoadPriorityManager
 from gridtwin.core.types import MicrogridInput, SimulationResult
 from gridtwin.simulation.power_balance import balance_error_kw
 
@@ -52,9 +53,13 @@ class TimeSeriesMicrogridSimulator:
         wind_curtailed = []
         battery_power = []
         balance_errors = []
+        load_shedding_kw = []
+        load_served_fraction = []
 
         for step, load_kw in enumerate(inputs.load_kw):
             schedule = inputs.scheduled_dispatch
+            step_shed_by_load: tuple[float, ...] = ()
+            step_served_fraction: tuple[float, ...] = ()
             if schedule is None:
                 charge_kw = battery_dispatch.charge_power_kw[step] if battery_dispatch else 0.0
                 discharge_kw = battery_dispatch.discharge_power_kw[step] if battery_dispatch else 0.0
@@ -63,7 +68,26 @@ class TimeSeriesMicrogridSimulator:
                 wind_kw = wind_available[step]
                 net_load_kw = load_kw - pv_kw - wind_kw - battery_kw
                 grid_import_kw = min(max(0.0, net_load_kw), inputs.grid_import_limit_kw)
-                unserved_kw = max(0.0, net_load_kw - grid_import_kw)
+                residual_kw = max(0.0, net_load_kw - grid_import_kw)
+                if inputs.load_specs:
+                    recommendations = LoadPriorityManager().recommend_shedding(
+                        inputs.load_specs,
+                        tuple(profile[step] for profile in inputs.load_profiles_kw),
+                        residual_kw,
+                    )
+                    step_shed_by_load = tuple(item.shed_active_kw for item in recommendations)
+                    step_served_fraction = tuple(item.served_fraction for item in recommendations)
+                    shed_kw = sum(step_shed_by_load)
+                    effective_load_kw = sum(
+                        item.served_active_kw for item in recommendations
+                    )
+                else:
+                    shed_kw = residual_kw
+                    effective_load_kw = max(0.0, load_kw - shed_kw)
+                unserved_kw = max(0.0, residual_kw - shed_kw)
+                net_load_kw = effective_load_kw - pv_kw - wind_kw - battery_kw
+                grid_import_kw = min(max(0.0, net_load_kw), inputs.grid_import_limit_kw)
+                unserved_kw = max(0.0, unserved_kw + net_load_kw - grid_import_kw)
                 grid_export_kw = min(max(0.0, -net_load_kw), inputs.grid_export_limit_kw)
                 curtailment_kw = max(0.0, -net_load_kw - grid_export_kw)
                 renewable_kw = pv_kw + wind_kw
@@ -71,6 +95,7 @@ class TimeSeriesMicrogridSimulator:
                 wind_curtailment_kw = curtailment_kw - pv_curtailment_kw
                 pv_used_kw = pv_kw - pv_curtailment_kw
                 wind_used_kw = wind_kw - wind_curtailment_kw
+                load_kw = effective_load_kw
             else:
                 pv_used_kw = schedule.pv_generation_kw[step]
                 wind_used_kw = schedule.wind_generation_kw[step]
@@ -78,6 +103,17 @@ class TimeSeriesMicrogridSimulator:
                 grid_import_kw = schedule.grid_import_kw[step]
                 grid_export_kw = schedule.grid_export_kw[step]
                 unserved_kw = schedule.unserved_load_kw[step]
+                if inputs.load_specs:
+                    recommendations = LoadPriorityManager().recommend_shedding(
+                        inputs.load_specs,
+                        tuple(profile[step] for profile in inputs.load_profiles_kw),
+                        unserved_kw,
+                    )
+                    step_shed_by_load = tuple(item.shed_active_kw for item in recommendations)
+                    step_served_fraction = tuple(item.served_fraction for item in recommendations)
+                    shed_kw = sum(step_shed_by_load)
+                    load_kw = sum(item.served_active_kw for item in recommendations)
+                    unserved_kw = max(0.0, unserved_kw - shed_kw)
                 pv_curtailment_kw = max(0.0, pv_available[step] - pv_used_kw)
                 wind_curtailment_kw = max(0.0, wind_available[step] - wind_used_kw)
             balance_error = balance_error_kw(
@@ -99,6 +135,8 @@ class TimeSeriesMicrogridSimulator:
             wind_curtailed.append(wind_curtailment_kw)
             battery_power.append(battery_kw)
             balance_errors.append(balance_error)
+            load_shedding_kw.append(step_shed_by_load)
+            load_served_fraction.append(step_served_fraction)
 
         return SimulationResult(
             grid_import_kw=tuple(imports),
@@ -112,6 +150,8 @@ class TimeSeriesMicrogridSimulator:
             pv_curtailed_kw=tuple(pv_curtailed),
             wind_curtailed_kw=tuple(wind_curtailed),
             power_balance_error_kw=tuple(balance_errors),
+            load_shedding_kw=tuple(load_shedding_kw),
+            load_served_fraction=tuple(load_served_fraction),
         )
 
     @staticmethod

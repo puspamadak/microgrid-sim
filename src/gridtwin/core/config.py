@@ -11,6 +11,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from gridtwin.components.battery import BatterySpec
+from gridtwin.components.load import PriorityLoadSpec
 
 
 class DERConfig(BaseModel):
@@ -100,6 +101,7 @@ class SimulationConfig(BaseModel):
     pv: DERConfig | None = None
     wind: DERConfig | None = None
     battery: BatteryRunConfig | None = None
+    loads: tuple[PriorityLoadSpec, ...] = ()
     ems: Literal["rule-based", "optimization"] = "rule-based"
     optimization_algorithm: Literal["pso", "ga", "gwo", "fa", "smo-fa"] | None = None
     grid_import_limit_kw: float = Field(default=10000.0, ge=0)
@@ -129,6 +131,10 @@ class SimulationConfig(BaseModel):
             raise ValueError("optimization EMS requires optimization_algorithm")
         if self.ems == "optimization" and self.battery is None:
             raise ValueError("optimization EMS requires a configured battery")
+        if len({load.id for load in self.loads}) != len(self.loads):
+            raise ValueError("load ids must be unique")
+        if any(load.bus > 33 for load in self.loads):
+            raise ValueError("configured load bus must be between 1 and 33")
         if self.load_base_kw is None:
             object.__setattr__(
                 self,

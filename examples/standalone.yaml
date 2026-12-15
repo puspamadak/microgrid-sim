@@ -2,3 +2,25 @@ environment: standalone
 duration_hours: 24
 timestep_minutes: 60
 random_seed: 1729
+loads:
+  - id: hospital
+    bus: 18
+    active_power_kw: 150
+    reactive_power_kvar: 45
+    priority_weight: 100
+    min_served_fraction: 1.0
+    interruptible: false
+  - id: residential
+    bus: 22
+    active_power_kw: 200
+    reactive_power_kvar: 70
+    priority_weight: 20
+    min_served_fraction: 0.2
+    interruptible: true
+  - id: industrial_flexible
+    bus: 25
+    active_power_kw: 300
+    reactive_power_kvar: 100
+    priority_weight: 5
+    min_served_fraction: 0.0
+    interruptible: true

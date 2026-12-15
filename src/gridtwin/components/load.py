@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from math import exp
+from math import acos, exp, isfinite, tan
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic import model_validator
 
 
 HouseholdLoadModel = Literal[
@@ -74,3 +76,74 @@ def household_load_profile(
         aggregate_base_kw * factor / mean_factor
         for factor in raw
     )
+
+
+class PriorityLoadSpec(BaseModel):
+    """A controllable electrical load with a numerical shedding priority."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    id: str = Field(min_length=1)
+    bus: int = Field(ge=1)
+    active_power_kw: float = Field(gt=0)
+    reactive_power_kvar: float | None = Field(default=None, ge=0)
+    power_factor: float = Field(default=1.0, gt=0, le=1)
+    category: str | None = None
+    priority_weight: float = Field(default=1.0, ge=0)
+    min_served_fraction: float = Field(default=0.0, ge=0, le=1)
+    max_served_fraction: float = Field(default=1.0, ge=0, le=1)
+    interruptible: bool = True
+    demand_response: bool = False
+    max_interruption_duration_hours: float | None = Field(default=None, gt=0)
+    recovery_delay_hours: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_served_limits(self) -> "PriorityLoadSpec":
+        if not isfinite(self.priority_weight):
+            raise ValueError("priority_weight must be finite")
+        if self.min_served_fraction > self.max_served_fraction:
+            raise ValueError("min_served_fraction must not exceed max_served_fraction")
+        if not self.interruptible and self.min_served_fraction < 1.0:
+            raise ValueError("non-interruptible loads must have min_served_fraction equal to 1.0")
+        if not self.interruptible and self.max_served_fraction != 1.0:
+            raise ValueError("non-interruptible loads must have max_served_fraction equal to 1.0")
+        return self
+
+    @property
+    def nominal_reactive_power_kvar(self) -> float:
+        if self.reactive_power_kvar is not None:
+            return self.reactive_power_kvar
+        angle = acos(self.power_factor)
+        return self.active_power_kw * tan(angle)
+
+
+@dataclass(frozen=True)
+class LoadSheddingRecommendation:
+    """Partial or complete shedding setpoint for one load."""
+
+    load_id: str
+    served_fraction: float
+    shed_fraction: float
+    demand_active_kw: float
+    demand_reactive_kvar: float
+    served_active_kw: float
+    served_reactive_kvar: float
+    shed_active_kw: float
+    shed_reactive_kvar: float
+
+
+@dataclass(frozen=True)
+class LoadShiftState:
+    """Deferred demand whose recovery or cancellation is explicitly tracked."""
+
+    load_id: str
+    deferred_energy_kwh: float
+    recovered_energy_kwh: float = 0.0
+    cancelled_energy_kwh: float = 0.0
+
+    @property
+    def unreported_energy_kwh(self) -> float:
+        return max(
+            0.0,
+            self.deferred_energy_kwh - self.recovered_energy_kwh - self.cancelled_energy_kwh,
+        )

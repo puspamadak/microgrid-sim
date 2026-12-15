@@ -61,6 +61,43 @@ wind:
 
 All profile values are synthetic and deterministic for a run seed/configuration; they are not treated as measured weather or survey data.
 
+## Prioritized Loads and Demand Response
+
+Optional named loads can be declared with active/reactive demand, numerical priority weights,
+served-fraction bounds, interruptibility, and demand-response metadata:
+
+```yaml
+loads:
+  - id: hospital
+    bus: 18
+    active_power_kw: 150
+    reactive_power_kvar: 45
+    priority_weight: 100
+    min_served_fraction: 1.0
+    interruptible: false
+  - id: residential
+    bus: 22
+    active_power_kw: 200
+    reactive_power_kvar: 70
+    priority_weight: 20
+    min_served_fraction: 0.2
+    interruptible: true
+  - id: industrial_flexible
+    bus: 25
+    active_power_kw: 300
+    reactive_power_kvar: 100
+    priority_weight: 5
+    min_served_fraction: 0.0
+    interruptible: true
+```
+
+The rule-based EMS sheds lower numerical weights first and supports partial shedding within
+the configured minimum and maximum served fractions. Non-interruptible loads cannot be shed.
+Simulation results include per-load shed power and served fractions in `timeseries.csv`. The
+optimizer uses the same weighted continuous shedding variables and exposes weighted unserved
+energy in kWh. Demand-response shifting is tracked separately; shifted energy must be recovered
+or explicitly cancelled.
+
 ## IEEE 33-Bus AC Power Flow
 
 Network settings and DER profiles are external YAML files. `examples/ieee33-base.yaml` runs the unmodified benchmark. `examples/ieee33-network.yaml` shows time-varying load scaling, PV, wind, battery dispatch, fixed-Q STATCOM injections, and a per-line thermal-rating overlay. Load a file with `load_ieee33_config(path)` and run it with `PandapowerIEEE33Simulator().simulate(NetworkInput(), config)`. Bus identifiers and configured line identifiers are 1-based; powers are kW/kvar. PV and wind values are nonnegative generation. Battery `injection_kw` is positive when discharging into the network and negative when charging. STATCOM `q_injection_kvar` is positive for reactive injection; the simplified representation is a fixed-Q generator, not a voltage-regulating or dynamic device. A singleton profile value is held constant across all time steps.

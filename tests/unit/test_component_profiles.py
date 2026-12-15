@@ -83,3 +83,37 @@ def test_simulation_config_generates_named_load_pv_and_wind_profiles() -> None:
     assert len(profiles["pv_kw"]) == 24
     assert len(profiles["wind_kw"]) == 24
     assert abs(sum(profiles["load_kw"]) / 24 - 20.0) < 1e-9
+
+
+def test_priority_load_config_generates_constant_per_load_profiles() -> None:
+    config = SimulationConfig(
+        environment="standalone",
+        duration_hours=2,
+        timestep_minutes=60,
+        random_seed=42,
+        loads=(
+            {
+                "id": "hospital",
+                "bus": 18,
+                "active_power_kw": 150,
+                "reactive_power_kvar": 45,
+                "priority_weight": 100,
+                "min_served_fraction": 1.0,
+                "interruptible": False,
+            },
+            {
+                "id": "industrial",
+                "bus": 25,
+                "active_power_kw": 300,
+                "reactive_power_kvar": 100,
+                "priority_weight": 5,
+                "min_served_fraction": 0.0,
+                "interruptible": True,
+            },
+        ),
+    )
+
+    profiles = synthetic_profiles(config)
+
+    assert profiles["load_profiles_kw"] == ((150.0, 150.0), (300.0, 300.0))
+    assert profiles["load_kw"] == (450.0, 450.0)

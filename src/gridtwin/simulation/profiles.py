@@ -22,6 +22,14 @@ def synthetic_profiles(config: SimulationConfig) -> dict[str, tuple[float, ...]]
         model=config.load_model,
     )
     load = household_load_profile(load_spec, hours)
+    if config.loads:
+        load_profiles = tuple(
+            tuple(load_spec.active_power_kw for _ in range(steps))
+            for load_spec in config.loads
+        )
+        load = tuple(sum(values) for values in zip(*load_profiles))
+    else:
+        load_profiles = ()
 
     if config.pv:
         pv_spec = SolarPVSpec(
@@ -53,4 +61,9 @@ def synthetic_profiles(config: SimulationConfig) -> dict[str, tuple[float, ...]]
         wind = wind_generation_profile(wind_spec, hours, model=wind_model)
     else:
         wind = (0.0,) * steps
-    return {"load_kw": tuple(load), "pv_kw": tuple(pv), "wind_kw": tuple(wind)}
+    return {
+        "load_kw": tuple(load),
+        "load_profiles_kw": load_profiles,
+        "pv_kw": tuple(pv),
+        "wind_kw": tuple(wind),
+    }

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from math import isfinite, isnan
 
 from gridtwin.components.battery import BatterySpec
+from gridtwin.components.load import PriorityLoadSpec
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,8 @@ class MicrogridInput:
     grid_import_limit_kw: float = float("inf")
     grid_export_limit_kw: float = float("inf")
     scheduled_dispatch: ScheduledEnergyDispatch | None = None
+    load_specs: tuple[PriorityLoadSpec, ...] = ()
+    load_profiles_kw: tuple[tuple[float, ...], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.load_kw or len(self.load_kw) != len(self.renewable_generation_kw):
@@ -59,6 +62,13 @@ class MicrogridInput:
                 raise ValueError("renewable_generation_kw must equal PV plus wind generation")
         if not isfinite(self.initial_soc) or not 0 <= self.initial_soc <= 1:
             raise ValueError("initial_soc must be between 0 and 1")
+        if self.load_specs:
+            if len(self.load_specs) != len(self.load_profiles_kw):
+                raise ValueError("one load profile is required per configured load")
+            if any(len(profile) != steps for profile in self.load_profiles_kw):
+                raise ValueError("configured load profiles must match the simulation horizon")
+            if any(not isfinite(value) or value < 0 for profile in self.load_profiles_kw for value in profile):
+                raise ValueError("configured load profiles must be finite and nonnegative")
         for label, limit in (
             ("grid_import_limit_kw", self.grid_import_limit_kw),
             ("grid_export_limit_kw", self.grid_export_limit_kw),
@@ -111,3 +121,5 @@ class SimulationResult:
     pv_curtailed_kw: tuple[float, ...] = ()
     wind_curtailed_kw: tuple[float, ...] = ()
     power_balance_error_kw: tuple[float, ...] = ()
+    load_shedding_kw: tuple[tuple[float, ...], ...] = ()
+    load_served_fraction: tuple[tuple[float, ...], ...] = ()
