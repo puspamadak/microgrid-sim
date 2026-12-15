@@ -48,6 +48,10 @@ def build_simulation_summary(
         "maximum_absolute_power_balance_error_kw": max_balance_error,
         "power_balance_feasible": max_balance_error <= balance_tolerance,
         "battery_soc_feasible": soc_bounds_ok,
+        "battery_intervention_count": len(simulation.battery_interventions),
+        "battery_self_discharge_kwh": sum(simulation.battery_self_discharge_kwh),
+        "battery_degradation_cost": sum(simulation.battery_degradation_cost),
+        "reactive_intervention_count": len(simulation.reactive_interventions),
         "power_flow": {
             "enabled": enabled,
             "converged_intervals": len(converged),

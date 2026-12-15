@@ -6,9 +6,15 @@ from math import pi, sin
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from gridtwin.components.inverter import (
+    InverterDispatch,
+    InverterSpec,
+    resolve_generator_operating_point,
+)
+
 
 class WindSourceSpec(BaseModel):
-    """Wind turbine rating and power-curve operating limits."""
+    """Wind turbine rating, inverter capability, and power-curve operating limits."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
@@ -18,12 +24,27 @@ class WindSourceSpec(BaseModel):
     rated_speed_mps: float = Field(default=12.0, gt=0)
     cut_out_speed_mps: float = Field(default=25.0, gt=0)
     efficiency: float = Field(default=0.95, gt=0, le=1)
+    inverter: InverterSpec | None = None
 
     @model_validator(mode="after")
     def validate_speeds(self) -> "WindSourceSpec":
         if not self.cut_in_speed_mps < self.rated_speed_mps < self.cut_out_speed_mps:
             raise ValueError("wind speeds must satisfy cut-in < rated < cut-out")
         return self
+
+    def resolve_operating_point(
+        self,
+        available_active_kw: float,
+        requested_reactive_kvar: float = 0.0,
+    ) -> InverterDispatch:
+        """Enforce wind nameplate, curtailment, and inverter P/Q capability limits."""
+
+        return resolve_generator_operating_point(
+            rated_active_kw=self.capacity_kw,
+            inverter=self.inverter,
+            available_active_kw=available_active_kw,
+            requested_reactive_kvar=requested_reactive_kvar,
+        )
 
 
 def wind_generation_profile(

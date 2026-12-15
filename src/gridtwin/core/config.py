@@ -10,12 +10,15 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from gridtwin.components.battery import BatterySpec
+from gridtwin.components.battery import BatteryDispatchPolicy, BatterySpec
+from gridtwin.components.inverter import InverterPriorityMode, InverterSpec
 from gridtwin.components.load import PriorityLoadSpec
+from gridtwin.components.statcom import STATCOMMode, STATCOMSpec, VoltVarCurve
+from gridtwin.network.reactive_solver import validate_statcom_buses
 
 
 class DERConfig(BaseModel):
-    """One active-power DER's network connection and synthetic-profile rating."""
+    """One DER's network connection, active-power profile, and inverter capability."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
@@ -30,6 +33,18 @@ class DERConfig(BaseModel):
     rated_speed_mps: float = Field(default=12.0, gt=0)
     cut_out_speed_mps: float = Field(default=25.0, gt=0)
     wind_efficiency: float = Field(default=0.95, gt=0, le=1)
+    apparent_power_kva: float | None = Field(default=None, gt=0)
+    min_power_factor: float = Field(default=1.0, gt=0, le=1)
+    reactive_priority: InverterPriorityMode = "active_priority"
+    reactive_control_mode: Literal["unity", "fixed_q", "constant_pf", "volt_var"] = "unity"
+    q_setpoint_kvar: float = 0.0
+    target_power_factor: float = Field(default=1.0, gt=0, le=1)
+    reactive_injection_sign: Literal[-1, 1] = 1
+    allow_reactive_at_zero_active_power: bool = False
+    volt_var_deadband_low_pu: float = Field(default=0.98, gt=0)
+    volt_var_deadband_high_pu: float = Field(default=1.02, gt=0)
+    volt_var_min_pu: float = Field(default=0.94, gt=0)
+    volt_var_max_pu: float = Field(default=1.06, gt=0)
 
     @model_validator(mode="after")
     def validate_profile_limits(self) -> "DERConfig":
@@ -39,7 +54,37 @@ class DERConfig(BaseModel):
             raise ValueError("rated_speed_mps must be less than cut_out_speed_mps")
         if self.profile_model in ("rated_power_curve", "weibull") and self.cut_out_speed_mps <= 0:
             raise ValueError("cut_out_speed_mps must be positive")
+        VoltVarCurve(
+            v_min_pu=self.volt_var_min_pu,
+            v_deadband_low_pu=self.volt_var_deadband_low_pu,
+            v_deadband_high_pu=self.volt_var_deadband_high_pu,
+            v_max_pu=self.volt_var_max_pu,
+        )
+        if self.reactive_control_mode != "unity" and self.apparent_power_kva is None:
+            raise ValueError("non-unity reactive_control_mode requires apparent_power_kva")
+        if self.reactive_control_mode == "unity" and abs(self.q_setpoint_kvar) > 1e-9:
+            raise ValueError("nonzero q_setpoint_kvar requires reactive_control_mode != 'unity'")
+        if self.apparent_power_kva is not None:
+            self.inverter_spec()
         return self
+
+    def inverter_spec(self) -> InverterSpec | None:
+        if self.apparent_power_kva is None:
+            return None
+        return InverterSpec(
+            apparent_power_kva=self.apparent_power_kva,
+            min_power_factor=self.min_power_factor,
+            priority_mode=self.reactive_priority,
+            allow_reactive_at_zero_active_power=self.allow_reactive_at_zero_active_power,
+        )
+
+    def volt_var_curve(self) -> VoltVarCurve:
+        return VoltVarCurve(
+            v_min_pu=self.volt_var_min_pu,
+            v_deadband_low_pu=self.volt_var_deadband_low_pu,
+            v_deadband_high_pu=self.volt_var_deadband_high_pu,
+            v_max_pu=self.volt_var_max_pu,
+        )
 
 
 class BatteryRunConfig(BaseModel):
@@ -56,21 +101,54 @@ class BatteryRunConfig(BaseModel):
     min_soc: float = Field(ge=0, lt=1)
     max_soc: float = Field(gt=0, le=1)
     initial_soc: float = Field(ge=0, le=1)
+    self_discharge_rate_per_hour: float = Field(default=0.0, ge=0, lt=1)
+    degradation_cost_per_kwh: float = Field(default=0.0, ge=0)
+    max_charge_ramp_kw_per_hour: float | None = Field(default=None, gt=0)
+    max_discharge_ramp_kw_per_hour: float | None = Field(default=None, gt=0)
+    dispatch_policy: BatteryDispatchPolicy = "clip"
+    apparent_power_kva: float | None = Field(default=None, gt=0)
+    min_power_factor: float = Field(default=1.0, gt=0, le=1)
+    reactive_priority: InverterPriorityMode = "active_priority"
+    reactive_control_mode: Literal["unity", "fixed_q", "volt_var"] = "unity"
+    q_setpoint_kvar: float = 0.0
+    allow_reactive_at_zero_active_power: bool = True
+    volt_var_deadband_low_pu: float = Field(default=0.98, gt=0)
+    volt_var_deadband_high_pu: float = Field(default=1.02, gt=0)
+    volt_var_min_pu: float = Field(default=0.94, gt=0)
+    volt_var_max_pu: float = Field(default=1.06, gt=0)
 
     @model_validator(mode="after")
     def validate_limits(self) -> BatteryRunConfig:
-        BatterySpec(
-            capacity_kwh=self.capacity_kwh,
-            max_charge_power_kw=self.max_charge_power_kw,
-            max_discharge_power_kw=self.max_discharge_power_kw,
-            charge_efficiency=self.charge_efficiency,
-            discharge_efficiency=self.discharge_efficiency,
-            min_soc=self.min_soc,
-            max_soc=self.max_soc,
+        VoltVarCurve(
+            v_min_pu=self.volt_var_min_pu,
+            v_deadband_low_pu=self.volt_var_deadband_low_pu,
+            v_deadband_high_pu=self.volt_var_deadband_high_pu,
+            v_max_pu=self.volt_var_max_pu,
         )
-        if not self.min_soc <= self.initial_soc <= self.max_soc:
-            raise ValueError("initial_soc must be within battery SOC limits")
+        if self.reactive_control_mode != "unity" and self.apparent_power_kva is None:
+            raise ValueError("battery non-unity reactive_control_mode requires apparent_power_kva")
+        if self.reactive_control_mode == "unity" and abs(self.q_setpoint_kvar) > 1e-9:
+            raise ValueError("battery nonzero q_setpoint_kvar requires reactive_control_mode != 'unity'")
+        self.component_spec()
         return self
+
+    def inverter_spec(self) -> InverterSpec | None:
+        if self.apparent_power_kva is None:
+            return None
+        return InverterSpec(
+            apparent_power_kva=self.apparent_power_kva,
+            min_power_factor=self.min_power_factor,
+            priority_mode=self.reactive_priority,
+            allow_reactive_at_zero_active_power=self.allow_reactive_at_zero_active_power,
+        )
+
+    def volt_var_curve(self) -> VoltVarCurve:
+        return VoltVarCurve(
+            v_min_pu=self.volt_var_min_pu,
+            v_deadband_low_pu=self.volt_var_deadband_low_pu,
+            v_deadband_high_pu=self.volt_var_deadband_high_pu,
+            v_max_pu=self.volt_var_max_pu,
+        )
 
     def component_spec(self) -> BatterySpec:
         return BatterySpec(
@@ -81,6 +159,59 @@ class BatteryRunConfig(BaseModel):
             discharge_efficiency=self.discharge_efficiency,
             min_soc=self.min_soc,
             max_soc=self.max_soc,
+            initial_soc=self.initial_soc,
+            self_discharge_rate_per_hour=self.self_discharge_rate_per_hour,
+            degradation_cost_per_kwh=self.degradation_cost_per_kwh,
+            max_charge_ramp_kw_per_hour=self.max_charge_ramp_kw_per_hour,
+            max_discharge_ramp_kw_per_hour=self.max_discharge_ramp_kw_per_hour,
+            inverter=self.inverter_spec(),
+        )
+
+
+class STATCOMRunConfig(BaseModel):
+    """STATCOM reactive compensator configuration for YAML experiment runs."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    id: str = "statcom"
+    bus: int = Field(ge=1, le=33)
+    rated_reactive_power_kvar: float = Field(gt=0)
+    min_reactive_power_kvar: float | None = None
+    max_reactive_power_kvar: float | None = None
+    mode: STATCOMMode = "fixed_q"
+    q_setpoint_kvar: float = 0.0
+    voltage_setpoint_pu: float = Field(default=1.0, gt=0)
+    max_ramp_rate_kvar_per_hour: float | None = Field(default=None, gt=0)
+    volt_var_deadband_low_pu: float = Field(default=0.98, gt=0)
+    volt_var_deadband_high_pu: float = Field(default=1.02, gt=0)
+    volt_var_min_pu: float = Field(default=0.94, gt=0)
+    volt_var_max_pu: float = Field(default=1.06, gt=0)
+
+    @model_validator(mode="after")
+    def validate_statcom(self) -> "STATCOMRunConfig":
+        self.component_spec()
+        return self
+
+    def volt_var_curve(self) -> VoltVarCurve:
+        return VoltVarCurve(
+            v_min_pu=self.volt_var_min_pu,
+            v_deadband_low_pu=self.volt_var_deadband_low_pu,
+            v_deadband_high_pu=self.volt_var_deadband_high_pu,
+            v_max_pu=self.volt_var_max_pu,
+        )
+
+    def component_spec(self) -> STATCOMSpec:
+        return STATCOMSpec(
+            id=self.id,
+            bus=self.bus,
+            rated_reactive_power_kvar=self.rated_reactive_power_kvar,
+            min_reactive_power_kvar=self.min_reactive_power_kvar,
+            max_reactive_power_kvar=self.max_reactive_power_kvar,
+            mode=self.mode,
+            q_setpoint_kvar=self.q_setpoint_kvar,
+            voltage_setpoint_pu=self.voltage_setpoint_pu,
+            max_ramp_rate_kvar_per_hour=self.max_ramp_rate_kvar_per_hour,
+            volt_var_curve=self.volt_var_curve(),
         )
 
 
@@ -137,6 +268,7 @@ class SimulationConfig(BaseModel):
     pv: DERConfig | None = None
     wind: DERConfig | None = None
     battery: BatteryRunConfig | None = None
+    statcoms: tuple[STATCOMRunConfig, ...] = ()
     loads: tuple[PriorityLoadSpec, ...] = ()
     ems: Literal["rule-based", "optimization"] = "rule-based"
     optimization_algorithm: Literal["pso", "ga", "gwo", "fa", "smo-fa"] | None = None
@@ -174,6 +306,9 @@ class SimulationConfig(BaseModel):
             raise ValueError("load ids must be unique")
         if any(load.bus > 33 for load in self.loads):
             raise ValueError("configured load bus must be between 1 and 33")
+        if len({item.id for item in self.statcoms}) != len(self.statcoms):
+            raise ValueError("statcom ids must be unique")
+        validate_statcom_buses(tuple(item.component_spec() for item in self.statcoms))
         if self.load_base_kw is None:
             object.__setattr__(
                 self,

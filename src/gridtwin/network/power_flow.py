@@ -5,6 +5,7 @@ from __future__ import annotations
 from math import isfinite
 from typing import TYPE_CHECKING
 
+from gridtwin.components.reactive import InverterReactiveDevice
 from gridtwin.network.base import (
     BusResult,
     ConstraintViolation,
@@ -13,6 +14,12 @@ from gridtwin.network.base import (
     NetworkResult,
     PowerFlowConvergenceError,
     PowerFlowSnapshot,
+)
+from gridtwin.network.reactive_solver import (
+    InverterElement,
+    create_statcom_element,
+    solve_step_with_reactive_control,
+    validate_statcom_buses,
 )
 from gridtwin.network.validation import _profile_value
 from gridtwin.network.topology import (
@@ -70,30 +77,92 @@ class PandapowerIEEE33Simulator:
             )
         for bus, power_kw in inputs.der_generation_kw:
             pp.create_sgen(network, bus=bus - 1, p_mw=power_kw / 1000, q_mvar=0.0)
-        pv_generators = [
-            pp.create_sgen(network, bus=asset.bus - 1, p_mw=0.0, q_mvar=0.0)
-            for asset in config.pv
-        ]
-        wind_generators = [
-            pp.create_sgen(network, bus=asset.bus - 1, p_mw=0.0, q_mvar=0.0)
-            for asset in config.wind
-        ]
-        batteries = [
-            pp.create_storage(
-                network,
-                bus=asset.bus - 1,
-                p_mw=0.0,
-                max_e_mwh=asset.capacity_kwh / 1000,
-                soc_percent=asset.initial_soc * 100,
+        pv_elements = tuple(
+            InverterElement(
+                key=f"pv_{idx}",
+                table="sgen",
+                index=int(pp.create_sgen(network, bus=asset.bus - 1, p_mw=0.0, q_mvar=0.0)),
+                device=InverterReactiveDevice(
+                    device_id=f"{asset.id}_{idx}",
+                    device_kind="pv",
+                    bus=asset.bus,
+                    inverter=asset.inverter,
+                    control_mode=asset.reactive_control_mode,
+                    q_setpoint_kvar=asset.reactive_power_kvar[0],
+                    target_power_factor=asset.target_power_factor,
+                    reactive_injection_sign=asset.reactive_injection_sign,
+                    volt_var_curve=asset.volt_var_curve,
+                ),
+                active_profile_kw=asset.generation_kw,
+                reactive_profile_kvar=asset.reactive_power_kvar,
             )
-            for asset in config.batteries
-        ]
-        statcoms = [
-            pp.create_sgen(network, bus=asset.bus - 1, p_mw=0.0, q_mvar=0.0)
-            for asset in config.statcoms
-        ]
+            for idx, asset in enumerate(config.pv)
+        )
+        wind_elements = tuple(
+            InverterElement(
+                key=f"wind_{idx}",
+                table="sgen",
+                index=int(pp.create_sgen(network, bus=asset.bus - 1, p_mw=0.0, q_mvar=0.0)),
+                device=InverterReactiveDevice(
+                    device_id=f"{asset.id}_{idx}",
+                    device_kind="wind",
+                    bus=asset.bus,
+                    inverter=asset.inverter,
+                    control_mode=asset.reactive_control_mode,
+                    q_setpoint_kvar=asset.reactive_power_kvar[0],
+                    target_power_factor=asset.target_power_factor,
+                    reactive_injection_sign=asset.reactive_injection_sign,
+                    volt_var_curve=asset.volt_var_curve,
+                ),
+                active_profile_kw=asset.generation_kw,
+                reactive_profile_kvar=asset.reactive_power_kvar,
+            )
+            for idx, asset in enumerate(config.wind)
+        )
+        battery_elements = tuple(
+            InverterElement(
+                key=f"battery_{idx}",
+                table="storage",
+                index=int(
+                    pp.create_storage(
+                        network,
+                        bus=asset.bus - 1,
+                        p_mw=0.0,
+                        max_e_mwh=asset.capacity_kwh / 1000,
+                        soc_percent=asset.initial_soc * 100,
+                    )
+                ),
+                device=InverterReactiveDevice(
+                    device_id=f"{asset.id}_{idx}",
+                    device_kind="battery",
+                    bus=asset.bus,
+                    inverter=asset.inverter,
+                    control_mode=asset.reactive_control_mode,
+                    q_setpoint_kvar=asset.reactive_power_kvar[0],
+                    volt_var_curve=asset.volt_var_curve,
+                    allow_negative_active=True,
+                ),
+                active_profile_kw=asset.injection_kw,
+                reactive_profile_kvar=asset.reactive_power_kvar,
+            )
+            for idx, asset in enumerate(config.batteries)
+        )
+        statcom_specs = tuple(asset.to_spec() for asset in config.statcoms)
+        validate_statcom_buses(statcom_specs)
+        statcom_elements = tuple(
+            create_statcom_element(
+                pp,
+                network,
+                key=f"statcom_{idx}",
+                spec=spec,
+                q_profile_kvar=asset.q_injection_kvar,
+            )
+            for idx, (asset, spec) in enumerate(zip(config.statcoms, statcom_specs))
+        )
+        inverter_elements = pv_elements + wind_elements + battery_elements
+        previous_statcom_q: dict[str, float] = {}
 
-        snapshots = []
+        snapshots: list[PowerFlowSnapshot] = []
         for step in range(config.time_steps):
             step_cost = 0.0
             for action in event_steps.get(step, ()):
@@ -110,26 +179,21 @@ class PandapowerIEEE33Simulator:
             network.load.loc[original_load_q_mvar.index, "q_mvar"] = original_load_q_mvar * scale
             for index, (_, load_kw) in zip(input_loads, inputs.bus_load_kw):
                 network.load.at[index, "p_mw"] = load_kw / 1000 * scale
-            for index, asset in zip(pv_generators, config.pv):
-                network.sgen.at[index, "p_mw"] = _profile_value(asset.generation_kw, step) / 1000
-            for index, asset in zip(wind_generators, config.wind):
-                network.sgen.at[index, "p_mw"] = _profile_value(asset.generation_kw, step) / 1000
-            for index, asset in zip(batteries, config.batteries):
-                network.storage.at[index, "p_mw"] = -_profile_value(asset.injection_kw, step) / 1000
-            for index, asset in zip(statcoms, config.statcoms):
-                network.sgen.at[index, "q_mvar"] = _profile_value(asset.q_injection_kvar, step) / 1000
 
-            try:
-                pp.runpp(
-                    network,
-                    algorithm=config.algorithm,
-                    max_iteration=config.max_iterations,
-                    tolerance_mva=config.tolerance_mva,
-                    calculate_voltage_angles=True,
-                    init="flat",
-                )
-            except LoadflowNotConverged as error:
-                raise PowerFlowConvergenceError(step, str(error), tuple(snapshots)) from error
+            reactive_dispatch, previous_statcom_q = solve_step_with_reactive_control(
+                pp,
+                LoadflowNotConverged,
+                network,
+                step=step,
+                algorithm=config.algorithm,
+                max_iterations=config.max_iterations,
+                tolerance_mva=config.tolerance_mva,
+                timestep_hours=config.timestep_hours,
+                inverters=inverter_elements,
+                statcoms=statcom_elements,
+                previous_statcom_q=previous_statcom_q,
+                snapshots=tuple(snapshots),
+            )
 
             buses = tuple(
                 BusResult(
@@ -193,6 +257,7 @@ class PandapowerIEEE33Simulator:
                         for branch in controller.branches if branch.switch_id is not None
                     ),
                     switching_cost=step_cost,
+                    reactive_dispatch=reactive_dispatch,
                 )
             )
 

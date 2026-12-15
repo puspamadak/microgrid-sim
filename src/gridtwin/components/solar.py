@@ -6,9 +6,15 @@ from math import cos, pi, sin
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from gridtwin.components.inverter import (
+    InverterDispatch,
+    InverterSpec,
+    resolve_generator_operating_point,
+)
+
 
 class SolarPVSpec(BaseModel):
-    """PV nameplate and deterministic clear-sky model parameters."""
+    """PV nameplate, inverter capability, and deterministic clear-sky model parameters."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
@@ -16,6 +22,21 @@ class SolarPVSpec(BaseModel):
     latitude_deg: float = Field(default=22.0, ge=-90, le=90)
     day_of_year: int = Field(default=172, ge=1, le=366)
     panel_efficiency: float = Field(default=0.85, gt=0, le=1)
+    inverter: InverterSpec | None = None
+
+    def resolve_operating_point(
+        self,
+        available_active_kw: float,
+        requested_reactive_kvar: float = 0.0,
+    ) -> InverterDispatch:
+        """Enforce PV nameplate, curtailment, and inverter P/Q capability limits."""
+
+        return resolve_generator_operating_point(
+            rated_active_kw=self.capacity_kw,
+            inverter=self.inverter,
+            available_active_kw=available_active_kw,
+            requested_reactive_kvar=requested_reactive_kvar,
+        )
 
 
 def solar_generation_profile(

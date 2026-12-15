@@ -13,6 +13,8 @@ from uuid import uuid4
 
 from gridtwin.core.config import SimulationConfig
 from gridtwin.components.battery import BatterySpec
+from gridtwin.components.solar import SolarPVSpec
+from gridtwin.components.wind import WindSourceSpec
 from gridtwin.ems.optimizer_controller import EMSOptimizationInputs, EMSOptimizationProblem
 from gridtwin.experiments.runner import ExperimentRecord, run_experiment
 from gridtwin.network.ieee33 import (
@@ -22,6 +24,7 @@ from gridtwin.network.ieee33 import (
     PandapowerIEEE33Simulator,
     PVConfig,
     PowerFlowConvergenceError,
+    STATCOMConfig,
     WindConfig,
     SwitchingConfig,
     SwitchingEvent,
@@ -82,6 +85,7 @@ def _optimized_schedule(
         load_min_served_fractions=tuple(load.min_served_fraction for load in load_specs) if load_specs else (),
         load_max_served_fractions=tuple(load.max_served_fraction for load in load_specs) if load_specs else (),
         load_interruptible=tuple(load.interruptible for load in load_specs) if load_specs else (),
+        statcoms=tuple(item.component_spec() for item in config.statcoms),
     )
     problem = EMSOptimizationProblem(inputs)
     record = run_experiment(
@@ -100,6 +104,7 @@ def _optimized_schedule(
         grid_import_kw=dispatch.grid_import_kw,
         grid_export_kw=dispatch.grid_export_kw,
         unserved_load_kw=tuple(sum(step) for step in zip(*dispatch.load_shed_by_priority_kw)),
+        statcom_reactive_kvar=dispatch.statcom_q_kvar,
     )
     return schedule, record
 
@@ -155,12 +160,38 @@ def _power_flow(
         max_line_loading_pct=config.max_line_loading_pct,
         load_scale=tuple(value / base_load for value in profiles["load_kw"]),
         pv=(
-            (PVConfig(config.pv.bus, tuple(simulation.pv_generation_kw)),)
+            (
+                PVConfig(
+                    config.pv.bus,
+                    tuple(simulation.pv_generation_kw),
+                    reactive_power_kvar=tuple(simulation.pv_reactive_kvar)
+                    if simulation.pv_reactive_kvar
+                    else (0.0,),
+                    inverter=config.pv.inverter_spec(),
+                    reactive_control_mode=config.pv.reactive_control_mode,
+                    target_power_factor=config.pv.target_power_factor,
+                    reactive_injection_sign=config.pv.reactive_injection_sign,
+                    volt_var_curve=config.pv.volt_var_curve(),
+                ),
+            )
             if config.pv
             else ()
         ),
         wind=(
-            (WindConfig(config.wind.bus, tuple(simulation.wind_generation_kw)),)
+            (
+                WindConfig(
+                    config.wind.bus,
+                    tuple(simulation.wind_generation_kw),
+                    reactive_power_kvar=tuple(simulation.wind_reactive_kvar)
+                    if simulation.wind_reactive_kvar
+                    else (0.0,),
+                    inverter=config.wind.inverter_spec(),
+                    reactive_control_mode=config.wind.reactive_control_mode,
+                    target_power_factor=config.wind.target_power_factor,
+                    reactive_injection_sign=config.wind.reactive_injection_sign,
+                    volt_var_curve=config.wind.volt_var_curve(),
+                ),
+            )
             if config.wind
             else ()
         ),
@@ -171,10 +202,33 @@ def _power_flow(
                     tuple(simulation.battery_power_kw),
                     config.battery.capacity_kwh,
                     config.battery.initial_soc,
+                    reactive_power_kvar=tuple(simulation.battery_reactive_kvar)
+                    if simulation.battery_reactive_kvar
+                    else (0.0,),
+                    inverter=config.battery.inverter_spec(),
+                    reactive_control_mode=config.battery.reactive_control_mode,
+                    volt_var_curve=config.battery.volt_var_curve(),
                 ),
             )
             if config.battery
             else ()
+        ),
+        statcoms=tuple(
+            STATCOMConfig(
+                bus=item.bus,
+                q_injection_kvar=tuple(simulation.statcom_reactive_kvar[idx])
+                if idx < len(simulation.statcom_reactive_kvar) and simulation.statcom_reactive_kvar[idx]
+                else (item.q_setpoint_kvar,),
+                rated_reactive_power_kvar=item.rated_reactive_power_kvar,
+                min_reactive_power_kvar=item.min_reactive_power_kvar,
+                max_reactive_power_kvar=item.max_reactive_power_kvar,
+                mode="fixed_q" if config.ems == "optimization" else item.mode,
+                voltage_setpoint_pu=item.voltage_setpoint_pu,
+                max_ramp_rate_kvar_per_hour=item.max_ramp_rate_kvar_per_hour,
+                volt_var_curve=item.volt_var_curve(),
+                id=item.id,
+            )
+            for idx, item in enumerate(config.statcoms)
         ),
         timestep_hours=timestep_hours,
         algorithm=config.power_flow_algorithm,
@@ -220,6 +274,20 @@ def _power_flow(
                 "topology_errors": json.dumps(snapshot.topology_errors),
                 "switch_states": json.dumps(dict(snapshot.switch_states), sort_keys=True),
                 "switching_cost": snapshot.switching_cost,
+                "reactive_dispatch": json.dumps(
+                    [
+                        {
+                            "device_id": item.device_id,
+                            "device_kind": item.device_kind,
+                            "bus": item.bus,
+                            "active_power_kw": item.active_power_kw,
+                            "applied_reactive_kvar": item.applied_reactive_kvar,
+                            "clipped": item.clipped,
+                        }
+                        for item in snapshot.reactive_dispatch
+                    ],
+                    sort_keys=True,
+                ),
                 "failure_reason": "",
             }
         )
@@ -266,6 +334,7 @@ def _power_flow(
                 "topology_errors": json.dumps(failure.errors) if isinstance(failure, SwitchingOperationError) else "[]",
                 "switch_states": "{}",
                 "switching_cost": 0.0,
+                "reactive_dispatch": "[]",
                 "failure_reason": str(failure),
             }
         )
@@ -302,6 +371,46 @@ def run_simulation(
             raise ValueError("optimization EMS requires a configured battery")
         schedule, experiment = _optimized_schedule(config, profiles, battery_spec, timestep_hours)
 
+    pv_spec = (
+        SolarPVSpec(
+            capacity_kw=config.pv.capacity_kw,
+            latitude_deg=config.pv.latitude_deg,
+            day_of_year=config.pv.day_of_year,
+            panel_efficiency=config.pv.panel_efficiency,
+            inverter=config.pv.inverter_spec(),
+        )
+        if config.pv
+        else None
+    )
+    wind_spec = (
+        WindSourceSpec(
+            capacity_kw=config.wind.capacity_kw,
+            mean_wind_speed_mps=config.wind.wind_speed_mean_mps,
+            cut_in_speed_mps=config.wind.cut_in_speed_mps,
+            rated_speed_mps=config.wind.rated_speed_mps,
+            cut_out_speed_mps=config.wind.cut_out_speed_mps,
+            efficiency=config.wind.wind_efficiency,
+            inverter=config.wind.inverter_spec(),
+        )
+        if config.wind
+        else None
+    )
+    statcom_specs = tuple(item.component_spec() for item in config.statcoms)
+    pv_req_q = (
+        (config.pv.q_setpoint_kvar,) * config.time_steps
+        if config.pv and config.pv.reactive_control_mode == "fixed_q"
+        else ()
+    )
+    wind_req_q = (
+        (config.wind.q_setpoint_kvar,) * config.time_steps
+        if config.wind and config.wind.reactive_control_mode == "fixed_q"
+        else ()
+    )
+    batt_req_q = (
+        (config.battery.q_setpoint_kvar,) * config.time_steps
+        if config.battery and config.battery.reactive_control_mode == "fixed_q"
+        else ()
+    )
     inputs = MicrogridInput(
         load_kw=profiles["load_kw"],
         renewable_generation_kw=tuple(
@@ -317,6 +426,13 @@ def run_simulation(
         scheduled_dispatch=schedule,
         load_specs=config.loads,
         load_profiles_kw=profiles.get("load_profiles_kw", ()) if config.loads else (),
+        battery_dispatch_policy=config.battery.dispatch_policy if config.battery else "clip",
+        pv_spec=pv_spec,
+        wind_spec=wind_spec,
+        statcoms=statcom_specs,
+        pv_requested_reactive_kvar=pv_req_q,
+        wind_requested_reactive_kvar=wind_req_q,
+        battery_requested_reactive_kvar=batt_req_q,
     )
     simulation = TimeSeriesMicrogridSimulator().simulate(inputs)
     flow_rows, bus_rows, line_rows, flow_log = _power_flow(config, profiles, simulation)
@@ -351,6 +467,16 @@ def run_simulation(
                 sort_keys=True,
             ),
             "power_balance_error_kw": simulation.power_balance_error_kw[step],
+            "pv_reactive_kvar": simulation.pv_reactive_kvar[step] if simulation.pv_reactive_kvar else 0.0,
+            "wind_reactive_kvar": simulation.wind_reactive_kvar[step] if simulation.wind_reactive_kvar else 0.0,
+            "battery_reactive_kvar": simulation.battery_reactive_kvar[step] if simulation.battery_reactive_kvar else 0.0,
+            "statcom_reactive_kvar": json.dumps(
+                {
+                    item.id: simulation.statcom_reactive_kvar[idx][step]
+                    for idx, item in enumerate(config.statcoms)
+                } if simulation.statcom_reactive_kvar else {},
+                sort_keys=True,
+            ),
         }
         for step in range(config.time_steps)
     ]
@@ -362,13 +488,15 @@ def run_simulation(
             "battery_power_kw", "battery_soc", "grid_import_kw", "grid_export_kw",
             "pv_curtailed_kw", "wind_curtailed_kw", "renewable_curtailment_kw",
             "unserved_load_kw", "load_shedding_kw", "load_served_fraction",
-            "power_balance_error_kw",
+            "power_balance_error_kw", "pv_reactive_kvar", "wind_reactive_kvar",
+            "battery_reactive_kvar", "statcom_reactive_kvar",
         ),
     )
     flow_fields = (
         "step", "time_hours", "converged", "constraint_feasible", "active_losses_kw",
         "reactive_losses_kvar", "maximum_line_loading_percent", "constraint_violations",
-        "topology_valid", "topology_errors", "switch_states", "switching_cost", "failure_reason",
+        "topology_valid", "topology_errors", "switch_states", "switching_cost",
+        "reactive_dispatch", "failure_reason",
     )
     _write_csv(run_directory / "power_flow.csv", flow_rows, flow_fields)
     _write_csv(
@@ -418,6 +546,20 @@ def run_simulation(
         json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
     )
     with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
+        for intervention in simulation.battery_interventions:
+            stream.write(
+                f"battery_intervention step={intervention.step} "
+                f"requested_kw={intervention.requested_power_kw:.4f} "
+                f"applied_kw={intervention.applied_power_kw:.4f} "
+                f"reason={intervention.reason}\n"
+            )
+        for reactive_item in simulation.reactive_interventions:
+            stream.write(
+                f"reactive_intervention device={reactive_item.device_id} "
+                f"requested_kvar={reactive_item.requested_reactive_kvar:.4f} "
+                f"applied_kvar={reactive_item.applied_reactive_kvar:.4f} "
+                f"reason={reactive_item.reason}\n"
+            )
         stream.write("\n".join(flow_log))
         stream.write(f"\ncompleted runtime_seconds={runtime:.6f}\n")
     return run_directory

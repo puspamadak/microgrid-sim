@@ -3,13 +3,21 @@
 from dataclasses import dataclass
 from math import isfinite, isnan
 
-from gridtwin.components.battery import BatterySpec
+from gridtwin.components.battery import (
+    BatteryDispatchPolicy,
+    BatteryIntervention,
+    BatterySpec,
+)
 from gridtwin.components.load import PriorityLoadSpec
+from gridtwin.components.reactive import ReactiveDispatchResult
+from gridtwin.components.solar import SolarPVSpec
+from gridtwin.components.statcom import STATCOMSpec
+from gridtwin.components.wind import WindSourceSpec
 
 
 @dataclass(frozen=True)
 class ScheduledEnergyDispatch:
-    """Full interval dispatch from an optimizer; powers use kW and SOC is fractional."""
+    """Full interval dispatch from an optimizer; powers use kW/kvar and SOC is fractional."""
 
     pv_generation_kw: tuple[float, ...]
     wind_generation_kw: tuple[float, ...]
@@ -18,6 +26,10 @@ class ScheduledEnergyDispatch:
     grid_import_kw: tuple[float, ...]
     grid_export_kw: tuple[float, ...]
     unserved_load_kw: tuple[float, ...]
+    pv_reactive_kvar: tuple[float, ...] = ()
+    wind_reactive_kvar: tuple[float, ...] = ()
+    battery_reactive_kvar: tuple[float, ...] = ()
+    statcom_reactive_kvar: tuple[tuple[float, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -36,6 +48,13 @@ class MicrogridInput:
     scheduled_dispatch: ScheduledEnergyDispatch | None = None
     load_specs: tuple[PriorityLoadSpec, ...] = ()
     load_profiles_kw: tuple[tuple[float, ...], ...] = ()
+    battery_dispatch_policy: BatteryDispatchPolicy = "clip"
+    pv_spec: SolarPVSpec | None = None
+    wind_spec: WindSourceSpec | None = None
+    statcoms: tuple[STATCOMSpec, ...] = ()
+    pv_requested_reactive_kvar: tuple[float, ...] = ()
+    wind_requested_reactive_kvar: tuple[float, ...] = ()
+    battery_requested_reactive_kvar: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.load_kw or len(self.load_kw) != len(self.renewable_generation_kw):
@@ -77,6 +96,17 @@ class MicrogridInput:
                 raise ValueError(f"{label} must be nonnegative")
         if self.battery is not None and not self.battery.min_soc <= self.initial_soc <= self.battery.max_soc:
             raise ValueError("initial_soc must be within battery SOC limits")
+        if self.battery_dispatch_policy not in ("clip", "reject"):
+            raise ValueError("battery_dispatch_policy must be 'clip' or 'reject'")
+        for label, profile in (
+            ("pv_requested_reactive_kvar", self.pv_requested_reactive_kvar),
+            ("wind_requested_reactive_kvar", self.wind_requested_reactive_kvar),
+            ("battery_requested_reactive_kvar", self.battery_requested_reactive_kvar),
+        ):
+            if profile and len(profile) != steps:
+                raise ValueError(f"{label} must match the load profile length")
+            if any(not isfinite(value) for value in profile):
+                raise ValueError(f"{label} values must be finite")
         if self.scheduled_dispatch is not None:
             schedule = self.scheduled_dispatch
             profiles = (
@@ -108,7 +138,7 @@ class MicrogridInput:
 
 @dataclass(frozen=True)
 class SimulationResult:
-    """Simulator output; power is kW and SOC is a fraction."""
+    """Simulator output; power is kW/kvar and SOC is a fraction."""
 
     grid_import_kw: tuple[float, ...]
     grid_export_kw: tuple[float, ...]
@@ -123,3 +153,11 @@ class SimulationResult:
     power_balance_error_kw: tuple[float, ...] = ()
     load_shedding_kw: tuple[tuple[float, ...], ...] = ()
     load_served_fraction: tuple[tuple[float, ...], ...] = ()
+    battery_interventions: tuple[BatteryIntervention, ...] = ()
+    battery_self_discharge_kwh: tuple[float, ...] = ()
+    battery_degradation_cost: tuple[float, ...] = ()
+    pv_reactive_kvar: tuple[float, ...] = ()
+    wind_reactive_kvar: tuple[float, ...] = ()
+    battery_reactive_kvar: tuple[float, ...] = ()
+    statcom_reactive_kvar: tuple[tuple[float, ...], ...] = ()
+    reactive_interventions: tuple[ReactiveDispatchResult, ...] = ()

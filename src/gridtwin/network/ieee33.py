@@ -9,6 +9,8 @@ from pathlib import Path
 
 import yaml
 
+from gridtwin.components.inverter import InverterSpec
+from gridtwin.components.statcom import VoltVarCurve
 from gridtwin.network.base import (
     BusResult,
     ConstraintViolation,
@@ -121,8 +123,12 @@ class IEEE33Config:
         profiles = (self.load_scale,) + tuple(
             profile
             for asset in self.pv + self.wind
-            for profile in (asset.generation_kw,)
-        ) + tuple(asset.injection_kw for asset in self.batteries) + tuple(
+            for profile in (asset.generation_kw, asset.reactive_power_kvar)
+        ) + tuple(
+            profile
+            for asset in self.batteries
+            for profile in (asset.injection_kw, asset.reactive_power_kvar)
+        ) + tuple(
             asset.q_injection_kvar for asset in self.statcoms
         )
         _validate_profile_lengths(profiles)
@@ -142,8 +148,11 @@ class IEEE33Config:
             for profile in (
                 self.load_scale,
                 *(asset.generation_kw for asset in self.pv),
+                *(asset.reactive_power_kvar for asset in self.pv),
                 *(asset.generation_kw for asset in self.wind),
+                *(asset.reactive_power_kvar for asset in self.wind),
                 *(asset.injection_kw for asset in self.batteries),
+                *(asset.reactive_power_kvar for asset in self.batteries),
                 *(asset.q_injection_kvar for asset in self.statcoms),
             )
         )
@@ -173,7 +182,14 @@ def load_ieee33_config(path: str | Path) -> IEEE33Config:
         records = []
         for record in values.get(key, ()):
             item = dict(record)
-            item[profile_key] = tuple(item[profile_key])
+            if profile_key in item:
+                item[profile_key] = tuple(item[profile_key])
+            if "reactive_power_kvar" in item:
+                item["reactive_power_kvar"] = tuple(item["reactive_power_kvar"])
+            if "inverter" in item and isinstance(item["inverter"], dict):
+                item["inverter"] = InverterSpec(**item["inverter"])
+            if "volt_var_curve" in item and isinstance(item["volt_var_curve"], dict):
+                item["volt_var_curve"] = VoltVarCurve(**item["volt_var_curve"])
             records.append(record_type(**item))
         values[key] = tuple(records)
     return IEEE33Config(**values)

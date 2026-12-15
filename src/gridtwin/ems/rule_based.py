@@ -1,5 +1,6 @@
 """Deterministic battery-first dispatch for renewable energy balance."""
 
+from gridtwin.components.battery import step_battery
 from gridtwin.ems.base import Dispatch, EnergyManagementInput
 
 
@@ -8,36 +9,40 @@ class RuleBasedEnergyManager:
 
     def dispatch(self, inputs: EnergyManagementInput) -> Dispatch:
         soc = inputs.initial_soc
+        previous_power_kw: float | None = None
         charge_profile = []
         discharge_profile = []
-        soc_profile = []
 
-        for load_kw, renewable_kw in zip(inputs.load_forecast_kw, inputs.renewable_forecast_kw):
+        for step, (load_kw, renewable_kw) in enumerate(
+            zip(inputs.load_forecast_kw, inputs.renewable_forecast_kw)
+        ):
             surplus_kw = max(0.0, renewable_kw - load_kw)
             deficit_kw = max(0.0, load_kw - renewable_kw)
-            charge_limit = min(
-                inputs.battery.max_charge_power_kw,
-                max(0.0, inputs.battery.max_soc - soc)
-                * inputs.battery.capacity_kwh
-                / (inputs.battery.charge_efficiency * inputs.timestep_hours),
+            min_power_kw, max_power_kw = inputs.battery.feasible_power_bounds_kw(
+                soc=soc,
+                timestep_hours=inputs.timestep_hours,
+                previous_power_kw=previous_power_kw,
             )
-            charge_kw = min(surplus_kw, charge_limit)
-            discharge_limit = min(
-                inputs.battery.max_discharge_power_kw,
-                max(0.0, soc - inputs.battery.min_soc)
-                * inputs.battery.capacity_kwh
-                * inputs.battery.discharge_efficiency
-                / inputs.timestep_hours,
+            if surplus_kw > 0.0:
+                desired_power_kw = -surplus_kw
+            elif deficit_kw > 0.0:
+                desired_power_kw = deficit_kw
+            else:
+                desired_power_kw = 0.0
+            bounded_power_kw = min(max_power_kw, max(min_power_kw, desired_power_kw))
+            outcome = step_battery(
+                inputs.battery,
+                soc=soc,
+                requested_power_kw=bounded_power_kw,
+                timestep_hours=inputs.timestep_hours,
+                step=step,
+                previous_power_kw=previous_power_kw,
+                policy="clip",
             )
-            discharge_kw = min(deficit_kw, discharge_limit)
-            soc += (
-                charge_kw * inputs.battery.charge_efficiency
-                - discharge_kw / inputs.battery.discharge_efficiency
-            ) * inputs.timestep_hours / inputs.battery.capacity_kwh
-            soc = min(inputs.battery.max_soc, max(inputs.battery.min_soc, soc))
-            charge_profile.append(charge_kw)
-            discharge_profile.append(discharge_kw)
-            soc_profile.append(soc)
+            soc = outcome.soc_after
+            previous_power_kw = outcome.applied_power_kw
+            charge_profile.append(outcome.charge_power_kw)
+            discharge_profile.append(outcome.discharge_power_kw)
 
         dispatch = Dispatch(tuple(charge_profile), tuple(discharge_profile))
         return dispatch.validate_for(inputs)

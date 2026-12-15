@@ -22,11 +22,28 @@ The `src/gridtwin/` package separates shared contracts and records (`core/`), co
 
 ## Model conventions
 
-Power and energy are represented in kW and kWh; time-series step sizes are in hours internally; SOC is a fraction. The baseline storage balance is
+Power and energy are represented in kW and kWh; reactive power is in kvar and apparent power in kVA; time-series step sizes are in hours internally; SOC is a fraction. Battery power uses generator convention: positive `battery_power_kw` discharges into the microgrid/network and negative power charges. With optional hourly self-discharge rate $r_{\text{sd}} \in [0, 1)$, the energy update over $\Delta t$ hours is:
 
-`E[t+1] = E[t] + (eta_charge * P_charge[t] - P_discharge[t] / eta_discharge) * delta_t`
+- Retention after self-discharge: $E_{\text{sd}} = E_t (1 - r_{\text{sd}})^{\Delta t}$
+- Discharging ($P_t \ge 0$): $E_{t+1} = E_{\text{sd}} - \frac{P_t \Delta t}{\eta_d}$
+- Charging ($P_t < 0$): $E_{t+1} = E_{\text{sd}} + \eta_c |P_t| \Delta t$
 
-where charge/discharge powers are nonnegative kW, energy is kWh, efficiencies are fractions, and `delta_t` is hours. This equation tracks energy over time; it does not solve an electrical network. AC power flow instead solves bus voltage magnitudes and angles, branch flows, and losses for each snapshot, subject to the supplied network and injection data. The IEEE 33-bus implementation does not model transient or dynamic stability.
+`step_battery` enforces power ratings, SOC bounds, and optional charge/discharge ramp rates according to `dispatch_policy` (`clip` or `reject`), reporting every intervention explicitly. AC power flow instead solves bus voltage magnitudes and angles, branch flows, and losses for each snapshot, subject to the supplied network and injection data. The IEEE 33-bus implementation does not model transient or dynamic stability.
+
+## Inverter Capability, STATCOMs, and Reactive Power Control
+
+PV, wind, and battery inverters accept optional `InverterSpec` ratings (`apparent_power_kva`, `min_power_factor`, `priority_mode` in `active_priority` or `reactive_priority`, and reactive bounds) enforcing $P^2 + Q^2 \le S_{\text{rated}}^2$. STATCOMs (`STATCOMSpec` / `STATCOMConfig`) support `fixed_q`, `voltage_regulation`, and `volt_var_droop` modes with rated/min/max kvar limits and optional ramp-rate constraints. Reactive power is never treated as unlimited; all devices expose bounded dispatch through `ReactivePowerDevice` and `RuleBasedReactivePowerManager`, including optional voltage-dependent `volt_var` droop control.
+
+In pandapower AC simulations:
+- `fixed_q` and `volt_var_droop` STATCOMs are represented as controllable shunts (`pp.create_shunt`, `q_mvar = -q_kvar / 1000`). Because a pandapower shunt is a constant-impedance element at nominal voltage, actual delivered reactive power scales with $V_{\text{pu}}^2$ rather than remaining current-limited.
+- `voltage_regulation` STATCOMs are represented as steady-state PV-bus `pp.create_gen` elements (`p_mw = 0`, `enforce_q_lims=True`), which saturate to PQ buses at ramp- and rating-clamped `[min_q_mvar, max_q_mvar]` limits and do not model transient converter dynamics.
+
+See `examples/ieee33-reactive.yaml` for a full YAML configuration:
+
+```bash
+gridtwin validate-config examples/ieee33-reactive.yaml
+gridtwin simulate --config examples/ieee33-reactive.yaml
+```
 
 ## PV, Wind, and Household Load Profiles
 

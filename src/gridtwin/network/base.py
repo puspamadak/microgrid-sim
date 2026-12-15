@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 from typing import Protocol, TYPE_CHECKING
 
+from gridtwin.components.reactive import ReactiveDispatchResult
 from gridtwin.network.validation import _validate_bus
 
 if TYPE_CHECKING:
@@ -69,6 +70,7 @@ class PowerFlowSnapshot:
     topology_errors: tuple[str, ...] = ()
     switch_states: tuple[tuple[str, bool], ...] = ()
     switching_cost: float = 0.0
+    reactive_dispatch: tuple[ReactiveDispatchResult, ...] = ()
 
     @property
     def feasible(self) -> bool:

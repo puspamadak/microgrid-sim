@@ -8,6 +8,7 @@ from typing import Callable, Sequence
 
 from gridtwin.components.battery import BatterySpec
 from gridtwin.components.load import PriorityLoadSpec
+from gridtwin.components.statcom import STATCOMSpec
 from gridtwin.optimization.framework import (
     DecisionVariable,
     FunctionalConstraint,
@@ -46,6 +47,7 @@ class EMSOptimizationInputs:
     load_max_served_fractions: tuple[float, ...] = ()
     load_interruptible: tuple[bool, ...] = ()
     load_specs: tuple[PriorityLoadSpec, ...] = ()
+    statcoms: tuple[STATCOMSpec, ...] = ()
 
     def __post_init__(self) -> None:
         horizon = len(self.pv_available_kw)
@@ -136,6 +138,7 @@ class EMSDispatch:
     state_of_charge: tuple[float, ...]
     pv_curtailed_kw: tuple[float, ...]
     wind_curtailed_kw: tuple[float, ...]
+    statcom_q_kvar: tuple[tuple[float, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -215,6 +218,18 @@ class EMSOptimizationProblem:
                     )
                 )
             indices["load_shed"] = tuple(shed_indices)
+            statcom_indices: list[int] = []
+            for statcom_index, statcom in enumerate(inputs.statcoms):
+                statcom_indices.append(len(variables))
+                variables.append(
+                    DecisionVariable(
+                        f"statcom_{statcom_index}_q[{timestep}]",
+                        statcom.effective_min_q_kvar,
+                        statcom.effective_max_q_kvar,
+                        "kvar",
+                    )
+                )
+            indices["statcom_q"] = tuple(statcom_indices)
             self._indices.append(indices)
 
         self.variables = tuple(variables)
@@ -242,11 +257,17 @@ class EMSOptimizationProblem:
         indices = self._indices[timestep]["load_shed"]
         return decision[indices[priority]]  # type: ignore[index]
 
+    def _statcom_q(self, decision: tuple[float, ...], timestep: int, statcom_index: int) -> float:
+        indices = self._indices[timestep]["statcom_q"]
+        return decision[indices[statcom_index]]  # type: ignore[index]
+
     def _soc_trajectory(self, decision: tuple[float, ...]) -> tuple[float, ...]:
         inputs = self.inputs
         soc = inputs.initial_soc
+        retention = (1.0 - inputs.battery.self_discharge_rate_per_hour) ** inputs.timestep_hours
         trajectory: list[float] = []
         for timestep in range(inputs.horizon_steps):
+            soc *= retention
             power = self._value(decision, timestep, "battery_power")
             if power >= 0:
                 soc -= power * inputs.timestep_hours / (
@@ -259,6 +280,11 @@ class EMSOptimizationProblem:
 
     def _operating_cost(self, decision: tuple[float, ...]) -> float:
         inputs = self.inputs
+        degradation_per_kwh = (
+            inputs.battery_degradation_per_kwh
+            if inputs.battery_degradation_per_kwh > 0.0
+            else inputs.battery.degradation_cost_per_kwh
+        )
         total_cost = 0.0
         for timestep in range(inputs.horizon_steps):
             interval_hours = inputs.timestep_hours
@@ -276,7 +302,7 @@ class EMSOptimizationProblem:
             total_cost += interval_hours * (
                 self._value(decision, timestep, "grid_import") * inputs.import_price_per_kwh[timestep]
                 - self._value(decision, timestep, "grid_export") * inputs.export_price_per_kwh[timestep]
-                + abs(self._value(decision, timestep, "battery_power")) * inputs.battery_degradation_per_kwh
+                + abs(self._value(decision, timestep, "battery_power")) * degradation_per_kwh
                 + (pv_curtailed + wind_curtailed) * inputs.curtailment_penalty_per_kwh
                 + weighted_shed * inputs.unserved_energy_penalty_per_kwh
             )
@@ -414,6 +440,44 @@ class EMSOptimizationProblem:
                     return high_fraction - low_fraction
 
                 constraints.append(FunctionalConstraint(f"load_priority[{timestep},{priority}]", priority_shed))
+            if timestep > 0:
+                if inputs.battery.max_discharge_ramp_kw_per_hour is not None:
+                    limit = inputs.battery.max_discharge_ramp_kw_per_hour * inputs.timestep_hours
+                    constraints.append(
+                        FunctionalConstraint(
+                            f"battery_discharge_ramp[{timestep}]",
+                            lambda decision, t=timestep, max_delta=limit: (
+                                self._value(decision, t, "battery_power")
+                                - self._value(decision, t - 1, "battery_power")
+                            )
+                            - max_delta,
+                        )
+                    )
+                if inputs.battery.max_charge_ramp_kw_per_hour is not None:
+                    limit = inputs.battery.max_charge_ramp_kw_per_hour * inputs.timestep_hours
+                    constraints.append(
+                        FunctionalConstraint(
+                            f"battery_charge_ramp[{timestep}]",
+                            lambda decision, t=timestep, max_delta=limit: (
+                                self._value(decision, t - 1, "battery_power")
+                                - self._value(decision, t, "battery_power")
+                            )
+                            - max_delta,
+                        )
+                    )
+                for statcom_index, statcom in enumerate(inputs.statcoms):
+                    if statcom.max_ramp_rate_kvar_per_hour is not None:
+                        limit = statcom.max_ramp_rate_kvar_per_hour * inputs.timestep_hours
+                        constraints.append(
+                            FunctionalConstraint(
+                                f"statcom_{statcom_index}_ramp[{timestep}]",
+                                lambda decision, t=timestep, idx=statcom_index, max_delta=limit: abs(
+                                    self._statcom_q(decision, t, idx)
+                                    - self._statcom_q(decision, t - 1, idx)
+                                )
+                                - max_delta,
+                            )
+                        )
         return tuple(constraints)
 
     def decode(self, decision: Sequence[float]) -> EMSDispatch:
@@ -431,6 +495,10 @@ class EMSOptimizationProblem:
         battery_power = tuple(
             self._value(vector, t, "battery_power") for t in range(inputs.horizon_steps)
         )
+        statcom_q = tuple(
+            tuple(self._statcom_q(vector, t, idx) for t in range(inputs.horizon_steps))
+            for idx in range(len(inputs.statcoms))
+        )
         return EMSDispatch(
             pv_used_kw=pv_used,
             wind_used_kw=wind_used,
@@ -443,6 +511,7 @@ class EMSOptimizationProblem:
             state_of_charge=self._soc_trajectory(vector),
             pv_curtailed_kw=tuple(inputs.pv_available_kw[t] - value for t, value in enumerate(pv_used)),
             wind_curtailed_kw=tuple(inputs.wind_available_kw[t] - value for t, value in enumerate(wind_used)),
+            statcom_q_kvar=statcom_q,
         )
 
 

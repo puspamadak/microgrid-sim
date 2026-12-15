@@ -9,6 +9,7 @@ from gridtwin.ems.load_priority import (
     DemandResponseManager,
     LoadPriorityManager,
 )
+from gridtwin.ems.reactive_power import RuleBasedReactivePowerManager
 
 __all__ = (
     "DemandResponseAction",
@@ -16,4 +17,5 @@ __all__ = (
     "EMSNetworkMetrics",
     "LoadPriorityManager",
     "MultiObjectiveEMSOptimizationProblem",
+    "RuleBasedReactivePowerManager",
 )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from math import isfinite, pi, sqrt
 
+from gridtwin.components.reactive import InverterReactiveDevice
 from gridtwin.network.base import (
     BusResult,
     ConstraintViolation,
@@ -13,6 +14,12 @@ from gridtwin.network.base import (
     PowerFlowSnapshot,
 )
 from gridtwin.network.custom import CustomNetwork
+from gridtwin.network.reactive_solver import (
+    InverterElement,
+    create_statcom_element,
+    solve_step_with_reactive_control,
+    validate_statcom_buses,
+)
 
 
 def _at(profile: tuple[float, ...], step: int) -> float:
@@ -102,27 +109,78 @@ class CustomNetworkSimulator:
                         name=load.name,
                     )
                 )
-        generators = [
-            pp.create_sgen(network, bus=generator.bus - 1, p_mw=0.0, q_mvar=0.0, name=generator.name)
-            for generator in config.generators
-        ]
-        batteries = [
-            pp.create_storage(
-                network,
-                bus=battery.bus - 1,
-                p_mw=0.0,
-                max_e_mwh=battery.capacity_kwh / 1000,
-                soc_percent=battery.initial_soc * 100,
-                name=battery.name,
+        generator_elements = tuple(
+            InverterElement(
+                key=f"gen_{idx}",
+                table="sgen",
+                index=int(pp.create_sgen(network, bus=generator.bus - 1, p_mw=0.0, q_mvar=0.0, name=generator.name)),
+                device=InverterReactiveDevice(
+                    device_id=generator.name,
+                    device_kind="wind" if generator.technology == "wind" else "pv",
+                    bus=generator.bus,
+                    inverter=generator.inverter,
+                    control_mode=generator.reactive_control_mode,
+                    q_setpoint_kvar=generator.reactive_power_kvar[0],
+                    target_power_factor=generator.target_power_factor,
+                    reactive_injection_sign=generator.reactive_injection_sign,
+                    volt_var_curve=generator.volt_var_curve,
+                ),
+                active_profile_kw=generator.active_power_kw,
+                reactive_profile_kvar=generator.reactive_power_kvar,
+                switching_profile=generator.switching_profile,
+                legacy_unconstrained_q=(
+                    generator.inverter is None
+                    and generator.reactive_control_mode == "unity"
+                    and any(abs(value) > 1e-9 for value in generator.reactive_power_kvar)
+                ),
             )
-            for battery in config.batteries
-        ]
-        statcoms = [
-            pp.create_sgen(network, bus=item.bus - 1, p_mw=0.0, q_mvar=0.0, name=item.name)
-            for item in config.statcoms
-        ]
+            for idx, generator in enumerate(config.generators)
+        )
+        battery_elements = tuple(
+            InverterElement(
+                key=f"battery_{idx}",
+                table="storage",
+                index=int(
+                    pp.create_storage(
+                        network,
+                        bus=battery.bus - 1,
+                        p_mw=0.0,
+                        max_e_mwh=battery.capacity_kwh / 1000,
+                        soc_percent=battery.initial_soc * 100,
+                        name=battery.name,
+                    )
+                ),
+                device=InverterReactiveDevice(
+                    device_id=battery.name,
+                    device_kind="battery",
+                    bus=battery.bus,
+                    inverter=battery.inverter,
+                    control_mode=battery.reactive_control_mode,
+                    q_setpoint_kvar=battery.reactive_power_kvar[0],
+                    volt_var_curve=battery.volt_var_curve,
+                    allow_negative_active=True,
+                ),
+                active_profile_kw=battery.injection_kw,
+                reactive_profile_kvar=battery.reactive_power_kvar,
+            )
+            for idx, battery in enumerate(config.batteries)
+        )
+        statcom_specs = tuple(item.to_spec() for item in config.statcoms)
+        validate_statcom_buses(statcom_specs)
+        statcom_elements = tuple(
+            create_statcom_element(
+                pp,
+                network,
+                key=f"statcom_{idx}",
+                spec=spec,
+                q_profile_kvar=item.reactive_power_kvar,
+            )
+            for idx, (item, spec) in enumerate(zip(config.statcoms, statcom_specs))
+        )
+        inverter_elements = generator_elements + battery_elements
+        previous_statcom_q: dict[str, float] = {}
 
-        snapshots = []
+        snapshots: list[PowerFlowSnapshot] = []
         for step in range(config.time_steps):
             for index, item in zip(loads, config.loads):
                 if not _on(item.switching_profile, step):
@@ -147,28 +205,20 @@ class CustomNetworkSimulator:
                     )
                     network.shunt.at[index, "p_mw"] = p_kw / 1000
                     network.shunt.at[index, "q_mvar"] = q_kvar / 1000
-            for index, item in zip(generators, config.generators):
-                if _on(item.switching_profile, step):
-                    network.sgen.at[index, "p_mw"] = _at(item.active_power_kw, step) / 1000
-                    network.sgen.at[index, "q_mvar"] = _at(item.reactive_power_kvar, step) / 1000
-                else:
-                    network.sgen.at[index, "p_mw"] = 0.0
-                    network.sgen.at[index, "q_mvar"] = 0.0
-            for index, item in zip(batteries, config.batteries):
-                network.storage.at[index, "p_mw"] = -_at(item.injection_kw, step) / 1000
-            for index, item in zip(statcoms, config.statcoms):
-                network.sgen.at[index, "q_mvar"] = _at(item.reactive_power_kvar, step) / 1000
-            try:
-                pp.runpp(
-                    network,
-                    algorithm=config.algorithm,
-                    max_iteration=config.max_iterations,
-                    tolerance_mva=config.tolerance_mva,
-                    calculate_voltage_angles=True,
-                    init="flat",
-                )
-            except LoadflowNotConverged as error:
-                raise PowerFlowConvergenceError(step, str(error)) from error
+            reactive_dispatch, previous_statcom_q = solve_step_with_reactive_control(
+                pp,
+                LoadflowNotConverged,
+                network,
+                step=step,
+                algorithm=config.algorithm,
+                max_iterations=config.max_iterations,
+                tolerance_mva=config.tolerance_mva,
+                timestep_hours=config.timestep_hours,
+                inverters=inverter_elements,
+                statcoms=statcom_elements,
+                previous_statcom_q=previous_statcom_q,
+                snapshots=tuple(snapshots),
+            )
 
             buses = tuple(
                 BusResult(
@@ -225,6 +275,7 @@ class CustomNetworkSimulator:
                     total_active_losses_kw=sum(line.active_loss_kw for line in lines),
                     total_reactive_losses_kvar=sum(line.reactive_loss_kvar for line in lines),
                     constraint_violations=tuple(violations),
+                    reactive_dispatch=reactive_dispatch,
                 )
             )
 

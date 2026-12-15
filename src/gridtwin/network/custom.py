@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from typing import Literal, Sequence
+
+from gridtwin.components.inverter import InverterSpec
+from gridtwin.components.statcom import STATCOMMode, STATCOMSpec, VoltVarCurve
 
 
 def _profile(values: float | Sequence[float], label: str, *, nonnegative: bool = False) -> tuple[float, ...]:
@@ -61,6 +64,11 @@ class CustomGenerator:
     name: str
     technology: str
     switching_profile: tuple[bool, ...] = (True,)
+    inverter: InverterSpec | None = None
+    reactive_control_mode: Literal["unity", "fixed_q", "constant_pf", "volt_var"] = "unity"
+    target_power_factor: float = 1.0
+    reactive_injection_sign: int = 1
+    volt_var_curve: VoltVarCurve = field(default_factory=VoltVarCurve)
 
 
 @dataclass(frozen=True)
@@ -71,6 +79,11 @@ class CustomPVSpec:
     reactive_power_kvar: float | Sequence[float] = 0.0
     name: str = "pv"
     switching_profile: tuple[bool, ...] = (True,)
+    inverter: InverterSpec | None = None
+    reactive_control_mode: Literal["unity", "fixed_q", "constant_pf", "volt_var"] = "unity"
+    target_power_factor: float = 1.0
+    reactive_injection_sign: int = 1
+    volt_var_curve: VoltVarCurve = field(default_factory=VoltVarCurve)
 
 
 @dataclass(frozen=True)
@@ -81,6 +94,11 @@ class CustomWindSpec:
     reactive_power_kvar: float | Sequence[float] = 0.0
     name: str = "wind"
     switching_profile: tuple[bool, ...] = (True,)
+    inverter: InverterSpec | None = None
+    reactive_control_mode: Literal["unity", "fixed_q", "constant_pf", "volt_var"] = "unity"
+    target_power_factor: float = 1.0
+    reactive_injection_sign: int = 1
+    volt_var_curve: VoltVarCurve = field(default_factory=VoltVarCurve)
 
 
 @dataclass(frozen=True)
@@ -90,6 +108,10 @@ class CustomBattery:
     capacity_kwh: float
     initial_soc: float
     name: str
+    reactive_power_kvar: tuple[float, ...] = (0.0,)
+    inverter: InverterSpec | None = None
+    reactive_control_mode: Literal["unity", "fixed_q", "volt_var"] = "unity"
+    volt_var_curve: VoltVarCurve = field(default_factory=VoltVarCurve)
 
 
 @dataclass(frozen=True)
@@ -97,6 +119,45 @@ class CustomSTATCOM:
     bus: int
     reactive_power_kvar: tuple[float, ...]
     name: str
+    rated_reactive_power_kvar: float | None = None
+    min_reactive_power_kvar: float | None = None
+    max_reactive_power_kvar: float | None = None
+    mode: STATCOMMode = "fixed_q"
+    voltage_setpoint_pu: float = 1.0
+    max_ramp_rate_kvar_per_hour: float | None = None
+    volt_var_curve: VoltVarCurve = field(default_factory=VoltVarCurve)
+
+    def to_spec(self) -> STATCOMSpec:
+        """Build a validated ``STATCOMSpec`` for this custom STATCOM."""
+
+        if self.rated_reactive_power_kvar is not None:
+            rated = self.rated_reactive_power_kvar
+        else:
+            candidates = [abs(value) for value in self.reactive_power_kvar]
+            if self.min_reactive_power_kvar is not None:
+                candidates.append(abs(self.min_reactive_power_kvar))
+            if self.max_reactive_power_kvar is not None:
+                candidates.append(abs(self.max_reactive_power_kvar))
+            rated = max(candidates, default=1.0)
+            if rated <= 0.0:
+                rated = 1.0
+        q_min_est = -rated if self.min_reactive_power_kvar is None else self.min_reactive_power_kvar
+        q_max_est = rated if self.max_reactive_power_kvar is None else self.max_reactive_power_kvar
+        initial_q = self.reactive_power_kvar[0]
+        if self.mode != "fixed_q" and not q_min_est <= initial_q <= q_max_est:
+            initial_q = min(q_max_est, max(q_min_est, initial_q))
+        return STATCOMSpec(
+            id=self.name,
+            bus=self.bus,
+            rated_reactive_power_kvar=rated,
+            min_reactive_power_kvar=self.min_reactive_power_kvar,
+            max_reactive_power_kvar=self.max_reactive_power_kvar,
+            mode=self.mode,
+            q_setpoint_kvar=initial_q,
+            voltage_setpoint_pu=self.voltage_setpoint_pu,
+            max_ramp_rate_kvar_per_hour=self.max_ramp_rate_kvar_per_hour,
+            volt_var_curve=self.volt_var_curve,
+        )
 
 
 @dataclass(frozen=True)
@@ -131,6 +192,7 @@ class CustomNetwork:
         profiles.extend(load.switching_profile for load in self.loads)
         profiles.extend(generator.switching_profile for generator in self.generators)
         profiles.extend(battery.injection_kw for battery in self.batteries)
+        profiles.extend(battery.reactive_power_kvar for battery in self.batteries)
         profiles.extend(statcom.reactive_power_kvar for statcom in self.statcoms)
         return max((len(profile) for profile in profiles), default=1)
 
@@ -307,6 +369,11 @@ class CustomNetworkBuilder:
         name: str = "generator",
         technology: str = "generic",
         switching_profile: Sequence[bool] | bool = True,
+        inverter: InverterSpec | None = None,
+        reactive_control_mode: Literal["unity", "fixed_q", "constant_pf", "volt_var"] = "unity",
+        target_power_factor: float = 1.0,
+        reactive_injection_sign: int = 1,
+        volt_var_curve: VoltVarCurve | None = None,
     ) -> CustomNetworkBuilder:
         self._check_bus(bus)
         if not name.strip() or not technology.strip():
@@ -314,7 +381,29 @@ class CustomNetworkBuilder:
         p = _profile(active_power_kw, "active_power_kw", nonnegative=True)
         q = _profile(reactive_power_kvar, "reactive_power_kvar")
         switch = self._switch_profile(switching_profile)
-        self._generators.append(CustomGenerator(bus, p, q, name, technology, switch))
+        if reactive_control_mode != "unity" and inverter is None:
+            raise ValueError("non-unity reactive_control_mode requires an inverter")
+        if not isfinite(target_power_factor) or not 0 < target_power_factor <= 1:
+            raise ValueError("target_power_factor must be in (0, 1]")
+        if reactive_injection_sign not in (-1, 1):
+            raise ValueError("reactive_injection_sign must be -1 or 1")
+        if inverter is not None and any(abs(value) > 1e-9 for value in q) and reactive_control_mode == "unity":
+            reactive_control_mode = "fixed_q"
+        self._generators.append(
+            CustomGenerator(
+                bus,
+                p,
+                q,
+                name,
+                technology,
+                switch,
+                inverter=inverter,
+                reactive_control_mode=reactive_control_mode,
+                target_power_factor=target_power_factor,
+                reactive_injection_sign=reactive_injection_sign,
+                volt_var_curve=volt_var_curve or VoltVarCurve(),
+            )
+        )
         return self
 
     def add_pv(
@@ -325,12 +414,22 @@ class CustomNetworkBuilder:
         reactive_power_kvar: float | Sequence[float] = 0.0,
         name: str = "pv",
         switching_profile: Sequence[bool] | bool = True,
+        inverter: InverterSpec | None = None,
+        reactive_control_mode: Literal["unity", "fixed_q", "constant_pf", "volt_var"] = "unity",
+        target_power_factor: float = 1.0,
+        reactive_injection_sign: int = 1,
+        volt_var_curve: VoltVarCurve | None = None,
     ) -> CustomNetworkBuilder:
         if isinstance(active_power_kw, CustomPVSpec):
             spec = active_power_kw
             reactive_power_kvar = spec.reactive_power_kvar
             name = spec.name
             switching_profile = spec.switching_profile
+            inverter = spec.inverter
+            reactive_control_mode = spec.reactive_control_mode
+            target_power_factor = spec.target_power_factor
+            reactive_injection_sign = spec.reactive_injection_sign
+            volt_var_curve = spec.volt_var_curve
             active_power_kw = spec.active_power_kw
         return self.add_generator(
             bus,
@@ -339,6 +438,11 @@ class CustomNetworkBuilder:
             name=name,
             technology="pv",
             switching_profile=switching_profile,
+            inverter=inverter,
+            reactive_control_mode=reactive_control_mode,
+            target_power_factor=target_power_factor,
+            reactive_injection_sign=reactive_injection_sign,
+            volt_var_curve=volt_var_curve,
         )
 
     def add_wind(
@@ -349,12 +453,22 @@ class CustomNetworkBuilder:
         reactive_power_kvar: float | Sequence[float] = 0.0,
         name: str = "wind",
         switching_profile: Sequence[bool] | bool = True,
+        inverter: InverterSpec | None = None,
+        reactive_control_mode: Literal["unity", "fixed_q", "constant_pf", "volt_var"] = "unity",
+        target_power_factor: float = 1.0,
+        reactive_injection_sign: int = 1,
+        volt_var_curve: VoltVarCurve | None = None,
     ) -> CustomNetworkBuilder:
         if isinstance(active_power_kw, CustomWindSpec):
             spec = active_power_kw
             reactive_power_kvar = spec.reactive_power_kvar
             name = spec.name
             switching_profile = spec.switching_profile
+            inverter = spec.inverter
+            reactive_control_mode = spec.reactive_control_mode
+            target_power_factor = spec.target_power_factor
+            reactive_injection_sign = spec.reactive_injection_sign
+            volt_var_curve = spec.volt_var_curve
             active_power_kw = spec.active_power_kw
         return self.add_generator(
             bus,
@@ -363,6 +477,11 @@ class CustomNetworkBuilder:
             name=name,
             technology="wind",
             switching_profile=switching_profile,
+            inverter=inverter,
+            reactive_control_mode=reactive_control_mode,
+            target_power_factor=target_power_factor,
+            reactive_injection_sign=reactive_injection_sign,
+            volt_var_curve=volt_var_curve,
         )
 
     def add_battery(
@@ -373,6 +492,10 @@ class CustomNetworkBuilder:
         capacity_kwh: float,
         initial_soc: float = 0.5,
         name: str = "battery",
+        reactive_power_kvar: float | Sequence[float] = 0.0,
+        inverter: InverterSpec | None = None,
+        reactive_control_mode: Literal["unity", "fixed_q", "volt_var"] = "unity",
+        volt_var_curve: VoltVarCurve | None = None,
     ) -> CustomNetworkBuilder:
         self._check_bus(bus)
         if not isfinite(capacity_kwh) or capacity_kwh <= 0:
@@ -381,24 +504,66 @@ class CustomNetworkBuilder:
             raise ValueError("initial_soc must be between 0 and 1")
         if not name.strip():
             raise ValueError("battery name must not be empty")
+        q = _profile(reactive_power_kvar, "reactive_power_kvar")
+        if inverter is None:
+            if reactive_control_mode != "unity":
+                raise ValueError("battery non-unity reactive_control_mode requires an inverter")
+            if any(abs(value) > 1e-9 for value in q):
+                raise ValueError("battery nonzero reactive_power_kvar requires an inverter")
+        elif any(abs(value) > 1e-9 for value in q) and reactive_control_mode == "unity":
+            reactive_control_mode = "fixed_q"
         self._batteries.append(
-            CustomBattery(bus, _profile(injection_kw, "injection_kw"), capacity_kwh, initial_soc, name)
+            CustomBattery(
+                bus,
+                _profile(injection_kw, "injection_kw"),
+                capacity_kwh,
+                initial_soc,
+                name,
+                reactive_power_kvar=q,
+                inverter=inverter,
+                reactive_control_mode=reactive_control_mode,
+                volt_var_curve=volt_var_curve or VoltVarCurve(),
+            )
         )
         return self
 
     def add_statcom(
         self,
         bus: int,
-        reactive_power_kvar: float | Sequence[float],
+        reactive_power_kvar: float | Sequence[float] = 0.0,
         *,
         name: str = "statcom",
+        rated_reactive_power_kvar: float | None = None,
+        min_reactive_power_kvar: float | None = None,
+        max_reactive_power_kvar: float | None = None,
+        mode: STATCOMMode = "fixed_q",
+        voltage_setpoint_pu: float = 1.0,
+        max_ramp_rate_kvar_per_hour: float | None = None,
+        volt_var_curve: VoltVarCurve | None = None,
     ) -> CustomNetworkBuilder:
         self._check_bus(bus)
         if not name.strip():
             raise ValueError("STATCOM name must not be empty")
-        self._statcoms.append(
-            CustomSTATCOM(bus, _profile(reactive_power_kvar, "reactive_power_kvar"), name)
+        q = _profile(reactive_power_kvar, "reactive_power_kvar")
+        statcom = CustomSTATCOM(
+            bus,
+            q,
+            name,
+            rated_reactive_power_kvar=rated_reactive_power_kvar,
+            min_reactive_power_kvar=min_reactive_power_kvar,
+            max_reactive_power_kvar=max_reactive_power_kvar,
+            mode=mode,
+            voltage_setpoint_pu=voltage_setpoint_pu,
+            max_ramp_rate_kvar_per_hour=max_ramp_rate_kvar_per_hour,
+            volt_var_curve=volt_var_curve or VoltVarCurve(),
         )
+        spec = statcom.to_spec()
+        if mode == "fixed_q":
+            q_min = spec.effective_min_q_kvar
+            q_max = spec.effective_max_q_kvar
+            if any(value < q_min - 1e-9 or value > q_max + 1e-9 for value in q):
+                raise ValueError(f"STATCOM reactive_power_kvar must lie within [{q_min}, {q_max}] kvar")
+        self._statcoms.append(statcom)
         return self
 
     def build(self) -> CustomNetwork:
@@ -412,6 +577,7 @@ class CustomNetworkBuilder:
             for profile in (component.active_power_kw, component.reactive_power_kvar)
         }
         profile_lengths.update(len(battery.injection_kw) for battery in self._batteries)
+        profile_lengths.update(len(battery.reactive_power_kvar) for battery in self._batteries)
         profile_lengths.update(len(statcom.reactive_power_kvar) for statcom in self._statcoms)
         profile_lengths.update(len(load.switching_profile) for load in self._loads)
         profile_lengths.update(len(generator.switching_profile) for generator in self._generators)
