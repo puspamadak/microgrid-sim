@@ -115,6 +115,19 @@ optimizer uses the same weighted continuous shedding variables and exposes weigh
 energy in kWh. Demand-response shifting is tracked separately; shifted energy must be recovered
 or explicitly cancelled.
 
+## Coordinated Dispatch
+
+`CoordinatedDispatchPipeline` provides a solver-independent execution pipeline for PV, wind,
+battery, grid, STATCOM, load, switch, and network constraints. A request/result pair preserves
+the original EMS decision and reports accepted and physically adjusted setpoints separately.
+The pipeline enforces active and reactive balance residuals, applies supply and equipment
+limits, performs lower-priority shedding first, and accepts an optional network-validator
+callback for voltage, thermal, and topology violations. Demand-response reductions are tracked
+separately from involuntary shedding.
+
+Reactive and network constraints do not imply dynamic frequency stability; network constraints
+refer only to independent steady-state AC power-flow snapshots.
+
 ## IEEE 33-Bus AC Power Flow
 
 Network settings and DER profiles are external YAML files. `examples/ieee33-base.yaml` runs the unmodified benchmark. `examples/ieee33-network.yaml` shows time-varying load scaling, PV, wind, battery dispatch, fixed-Q STATCOM injections, and a per-line thermal-rating overlay. Load a file with `load_ieee33_config(path)` and run it with `PandapowerIEEE33Simulator().simulate(NetworkInput(), config)`. Bus identifiers and configured line identifiers are 1-based; powers are kW/kvar. PV and wind values are nonnegative generation. Battery `injection_kw` is positive when discharging into the network and negative when charging. STATCOM `q_injection_kvar` is positive for reactive injection; the simplified representation is a fixed-Q generator, not a voltage-regulating or dynamic device. A singleton profile value is held constant across all time steps.

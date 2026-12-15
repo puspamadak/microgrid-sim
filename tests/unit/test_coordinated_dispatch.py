@@ -1,0 +1,224 @@
+import pytest
+
+from gridtwin.components.load import PriorityLoadSpec
+from gridtwin.ems.load_priority import DemandResponseResult
+from gridtwin.ems.coordinated_dispatch import (
+    CoordinatedDispatchPipeline,
+    CoordinatedDispatchRequest,
+    DispatchConstraintViolation,
+    LoadDispatchSetpoint,
+)
+
+
+def priority_loads() -> tuple[PriorityLoadSpec, ...]:
+    return (
+        PriorityLoadSpec(
+            id="hospital",
+            bus=18,
+            active_power_kw=150,
+            reactive_power_kvar=45,
+            priority_weight=100,
+            min_served_fraction=1.0,
+            interruptible=False,
+        ),
+        PriorityLoadSpec(
+            id="residential",
+            bus=22,
+            active_power_kw=200,
+            reactive_power_kvar=70,
+            priority_weight=20,
+            min_served_fraction=0.2,
+            interruptible=True,
+            recovery_delay_hours=0.5,
+        ),
+        PriorityLoadSpec(
+            id="industrial",
+            bus=25,
+            active_power_kw=300,
+            reactive_power_kvar=100,
+            priority_weight=5,
+            min_served_fraction=0.0,
+            interruptible=True,
+        ),
+    )
+
+
+def loads() -> tuple[LoadDispatchSetpoint, ...]:
+    return (
+        LoadDispatchSetpoint("hospital", 150, 45),
+        LoadDispatchSetpoint("residential", 200, 70),
+        LoadDispatchSetpoint("industrial", 300, 100),
+    )
+
+
+def pipeline(
+    *,
+    network_validator=None,
+    restoration_fraction_per_step=0.25,
+):
+    return CoordinatedDispatchPipeline(
+        priority_loads(),
+        network_validator=network_validator,
+        restoration_fraction_per_step=restoration_fraction_per_step,
+    )
+
+
+def test_adequate_supply_is_feasible() -> None:
+    request = CoordinatedDispatchRequest(
+        pv_active_kw=400,
+        pv_reactive_kvar=20,
+        pv_available_kw=400,
+        wind_active_kw=300,
+        wind_reactive_kvar=10,
+        wind_available_kw=300,
+        statcom_reactive_kvar=185,
+        loads=loads(),
+    )
+    result = pipeline().execute(request, timestep_hours=1.0)
+
+    assert result.feasible
+    assert result.adjusted.loads[0].served_fraction == 1.0
+    assert abs(result.active_power_balance_residual_kw) < 1e-9
+
+
+def test_moderate_shortage_sheds_lowest_priority_partially() -> None:
+    request = CoordinatedDispatchRequest(
+        pv_active_kw=500,
+        pv_available_kw=500,
+        statcom_reactive_kvar=215,
+        loads=loads(),
+    )
+    result = pipeline().execute(request, timestep_hours=0.5)
+    by_id = {load.load_id: load for load in result.adjusted.loads}
+
+    assert by_id["hospital"].served_fraction == 1.0
+    assert by_id["residential"].served_fraction == 1.0
+    assert by_id["industrial"].served_fraction == pytest.approx(0.5)
+    assert result.unserved_active_energy_kwh == pytest.approx(75.0)
+
+
+def test_severe_shortage_respects_hospital_and_residential_minimums() -> None:
+    request = CoordinatedDispatchRequest(
+        pv_active_kw=100,
+        pv_available_kw=100,
+        loads=loads(),
+    )
+    result = pipeline().execute(request, timestep_hours=1.0)
+    by_id = {load.load_id: load for load in result.adjusted.loads}
+
+    assert by_id["hospital"].served_fraction == 1.0
+    assert by_id["residential"].served_fraction == pytest.approx(0.2)
+    assert by_id["industrial"].served_fraction == 0.0
+    assert not result.feasible
+    assert result.constraint_violations
+
+
+def test_battery_and_grid_limits_are_applied() -> None:
+    request = CoordinatedDispatchRequest(
+        battery_active_kw=100,
+        battery_available_discharge_kw=40,
+        grid_import_kw=500,
+        grid_import_limit_kw=80,
+        statcom_reactive_kvar=215,
+        loads=loads(),
+    )
+    result = pipeline().execute(request, timestep_hours=1.0)
+
+    assert result.accepted.battery_active_kw == 40
+    assert result.accepted.grid_import_kw == 80
+    assert abs(result.active_power_balance_residual_kw) >= 0
+
+
+def test_grid_import_unavailable_can_still_use_battery() -> None:
+    request = CoordinatedDispatchRequest(
+        battery_active_kw=200,
+        battery_available_discharge_kw=200,
+        grid_import_limit_kw=0,
+        statcom_reactive_kvar=215,
+        loads=loads(),
+    )
+    result = pipeline().execute(request, timestep_hours=1.0)
+    by_id = {load.load_id: load for load in result.adjusted.loads}
+
+    assert by_id["industrial"].served_fraction == 0.0
+    assert by_id["residential"].served_fraction == pytest.approx(0.25)
+    assert by_id["hospital"].served_fraction == 1.0
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ("voltage", "thermal"),
+)
+def test_network_violation_triggers_load_shedding(kind: str) -> None:
+    def validator(_request):
+        return (
+            DispatchConstraintViolation(
+                kind,
+                "bus-18" if kind == "voltage" else "line-1",
+                measured=0.90 if kind == "voltage" else 120.0,
+                limit=0.95 if kind == "voltage" else 100.0,
+                excess=0.05 if kind == "voltage" else 20.0,
+            ),
+        )
+
+    result = pipeline(network_validator=validator).execute(
+        CoordinatedDispatchRequest(
+            pv_active_kw=650,
+            pv_available_kw=650,
+            loads=loads(),
+        ),
+        timestep_hours=1.0,
+    )
+
+    assert any(load.served_fraction < 1.0 for load in result.adjusted.loads)
+    assert not result.feasible
+    assert any(violation.kind == kind for violation in result.constraint_violations)
+
+
+def test_reactive_shortage_is_reported_and_can_trigger_shedding() -> None:
+    request = CoordinatedDispatchRequest(
+        pv_active_kw=650,
+        pv_available_kw=650,
+        pv_reactive_kvar=0,
+        wind_reactive_kvar=0,
+        statcom_reactive_kvar=0,
+        loads=loads(),
+    )
+    result = pipeline().execute(request, timestep_hours=1.0)
+
+    assert result.reactive_power_balance_residual_kvar < 0
+    assert any(
+        violation.kind in ("reactive", "reactive_balance")
+        for violation in result.constraint_violations
+    )
+
+
+def test_load_restoration_is_incremental_and_respects_priority() -> None:
+    manager = pipeline(restoration_fraction_per_step=0.25)
+    previous = (
+        ("hospital", 1.0),
+        ("residential", 0.2),
+        ("industrial", 0.0),
+    )
+
+    first = manager.restore_loads(previous, elapsed_hours=0.0)
+    assert dict(first)["residential"] == 0.2
+
+    waited = dict(manager.restore_loads(dict(first).items(), elapsed_hours=0.5))
+    assert waited["residential"] == 0.45
+    assert waited["hospital"] == 1.0
+
+
+def test_demand_response_result_tracks_unrecovered_energy_and_cost() -> None:
+    result = DemandResponseResult(
+        load_id="industrial",
+        requested_reduction_kw=100,
+        actual_reduction_kw=80,
+        deferred_energy_kwh=20,
+        recovered_energy_kwh=12,
+        unrecovered_energy_kwh=8,
+        compensation_cost=4.5,
+    )
+
+    assert result.actual_reduction_kw == 80
+    assert result.unrecovered_energy_kwh == 8

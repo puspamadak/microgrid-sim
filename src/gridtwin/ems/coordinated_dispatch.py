@@ -1,0 +1,472 @@
+"""Common coordinated dispatch execution for generation, storage, grid, loads, and network."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from math import isfinite
+from typing import Callable, Iterable, Sequence
+
+from gridtwin.components.load import PriorityLoadSpec
+from gridtwin.ems.load_priority import LoadPriorityManager
+
+
+@dataclass(frozen=True)
+class LoadDispatchSetpoint:
+    """Demand and served fraction for one load."""
+
+    load_id: str
+    demand_active_kw: float
+    demand_reactive_kvar: float
+    served_fraction: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not self.load_id:
+            raise ValueError("load_id must not be empty")
+        if not isfinite(self.demand_active_kw) or self.demand_active_kw < 0:
+            raise ValueError("demand_active_kw must be finite and nonnegative")
+        if not isfinite(self.demand_reactive_kvar):
+            raise ValueError("demand_reactive_kvar must be finite")
+        if not isfinite(self.served_fraction) or not 0 <= self.served_fraction <= 1:
+            raise ValueError("served_fraction must be in [0, 1]")
+
+
+@dataclass(frozen=True)
+class CoordinatedDispatchRequest:
+    """EMS request before physical constraint intervention."""
+
+    pv_active_kw: float = 0.0
+    pv_reactive_kvar: float = 0.0
+    pv_available_kw: float | None = None
+    wind_active_kw: float = 0.0
+    wind_reactive_kvar: float = 0.0
+    wind_available_kw: float | None = None
+    battery_active_kw: float = 0.0
+    battery_reactive_kvar: float = 0.0
+    battery_available_discharge_kw: float = 0.0
+    battery_available_charge_kw: float = 0.0
+    grid_import_kw: float = 0.0
+    grid_export_kw: float = 0.0
+    grid_import_limit_kw: float = 0.0
+    grid_export_limit_kw: float = 0.0
+    grid_reactive_kvar: float = 0.0
+    statcom_reactive_kvar: float = 0.0
+    loads: tuple[LoadDispatchSetpoint, ...] = ()
+    switch_actions: tuple[str, ...] = ()
+    active_network_loss_kw: float = 0.0
+    reactive_network_loss_kvar: float = 0.0
+
+    def __post_init__(self) -> None:
+        active_values = (
+            self.pv_active_kw,
+            self.pv_reactive_kvar,
+            self.pv_available_kw,
+            self.wind_active_kw,
+            self.wind_reactive_kvar,
+            self.wind_available_kw,
+            self.battery_active_kw,
+            self.battery_reactive_kvar,
+            self.battery_available_discharge_kw,
+            self.battery_available_charge_kw,
+            self.grid_import_kw,
+            self.grid_export_kw,
+            self.grid_import_limit_kw,
+            self.grid_export_limit_kw,
+            self.grid_reactive_kvar,
+            self.statcom_reactive_kvar,
+            self.active_network_loss_kw,
+            self.reactive_network_loss_kvar,
+        )
+        if any(value is not None and (not isfinite(value)) for value in active_values):
+            raise ValueError("dispatch powers must be finite")
+        for name, value in (
+            ("pv_active_kw", self.pv_active_kw),
+            ("pv_available_kw", self.pv_available_kw),
+            ("wind_active_kw", self.wind_active_kw),
+            ("wind_available_kw", self.wind_available_kw),
+            ("battery_available_discharge_kw", self.battery_available_discharge_kw),
+            ("battery_available_charge_kw", self.battery_available_charge_kw),
+            ("grid_import_kw", self.grid_import_kw),
+            ("grid_export_kw", self.grid_export_kw),
+            ("grid_import_limit_kw", self.grid_import_limit_kw),
+            ("grid_export_limit_kw", self.grid_export_limit_kw),
+            ("active_network_loss_kw", self.active_network_loss_kw),
+        ):
+            if value is not None and value < 0:
+                raise ValueError(f"{name} must be nonnegative")
+        ids = [load.load_id for load in self.loads]
+        if len(ids) != len(set(ids)):
+            raise ValueError("load dispatch ids must be unique")
+
+
+@dataclass(frozen=True)
+class DispatchConstraintViolation:
+    """One physical or control constraint violation."""
+
+    kind: str
+    element: str
+    measured: float
+    limit: float
+    excess: float
+
+
+@dataclass(frozen=True)
+class CoordinatedDispatchResult:
+    """Accepted and physically adjusted dispatch plus measured residuals."""
+
+    requested: CoordinatedDispatchRequest
+    accepted: CoordinatedDispatchRequest
+    adjusted: CoordinatedDispatchRequest
+    constraint_violations: tuple[DispatchConstraintViolation, ...]
+    active_power_balance_residual_kw: float
+    reactive_power_balance_residual_kvar: float
+    load_shedding_kw: tuple[tuple[str, float, float], ...]
+    unserved_active_energy_kwh: float
+    unserved_reactive_energy_kvarh: float
+    feasible: bool
+
+
+NetworkValidator = Callable[
+    [CoordinatedDispatchRequest],
+    tuple[DispatchConstraintViolation, ...],
+]
+
+
+class CoordinatedDispatchPipeline:
+    """Apply supply limits, weighted shedding, and network interventions."""
+
+    def __init__(
+        self,
+        load_specs: Iterable[PriorityLoadSpec],
+        *,
+        network_validator: NetworkValidator | None = None,
+        restoration_fraction_per_step: float = 0.25,
+    ) -> None:
+        self.load_specs = tuple(load_specs)
+        if len({load.id for load in self.load_specs}) != len(self.load_specs):
+            raise ValueError("load ids must be unique")
+        if not isfinite(restoration_fraction_per_step) or not 0 < restoration_fraction_per_step <= 1:
+            raise ValueError("restoration_fraction_per_step must be in (0, 1]")
+        self.restoration_fraction_per_step = restoration_fraction_per_step
+        self.network_validator = network_validator
+        self._recovery_remaining_hours: dict[str, float] = {}
+        self._previous_served_fraction: dict[str, float] = {}
+
+    def execute(
+        self,
+        request: CoordinatedDispatchRequest,
+        *,
+        timestep_hours: float,
+    ) -> CoordinatedDispatchResult:
+        if not isfinite(timestep_hours) or timestep_hours <= 0:
+            raise ValueError("timestep_hours must be finite and positive")
+        accepted = self._apply_supply_limits(request)
+        accepted, shortages = self._apply_shedding(accepted)
+
+        violations = list(shortages)
+        reactive_residual = self.reactive_balance_residual_kvar(accepted)
+        if reactive_residual < -1e-6:
+            violations.append(
+                DispatchConstraintViolation(
+                    "reactive",
+                    "microgrid",
+                    measured=self.reactive_supply_kvar(accepted),
+                    limit=self.reactive_demand_kvar(accepted),
+                    excess=abs(reactive_residual),
+                )
+            )
+        if self.network_validator is not None:
+            violations.extend(self.network_validator(accepted))
+
+        adjusted = accepted
+        for _ in range(len(adjusted.loads) * 20 + 1):
+            if not violations or not adjusted.loads:
+                break
+            before = tuple(load.served_fraction for load in adjusted.loads)
+            adjusted = self._shed_for_network(adjusted)
+            after = tuple(load.served_fraction for load in adjusted.loads)
+            if before == after:
+                break
+            violations = list(shortages)
+            reactive_residual = self.reactive_balance_residual_kvar(adjusted)
+            if reactive_residual < -1e-6:
+                violations.append(
+                    DispatchConstraintViolation(
+                        "reactive",
+                        "microgrid",
+                        measured=self.reactive_supply_kvar(adjusted),
+                        limit=self.reactive_demand_kvar(adjusted),
+                        excess=abs(reactive_residual),
+                    )
+                )
+            if self.network_validator is not None:
+                violations = list(violations) + list(self.network_validator(adjusted))
+            if not any(
+                violation.kind in ("voltage", "thermal", "reactive") for violation in violations
+            ):
+                break
+
+        active_residual = self.active_balance_residual_kw(adjusted)
+        reactive_residual = self.reactive_balance_residual_kvar(adjusted)
+        shedding = tuple(
+            (
+                load.load_id,
+                load.demand_active_kw - load.demand_active_kw * load.served_fraction,
+                load.demand_reactive_kvar - load.demand_reactive_kvar * load.served_fraction,
+            )
+            for load in adjusted.loads
+            if load.served_fraction < 1.0 - 1e-9
+        )
+        unserved_active = sum(item[1] for item in shedding) * timestep_hours
+        unserved_reactive = sum(item[2] for item in shedding) * timestep_hours
+        all_violations = tuple(dict.fromkeys(violations))
+        if abs(active_residual) > 1e-6:
+            all_violations += (
+                DispatchConstraintViolation(
+                    "active_balance",
+                    "microgrid",
+                    measured=adjusted.loads and sum(
+                        load.demand_active_kw * load.served_fraction for load in adjusted.loads
+                    ) or 0.0,
+                    limit=0.0,
+                    excess=abs(active_residual),
+                ),
+            )
+        if reactive_residual < -1e-6:
+            all_violations += (
+                DispatchConstraintViolation(
+                    "reactive_balance",
+                    "microgrid",
+                    measured=self.reactive_supply_kvar(adjusted),
+                    limit=self.reactive_demand_kvar(adjusted),
+                    excess=abs(reactive_residual),
+                ),
+            )
+        feasible = not all_violations
+        return CoordinatedDispatchResult(
+            requested=request,
+            accepted=accepted,
+            adjusted=adjusted,
+            constraint_violations=all_violations,
+            active_power_balance_residual_kw=active_residual,
+            reactive_power_balance_residual_kvar=reactive_residual,
+            load_shedding_kw=shedding,
+            unserved_active_energy_kwh=unserved_active,
+            unserved_reactive_energy_kvarh=unserved_reactive,
+            feasible=feasible,
+        )
+
+    def _apply_supply_limits(
+        self,
+        request: CoordinatedDispatchRequest,
+    ) -> CoordinatedDispatchRequest:
+        pv_available = request.pv_available_kw if request.pv_available_kw is not None else request.pv_active_kw
+        wind_available = request.wind_available_kw if request.wind_available_kw is not None else request.wind_active_kw
+        pv = min(max(0.0, request.pv_active_kw), pv_available)
+        wind = min(max(0.0, request.wind_active_kw), wind_available)
+        battery = min(
+            max(request.battery_active_kw, -request.battery_available_charge_kw),
+            request.battery_available_discharge_kw,
+        )
+        grid_import = min(request.grid_import_kw, request.grid_import_limit_kw)
+        grid_export = min(request.grid_export_kw, request.grid_export_limit_kw)
+        # Curtail active renewable surplus rather than reporting it as a balance violation.
+        demand_active = sum(
+            load.demand_active_kw * load.served_fraction for load in request.loads
+        )
+        net_battery_discharge = max(0.0, battery)
+        battery_charge = max(0.0, -battery)
+        active_target = (
+            demand_active
+            + battery_charge
+            + grid_export
+            + request.active_network_loss_kw
+            - net_battery_discharge
+            - grid_import
+        )
+        if pv + wind > max(0.0, active_target):
+            remaining = max(0.0, active_target)
+            pv = min(pv, remaining)
+            remaining = max(0.0, remaining - pv)
+            wind = min(wind, remaining)
+        return replace(
+            request,
+            pv_active_kw=pv,
+            wind_active_kw=wind,
+            battery_active_kw=battery,
+            grid_import_kw=grid_import,
+            grid_export_kw=grid_export,
+        )
+
+    def _apply_shedding(
+        self,
+        request: CoordinatedDispatchRequest,
+    ) -> tuple[CoordinatedDispatchRequest, tuple[DispatchConstraintViolation, ...]]:
+        demand = sum(load.demand_active_kw * load.served_fraction for load in request.loads)
+        battery = request.battery_active_kw
+        charge = max(0.0, -battery)
+        discharge = max(0.0, battery)
+        supply = (
+            request.pv_active_kw
+            + request.wind_active_kw
+            + discharge
+            + request.grid_import_kw
+        )
+        sink = charge + request.grid_export_kw + request.active_network_loss_kw
+        shortage = max(0.0, demand + sink - supply)
+        if shortage <= 1e-9:
+            return request, ()
+
+        specs_by_id = {spec.id: spec for spec in self.load_specs}
+        demand_by_load = tuple(
+            load.demand_active_kw * load.served_fraction for load in request.loads
+        )
+        spec_order = tuple(
+            specs_by_id[load.load_id] for load in request.loads
+            if load.load_id in specs_by_id
+        )
+        if len(spec_order) != len(request.loads):
+            return request, (
+                DispatchConstraintViolation(
+                    "missing_load_spec",
+                    "microgrid",
+                    measured=demand,
+                    limit=supply,
+                    excess=shortage,
+                ),
+            )
+        recommendations = LoadPriorityManager().recommend_shedding(
+            spec_order,
+            demand_by_load,
+            shortage,
+        )
+        loads = tuple(
+            replace(load, served_fraction=recommendation.served_fraction)
+            for load, recommendation in zip(request.loads, recommendations)
+        )
+        adjusted = replace(request, loads=loads)
+        remaining = max(
+            0.0,
+            demand
+            + sink
+            - supply
+            - sum(
+                load.demand_active_kw * (1.0 - load.served_fraction)
+                for load in loads
+            ),
+        )
+        violations = ()
+        if remaining > 1e-7:
+            violations = (
+                DispatchConstraintViolation(
+                    "supply_shortage",
+                    "microgrid",
+                    measured=demand,
+                    limit=supply,
+                    excess=remaining,
+                ),
+            )
+        return adjusted, violations
+
+    def _shed_for_network(
+        self,
+        request: CoordinatedDispatchRequest,
+    ) -> CoordinatedDispatchRequest:
+        specs_by_id = {spec.id: spec for spec in self.load_specs}
+        ordered = sorted(
+            range(len(request.loads)),
+            key=lambda index: (
+                specs_by_id[request.loads[index].load_id].priority_weight
+                if request.loads[index].load_id in specs_by_id
+                else 0.0,
+                request.loads[index].load_id,
+            ),
+        )
+        loads = list(request.loads)
+        for index in ordered:
+            spec = specs_by_id.get(loads[index].load_id)
+            if spec is None or not spec.interruptible:
+                continue
+            load = loads[index]
+            target = max(spec.min_served_fraction, load.served_fraction - 0.05)
+            if target < load.served_fraction - 1e-9:
+                loads[index] = replace(load, served_fraction=target)
+                break
+        return replace(request, loads=tuple(loads))
+
+    def active_balance_residual_kw(self, request: CoordinatedDispatchRequest) -> float:
+        battery = request.battery_active_kw
+        supply = (
+            request.pv_active_kw
+            + request.wind_active_kw
+            + max(0.0, battery)
+            + request.grid_import_kw
+        )
+        sink = (
+            max(0.0, -battery)
+            + request.grid_export_kw
+            + request.active_network_loss_kw
+            + sum(load.demand_active_kw * load.served_fraction for load in request.loads)
+        )
+        return supply - sink
+
+    def reactive_supply_kvar(self, request: CoordinatedDispatchRequest) -> float:
+        return (
+            request.pv_reactive_kvar
+            + request.wind_reactive_kvar
+            + request.battery_reactive_kvar
+            + request.grid_reactive_kvar
+            + request.statcom_reactive_kvar
+        )
+
+    def reactive_demand_kvar(self, request: CoordinatedDispatchRequest) -> float:
+        return (
+            sum(
+                load.demand_reactive_kvar * load.served_fraction
+                for load in request.loads
+            )
+            + request.reactive_network_loss_kvar
+        )
+
+    def reactive_balance_residual_kvar(self, request: CoordinatedDispatchRequest) -> float:
+        return self.reactive_supply_kvar(request) - self.reactive_demand_kvar(request)
+
+    def restore_loads(
+        self,
+        available_served_fractions: tuple[tuple[str, float], ...],
+        *,
+        elapsed_hours: float,
+    ) -> tuple[tuple[str, float], ...]:
+        """Restore high-priority loads incrementally after configured delays."""
+        if not isfinite(elapsed_hours) or elapsed_hours < 0:
+            raise ValueError("elapsed_hours must be finite and nonnegative")
+        for load_id in tuple(self._recovery_remaining_hours):
+            remaining = max(
+                0.0,
+                self._recovery_remaining_hours[load_id] - elapsed_hours,
+            )
+            self._recovery_remaining_hours[load_id] = remaining
+        previous = dict(available_served_fractions)
+        ordered = sorted(
+            self.load_specs,
+            key=lambda load: (-load.priority_weight, load.id),
+        )
+        restored: dict[str, float] = dict(previous)
+        for spec in ordered:
+            previous_fraction = previous.get(spec.id, spec.min_served_fraction)
+            if previous_fraction >= spec.max_served_fraction - 1e-9:
+                continue
+            remaining_delay = self._recovery_remaining_hours.get(spec.id, 0.0)
+            if remaining_delay > 1e-9:
+                continue
+            if spec.recovery_delay_hours is not None:
+                if spec.id not in self._recovery_remaining_hours:
+                    self._recovery_remaining_hours[spec.id] = spec.recovery_delay_hours
+                    continue
+            target = min(
+                spec.max_served_fraction,
+                previous_fraction + self.restoration_fraction_per_step,
+            )
+            restored[spec.id] = target
+            break
+        self._previous_served_fraction = dict(restored)
+        return tuple(sorted(restored.items()))

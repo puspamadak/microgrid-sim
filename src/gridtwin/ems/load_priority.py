@@ -39,6 +39,31 @@ class DemandResponseAction:
             raise ValueError("cancelled_energy_kwh must be finite and nonnegative")
 
 
+@dataclass(frozen=True)
+class DemandResponseResult:
+    """Measured demand-response accounting and optional configured compensation."""
+
+    load_id: str
+    requested_reduction_kw: float
+    actual_reduction_kw: float
+    deferred_energy_kwh: float
+    recovered_energy_kwh: float
+    unrecovered_energy_kwh: float
+    compensation_cost: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("requested_reduction_kw", self.requested_reduction_kw),
+            ("actual_reduction_kw", self.actual_reduction_kw),
+            ("deferred_energy_kwh", self.deferred_energy_kwh),
+            ("recovered_energy_kwh", self.recovered_energy_kwh),
+            ("unrecovered_energy_kwh", self.unrecovered_energy_kwh),
+            ("compensation_cost", self.compensation_cost),
+        ):
+            if not isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+
+
 class LoadPriorityManager:
     """Recommend lower-priority partial shedding while preserving hard limits."""
 

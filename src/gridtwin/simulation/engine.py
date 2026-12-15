@@ -9,7 +9,11 @@ from gridtwin.components.reactive import (
     STATCOMReactiveDevice,
 )
 from gridtwin.ems.base import Dispatch, EnergyManagementInput, EnergyManager
-from gridtwin.ems.load_priority import LoadPriorityManager
+from gridtwin.ems.coordinated_dispatch import (
+    CoordinatedDispatchPipeline,
+    CoordinatedDispatchRequest,
+    LoadDispatchSetpoint,
+)
 from gridtwin.ems.reactive_power import RuleBasedReactivePowerManager
 from gridtwin.ems.rule_based import RuleBasedEnergyManager
 from gridtwin.core.types import MicrogridInput, SimulationResult
@@ -210,17 +214,51 @@ class TimeSeriesMicrogridSimulator:
                 grid_import_kw = min(max(0.0, net_load_kw), inputs.grid_import_limit_kw)
                 residual_kw = max(0.0, net_load_kw - grid_import_kw)
                 if inputs.load_specs:
-                    recommendations = LoadPriorityManager().recommend_shedding(
-                        inputs.load_specs,
-                        tuple(profile[step] for profile in inputs.load_profiles_kw),
-                        residual_kw,
+                    load_setpoints = tuple(
+                        LoadDispatchSetpoint(
+                            load.id,
+                            profile[step],
+                            load.nominal_reactive_power_kvar
+                            * profile[step]
+                            / load.active_power_kw,
+                        )
+                        for load, profile in zip(
+                            inputs.load_specs,
+                            inputs.load_profiles_kw,
+                        )
                     )
-                    step_shed_by_load = tuple(item.shed_active_kw for item in recommendations)
-                    step_served_fraction = tuple(item.served_fraction for item in recommendations)
-                    shed_kw = sum(step_shed_by_load)
+                    requested_grid_import = min(
+                        max(0.0, load_kw - pv_kw - wind_kw - battery_kw),
+                        inputs.grid_import_limit_kw,
+                    )
+                    dispatch = CoordinatedDispatchPipeline(inputs.load_specs).execute(
+                        CoordinatedDispatchRequest(
+                            pv_active_kw=pv_kw,
+                            pv_available_kw=pv_kw,
+                            wind_active_kw=wind_kw,
+                            wind_available_kw=wind_kw,
+                            battery_active_kw=battery_kw,
+                            battery_available_discharge_kw=max(0.0, battery_kw),
+                            grid_import_kw=requested_grid_import,
+                            grid_import_limit_kw=inputs.grid_import_limit_kw,
+                            active_network_loss_kw=0.0,
+                            loads=load_setpoints,
+                        ),
+                        timestep_hours=inputs.timestep_hours,
+                    )
+                    step_shed_by_load = tuple(
+                        load.demand_active_kw
+                        * (1.0 - load.served_fraction)
+                        for load in dispatch.adjusted.loads
+                    )
+                    step_served_fraction = tuple(
+                        load.served_fraction for load in dispatch.adjusted.loads
+                    )
                     effective_load_kw = sum(
-                        item.served_active_kw for item in recommendations
+                        load.demand_active_kw * load.served_fraction
+                        for load in dispatch.adjusted.loads
                     )
+                    shed_kw = sum(step_shed_by_load)
                 else:
                     shed_kw = residual_kw
                     effective_load_kw = max(0.0, load_kw - shed_kw)
@@ -277,16 +315,50 @@ class TimeSeriesMicrogridSimulator:
                 grid_export_kw = schedule.grid_export_kw[step]
                 unserved_kw = schedule.unserved_load_kw[step]
                 if inputs.load_specs:
-                    recommendations = LoadPriorityManager().recommend_shedding(
-                        inputs.load_specs,
-                        tuple(profile[step] for profile in inputs.load_profiles_kw),
-                        unserved_kw,
+                    load_setpoints = tuple(
+                        LoadDispatchSetpoint(
+                            load.id,
+                            profile[step],
+                            load.nominal_reactive_power_kvar
+                            * profile[step]
+                            / load.active_power_kw,
+                        )
+                        for load, profile in zip(
+                            inputs.load_specs,
+                            inputs.load_profiles_kw,
+                        )
                     )
-                    step_shed_by_load = tuple(item.shed_active_kw for item in recommendations)
-                    step_served_fraction = tuple(item.served_fraction for item in recommendations)
+                    dispatch = CoordinatedDispatchPipeline(inputs.load_specs).execute(
+                        CoordinatedDispatchRequest(
+                            pv_active_kw=pv_used_kw,
+                            pv_available_kw=pv_available[step],
+                            wind_active_kw=wind_used_kw,
+                            wind_available_kw=wind_available[step],
+                            battery_active_kw=battery_kw,
+                            battery_available_discharge_kw=max(0.0, battery_kw),
+                            grid_import_kw=grid_import_kw,
+                            grid_import_limit_kw=inputs.grid_import_limit_kw,
+                            loads=load_setpoints,
+                        ),
+                        timestep_hours=inputs.timestep_hours,
+                    )
+                    step_shed_by_load = tuple(
+                        load.demand_active_kw
+                        * (1.0 - load.served_fraction)
+                        for load in dispatch.adjusted.loads
+                    )
+                    step_served_fraction = tuple(
+                        load.served_fraction for load in dispatch.adjusted.loads
+                    )
                     shed_kw = sum(step_shed_by_load)
-                    load_kw = sum(item.served_active_kw for item in recommendations)
-                    unserved_kw = max(0.0, unserved_kw - shed_kw)
+                    load_kw = sum(
+                        load.demand_active_kw * load.served_fraction
+                        for load in dispatch.adjusted.loads
+                    )
+                    unserved_kw = max(
+                        0.0,
+                        -dispatch.active_power_balance_residual_kw,
+                    )
                 pv_curtailment_kw = max(0.0, pv_available[step] - pv_used_kw)
                 wind_curtailment_kw = max(0.0, wind_available[step] - wind_used_kw)
 

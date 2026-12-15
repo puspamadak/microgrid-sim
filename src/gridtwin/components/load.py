@@ -96,6 +96,7 @@ class PriorityLoadSpec(BaseModel):
     demand_response: bool = False
     max_interruption_duration_hours: float | None = Field(default=None, gt=0)
     recovery_delay_hours: float | None = Field(default=None, ge=0)
+    demand_response_compensation_per_kwh: float = Field(default=0.0, ge=0)
 
     @model_validator(mode="after")
     def validate_served_limits(self) -> "PriorityLoadSpec":
