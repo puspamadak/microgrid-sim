@@ -26,6 +26,7 @@ from gridtwin.network.power_flow import PandapowerIEEE33Simulator
 from gridtwin.network.storage import BatteryConfig
 from gridtwin.network.validation import _validate_profile, _validate_profile_lengths
 from gridtwin.network.topology import SwitchAction, SwitchingController, ieee33_topology
+from gridtwin.core.operating import FaultEvent
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,8 @@ class IEEE33Config:
     max_iterations: int = 20
     tolerance_mva: float = 1e-8
     switching: SwitchingConfig = SwitchingConfig()
+    grid_available: tuple[bool, ...] = (True,)
+    fault_events: tuple[FaultEvent, ...] = ()
 
     def __post_init__(self) -> None:
         if not 0 < self.min_voltage_pu < self.max_voltage_pu:
@@ -116,22 +119,32 @@ class IEEE33Config:
         if any(not isfinite(rating) or rating <= 0 for _, rating in self.line_ratings_ka):
             raise ValueError("line ratings must be finite and positive kA")
         _validate_profile(self.load_scale, "load_scale", nonnegative=True)
+        if not self.grid_available:
+            raise ValueError("grid_available profile must not be empty")
+        if any(not isinstance(value, bool) for value in self.grid_available):
+            raise ValueError("grid_available profile values must be booleans")
         if not isfinite(self.timestep_hours) or self.timestep_hours <= 0:
             raise ValueError("timestep_hours must be finite and positive")
         if self.max_iterations <= 0 or not isfinite(self.tolerance_mva) or self.tolerance_mva <= 0:
             raise ValueError("solver iteration and tolerance settings must be positive")
-        profiles = (self.load_scale,) + tuple(
+        profiles = (self.load_scale, self.grid_available) + tuple(
             profile
             for asset in self.pv + self.wind
             for profile in (asset.generation_kw, asset.reactive_power_kvar)
         ) + tuple(
             profile
             for asset in self.batteries
-            for profile in (asset.injection_kw, asset.reactive_power_kvar)
+            for profile in (
+                asset.injection_kw,
+                asset.reactive_power_kvar,
+                *((asset.state_of_charge_profile,) if asset.state_of_charge_profile else ()),
+            )
         ) + tuple(
             asset.q_injection_kvar for asset in self.statcoms
         )
         _validate_profile_lengths(profiles)
+        if any(event.step >= self.time_steps for event in self.fault_events):
+            raise ValueError("network fault event step must be within the profile horizon")
         switch_ids = {"tie_33", "tie_34", "tie_35", "tie_36", "tie_37", "sectionalizing_5_6"}
         for event in self.switching.events:
             if event.switch_id not in switch_ids:
@@ -153,7 +166,9 @@ class IEEE33Config:
                 *(asset.reactive_power_kvar for asset in self.wind),
                 *(asset.injection_kw for asset in self.batteries),
                 *(asset.reactive_power_kvar for asset in self.batteries),
+                *(asset.state_of_charge_profile for asset in self.batteries if asset.state_of_charge_profile),
                 *(asset.q_injection_kvar for asset in self.statcoms),
+                self.grid_available,
             )
         )
 
@@ -169,6 +184,10 @@ def load_ieee33_config(path: str | Path) -> IEEE33Config:
     switching = dict(values.get("switching", {}))
     switching["events"] = tuple(SwitchingEvent(**event) for event in switching.get("events", ()))
     values["switching"] = SwitchingConfig(**switching)
+    values["grid_available"] = tuple(values.get("grid_available", (True,)))
+    values["fault_events"] = tuple(
+        FaultEvent(**event) for event in values.get("fault_events", ())
+    )
     values["load_scale"] = tuple(values.get("load_scale", (1.0,)))
     values["line_ratings_ka"] = tuple(
         (line, rating) for line, rating in values.get("line_ratings_ka", ())

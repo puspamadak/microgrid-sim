@@ -9,12 +9,21 @@ from pydantic import ValidationError
 
 from gridtwin.cli import main
 from gridtwin.components.battery import BatterySpec
-from gridtwin.core.config import SimulationConfig, load_config, parse_duration, parse_timestep
+from gridtwin.core.config import (
+    FaultEventConfig,
+    GridEventConfig,
+    GridRunConfig,
+    SimulationConfig,
+    load_config,
+    parse_duration,
+    parse_timestep,
+)
 from gridtwin.experiments.simulation import resolve_run, run_simulation
 from gridtwin.network.ieee33 import PowerFlowConvergenceError, PandapowerIEEE33Simulator
 from gridtwin.reporting.simulation_plots import generate_simulation_plots
 from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
 from gridtwin.simulation.profiles import synthetic_profiles
+from gridtwin.simulation.operating import OperatingModeError
 from gridtwin.core.types import MicrogridInput
 
 
@@ -217,3 +226,38 @@ def test_optimizer_algorithm_override_is_executed_and_recorded(tmp_path: Path) -
     assert metadata["ems"]["name"] == "optimization"
     assert metadata["ems"]["algorithm"] == "pso"
     assert metadata["ems"]["parameters"]["population_size"] == 12
+
+
+def test_islanding_without_grid_former_writes_failure_record(tmp_path: Path) -> None:
+    config = SimulationConfig(
+        environment="ieee33", duration_hours=5 / 60, timestep_minutes=5,
+        random_seed=5, output_directory=str(tmp_path),
+        grid=GridRunConfig(
+            events=(GridEventConfig(time="00:00", action="disconnect"),),
+        ),
+    )
+    with pytest.raises(OperatingModeError, match="no available grid-forming source"):
+        run_simulation(config)
+    failure_path = next(tmp_path.iterdir()) / "failure.json"
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert failure["kind"] == "operating_mode"
+    assert failure["step"] == 0
+
+
+def test_failed_restoration_is_visible_in_saved_topology_results(tmp_path: Path) -> None:
+    config = SimulationConfig(
+        environment="ieee33", duration_hours=5 / 60, timestep_minutes=5,
+        random_seed=5, output_directory=str(tmp_path),
+        grid=GridRunConfig(
+            faults=(FaultEventConfig(time="00:00", kind="branch_outage", target_id="line_05"),),
+        ),
+        min_voltage_pu=0.5, max_voltage_pu=1.5,
+    )
+    run_directory = run_simulation(config)
+    flow = _read_rows(run_directory / "power_flow.csv")[0]
+    assert flow["topology_valid"] == "False"
+    assert "islands" in flow["topology_errors"]
+    assert json.loads(flow["connected_buses"])
+    assert int(flow["island_count"]) > 1
+    row = _read_rows(run_directory / "timeseries.csv")[0]
+    assert "line_05" in row["fault_events"]

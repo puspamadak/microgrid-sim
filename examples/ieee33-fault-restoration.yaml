@@ -1,0 +1,29 @@
+# A branch outage isolated by opening the failed line, then restored by tie_33.
+environment: ieee33
+duration_hours: 0.16666666666666666
+timestep_minutes: 5
+random_seed: 2025
+load_base_kw: 3715
+min_voltage_pu: 0.90
+max_voltage_pu: 1.10
+max_line_loading_pct: 100
+power_flow_algorithm: nr
+power_flow_max_iterations: 20
+power_flow_tolerance_mva: 0.00000001
+grid:
+  available_at_start: true
+  start_time: "00:00"
+  faults:
+    - time: "00:05"
+      kind: branch_outage
+      target_id: line_05
+switching:
+  enabled: true
+  initial_topology: base_radial
+  permitted_topology: radial
+  switching_policy: reject_invalid
+  start_time: "00:00"
+  events:
+    - time: "00:05"
+      switch_id: tie_33
+      action: close

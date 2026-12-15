@@ -36,6 +36,7 @@ class BusResult:
     bus: int
     voltage_pu: float
     voltage_angle_degree: float
+    in_service: bool = True
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,10 @@ class PowerFlowSnapshot:
     constraint_violations: tuple[ConstraintViolation, ...]
     topology_valid: bool = True
     topology_errors: tuple[str, ...] = ()
+    topology_connected_buses: tuple[int, ...] = ()
+    topology_isolated_buses: tuple[int, ...] = ()
+    topology_island_count: int = 1
+    topology_radial: bool = True
     switch_states: tuple[tuple[str, bool], ...] = ()
     switching_cost: float = 0.0
     reactive_dispatch: tuple[ReactiveDispatchResult, ...] = ()

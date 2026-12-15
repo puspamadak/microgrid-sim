@@ -1,0 +1,37 @@
+# Quasi-static grid loss and reconnection with a grid-forming battery.
+environment: ieee33
+duration_hours: 0.25
+timestep_minutes: 5
+random_seed: 2025
+load_base_kw: 3715
+min_voltage_pu: 0.80
+max_voltage_pu: 1.20
+max_line_loading_pct: 100
+power_flow_algorithm: nr
+power_flow_max_iterations: 20
+power_flow_tolerance_mva: 0.00000001
+grid:
+  available_at_start: true
+  start_time: "00:00"
+  import_price_per_kwh: 0.20
+  export_price_per_kwh: 0.05
+  max_import_ramp_kw_per_hour: 5000
+  events:
+    - time: "00:05"
+      action: disconnect
+    - time: "00:10"
+      action: reconnect
+      voltage_difference_pu: 0.01
+      phase_angle_difference_degree: 1.0
+      frequency_difference_hz: 0.02
+battery:
+  bus: 30
+  capacity_kwh: 5000
+  max_charge_power_kw: 2000
+  max_discharge_power_kw: 2000
+  charge_efficiency: 0.95
+  discharge_efficiency: 0.95
+  min_soc: 0.10
+  max_soc: 0.90
+  initial_soc: 0.80
+  grid_forming: true

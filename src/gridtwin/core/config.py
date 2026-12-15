@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from gridtwin.components.battery import BatteryDispatchPolicy, BatterySpec
 from gridtwin.components.inverter import InverterPriorityMode, InverterSpec
 from gridtwin.components.load import PriorityLoadSpec
+from gridtwin.core.operating import ReconnectionLimits
 from gridtwin.components.statcom import STATCOMMode, STATCOMSpec, VoltVarCurve
 from gridtwin.network.reactive_solver import validate_statcom_buses
 
@@ -24,6 +25,7 @@ class DERConfig(BaseModel):
 
     bus: int = Field(ge=1, le=33)
     capacity_kw: float = Field(gt=0)
+    grid_forming: bool = False
     profile_model: Literal["constant", "clear_sky", "rated_power_curve", "weibull"] | None = None
     latitude_deg: float = Field(default=22.0, ge=-90, le=90)
     day_of_year: int = Field(default=172, ge=1, le=366)
@@ -101,6 +103,7 @@ class BatteryRunConfig(BaseModel):
     min_soc: float = Field(ge=0, lt=1)
     max_soc: float = Field(gt=0, le=1)
     initial_soc: float = Field(ge=0, le=1)
+    grid_forming: bool = False
     self_discharge_rate_per_hour: float = Field(default=0.0, ge=0, lt=1)
     degradation_cost_per_kwh: float = Field(default=0.0, ge=0)
     max_charge_ramp_kw_per_hour: float | None = Field(default=None, gt=0)
@@ -251,6 +254,70 @@ class SwitchingRunConfig(BaseModel):
         if self.events and not self.enabled:
             raise ValueError("switching events require switching.enabled: true")
         return self
+
+
+class GridEventConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    time: str
+    action: Literal["disconnect", "reconnect"]
+    voltage_difference_pu: float | None = Field(default=None, ge=0)
+    phase_angle_difference_degree: float | None = Field(default=None, ge=0)
+    frequency_difference_hz: float | None = Field(default=None, ge=0)
+
+
+class FaultEventConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    time: str
+    kind: Literal["branch_outage", "generator_outage", "grid_outage", "bus_outage"]
+    target_id: str
+
+
+class GridRunConfig(BaseModel):
+    """Utility interface availability, tariffs, events, and reconnect thresholds."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    available_at_start: bool = True
+    import_price_per_kwh: float = Field(default=0.2, ge=0)
+    export_price_per_kwh: float = Field(default=0.05, ge=0)
+    max_import_ramp_kw_per_hour: float | None = Field(default=None, gt=0)
+    max_export_ramp_kw_per_hour: float | None = Field(default=None, gt=0)
+    start_time: str = "00:00"
+    events: tuple[GridEventConfig, ...] = ()
+    faults: tuple[FaultEventConfig, ...] = ()
+    max_reconnection_voltage_difference_pu: float = Field(default=0.05, gt=0)
+    max_reconnection_phase_angle_difference_degree: float = Field(default=10.0, gt=0)
+    max_reconnection_frequency_difference_hz: float = Field(default=0.1, gt=0)
+    require_reconnection_measurements: bool = True
+
+    @model_validator(mode="after")
+    def validate_events(self) -> "GridRunConfig":
+        times = (self.start_time, *(event.time for event in self.events), *(fault.time for fault in self.faults))
+        for value in times:
+            if re.fullmatch(r"\d{2}:\d{2}", value) is None:
+                raise ValueError("grid event times must use HH:MM")
+            hour, minute = map(int, value.split(":"))
+            if hour > 23 or minute > 59:
+                raise ValueError("grid event times must be valid 24-hour times")
+        for fault in self.faults:
+            if fault.kind == "branch_outage" and fault.target_id not in {
+                f"line_{line:02d}" for line in range(1, 38)
+            }:
+                raise ValueError(f"unknown IEEE-33 branch fault target: {fault.target_id}")
+            if fault.kind == "generator_outage" and fault.target_id not in {"pv", "wind", "battery"}:
+                raise ValueError(f"unknown generator fault target: {fault.target_id}")
+            if fault.kind == "bus_outage" and not re.fullmatch(r"[1-9]|[12]\d|3[0-3]", fault.target_id):
+                raise ValueError("bus outage target_id must be an IEEE-33 bus from 1 to 33")
+            if fault.kind == "grid_outage" and fault.target_id not in ("grid", "utility"):
+                raise ValueError("grid outage target_id must be grid or utility")
+        return self
+
+    def reconnection_limits(self) -> ReconnectionLimits:
+        return ReconnectionLimits(
+            max_voltage_difference_pu=self.max_reconnection_voltage_difference_pu,
+            max_phase_angle_difference_degree=self.max_reconnection_phase_angle_difference_degree,
+            max_frequency_difference_hz=self.max_reconnection_frequency_difference_hz,
+            require_measurements=self.require_reconnection_measurements,
+        )
 class SimulationConfig(BaseModel):
     """Validated, serializable settings for one reproducible simulation run."""
 
@@ -274,6 +341,7 @@ class SimulationConfig(BaseModel):
     optimization_algorithm: Literal["pso", "ga", "gwo", "fa", "smo-fa"] | None = None
     grid_import_limit_kw: float = Field(default=10000.0, ge=0)
     grid_export_limit_kw: float = Field(default=10000.0, ge=0)
+    grid: GridRunConfig = Field(default_factory=GridRunConfig)
     min_voltage_pu: float = Field(default=0.95, gt=0)
     max_voltage_pu: float = Field(default=1.05, gt=0)
     max_line_loading_pct: float = Field(default=100.0, gt=0)
@@ -292,6 +360,22 @@ class SimulationConfig(BaseModel):
             raise ValueError("voltage limits must satisfy 0 < min_voltage_pu < max_voltage_pu")
         if self.environment != "ieee33" and self.switching.enabled:
             raise ValueError("network switching is supported only for the ieee33 environment")
+        if self.environment != "ieee33" and (self.grid.faults or self.grid.events):
+            raise ValueError("grid events and faults are currently supported only for ieee33")
+        if self.environment != "ieee33" and not self.grid.available_at_start:
+            raise ValueError("islanded starting mode is currently supported only for ieee33")
+        if self.grid.events and len({event.time for event in self.grid.events}) != len(self.grid.events):
+            raise ValueError("only one grid mode event may occur at each configured time")
+        timestep = self.timestep_minutes
+        start = int(self.grid.start_time[:2]) * 60 + int(self.grid.start_time[3:])
+        for event_time in (
+            *(event.time for event in self.grid.events),
+            *(fault.time for fault in self.grid.faults),
+        ):
+            event_minute = int(event_time[:2]) * 60 + int(event_time[3:])
+            delta = (event_minute - start) % 1440
+            if delta % timestep or delta // timestep >= self.time_steps:
+                raise ValueError(f"grid/fault event time {event_time} must align and fall within the simulation")
         if not self.power_flow_algorithm.strip():
             raise ValueError("power_flow_algorithm must not be empty")
         if not self.output_directory.strip():

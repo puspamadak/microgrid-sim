@@ -17,6 +17,15 @@ from gridtwin.ems.coordinated_dispatch import (
 from gridtwin.ems.reactive_power import RuleBasedReactivePowerManager
 from gridtwin.ems.rule_based import RuleBasedEnergyManager
 from gridtwin.core.types import MicrogridInput, SimulationResult
+from gridtwin.core.operating import (
+    FaultEvent,
+    GridModeEvent,
+    OperatingMode,
+    OperatingConstraintViolation,
+    OperatingModeError,
+    OperatingStateMachine,
+    ReconnectionCheck,
+)
 from gridtwin.simulation.power_balance import balance_error_kw
 
 
@@ -43,8 +52,8 @@ class TimeSeriesMicrogridSimulator:
             ems_inputs = EnergyManagementInput(
                 load_forecast_kw=inputs.load_kw,
                 renewable_forecast_kw=inputs.renewable_generation_kw,
-                import_price_per_kwh=(0.0,) * steps,
-                export_price_per_kwh=(0.0,) * steps,
+                import_price_per_kwh=(inputs.grid_import_price_per_kwh,) * steps,
+                export_price_per_kwh=(inputs.grid_export_price_per_kwh,) * steps,
                 timestep_hours=inputs.timestep_hours,
                 initial_soc=inputs.initial_soc,
                 battery=inputs.battery,
@@ -109,8 +118,90 @@ class TimeSeriesMicrogridSimulator:
         soc = inputs.initial_soc
         previous_battery_kw: float | None = None
         previous_statcom_q: dict[str, float] = {}
+        state_machine = OperatingStateMachine(
+            grid_available=inputs.grid_available_at_start,
+            reconnection_limits=inputs.reconnection_limits,
+        )
+        if not inputs.grid_available_at_start and not inputs.grid_forming_sources:
+            raise OperatingModeError(0, "islanded start requires an explicitly grid-forming source")
+        events_by_step: dict[int, list[GridModeEvent]] = {}
+        for event in inputs.grid_mode_events:
+            events_by_step.setdefault(event.step, []).append(event)
+        faults_by_step: dict[int, list[FaultEvent]] = {}
+        for fault in inputs.fault_events:
+            faults_by_step.setdefault(fault.step, []).append(fault)
+        unavailable_generators: set[str] = set()
+        faulted_buses: set[int] = set()
+        operating_modes: list[OperatingMode] = []
+        grid_states: list[bool] = []
+        previous_grid_import_kw = 0.0
+        previous_grid_export_kw = 0.0
+        operating_violations: list[OperatingConstraintViolation] = []
+        reconnection_checks: list[ReconnectionCheck] = []
 
         for step, load_kw in enumerate(inputs.load_kw):
+            current_faults = faults_by_step.get(step, ())
+            for fault in current_faults:
+                if fault.kind == "generator_outage":
+                    unavailable_generators.add(fault.target_id)
+                elif fault.kind == "bus_outage":
+                    faulted_buses.add(int(fault.target_id))
+            pv_step_available = 0.0 if "pv" in unavailable_generators else pv_available[step]
+            wind_step_available = 0.0 if "wind" in unavailable_generators else wind_available[step]
+            battery_available = "battery" not in unavailable_generators
+            gfm_available = (
+                ("pv" in inputs.grid_forming_sources and "pv" not in unavailable_generators
+                 and pv_step_available > 0
+                 and not any(name == "pv" and bus in faulted_buses for name, bus in inputs.grid_forming_source_buses))
+                or ("wind" in inputs.grid_forming_sources and "wind" not in unavailable_generators
+                    and wind_step_available > 0
+                    and not any(name == "wind" and bus in faulted_buses for name, bus in inputs.grid_forming_source_buses))
+                or (
+                    "battery" in inputs.grid_forming_sources and battery_available and inputs.battery is not None
+                    and soc > inputs.battery.min_soc + 1e-9
+                    and inputs.battery.max_discharge_power_kw > 0
+                    and not any(name == "battery" and bus in faulted_buses
+                                for name, bus in inputs.grid_forming_source_buses)
+                )
+            )
+            for fault in current_faults:
+                if fault.kind == "grid_outage":
+                    state_machine.apply(
+                        GridModeEvent(step=step, action="disconnect"),
+                        grid_forming_source_available=gfm_available,
+                    )
+                elif fault.kind == "bus_outage" and int(fault.target_id) == 1:
+                    state_machine.apply(
+                        GridModeEvent(step=step, action="disconnect"),
+                        grid_forming_source_available=gfm_available,
+                    )
+            for event in events_by_step.get(step, ()):
+                validation = state_machine.apply(
+                    event, grid_forming_source_available=gfm_available
+                )
+                if validation is not None:
+                    reconnection_checks.append(
+                        ReconnectionCheck(
+                            step, validation.accepted, validation.assessed, validation.errors
+                        )
+                    )
+            if state_machine.mode == OperatingMode.ISLANDED and not gfm_available:
+                raise OperatingModeError(step, "island lost its grid-forming source")
+            grid_connected = state_machine.mode == OperatingMode.GRID_CONNECTED
+            step_grid_import_limit = inputs.grid_import_limit_kw if grid_connected else 0.0
+            step_grid_export_limit = inputs.grid_export_limit_kw if grid_connected else 0.0
+            if grid_connected and inputs.max_grid_import_ramp_kw_per_hour is not None:
+                step_grid_import_limit = min(
+                    step_grid_import_limit,
+                    previous_grid_import_kw + inputs.max_grid_import_ramp_kw_per_hour * inputs.timestep_hours,
+                )
+            if grid_connected and inputs.max_grid_export_ramp_kw_per_hour is not None:
+                step_grid_export_limit = min(
+                    step_grid_export_limit,
+                    previous_grid_export_kw + inputs.max_grid_export_ramp_kw_per_hour * inputs.timestep_hours,
+                )
+            operating_modes.append(state_machine.mode)
+            grid_states.append(grid_connected)
             schedule = inputs.scheduled_dispatch
             step_shed_by_load: tuple[float, ...] = ()
             step_served_fraction: tuple[float, ...] = ()
@@ -136,6 +227,8 @@ class TimeSeriesMicrogridSimulator:
                     if battery_dispatch is not None
                     else 0.0
                 )
+                if not battery_available:
+                    requested_battery_kw = 0.0
                 if inputs.battery is not None:
                     outcome = step_battery(
                         inputs.battery,
@@ -157,8 +250,8 @@ class TimeSeriesMicrogridSimulator:
                 else:
                     battery_kw = 0.0
 
-                pv_raw_kw = pv_available[step]
-                wind_raw_kw = wind_available[step]
+                pv_raw_kw = pv_step_available
+                wind_raw_kw = wind_step_available
                 if inputs.pv_spec is not None:
                     pv_op = inputs.pv_spec.resolve_operating_point(pv_raw_kw, pv_req_q)
                     pv_kw = pv_op.active_power_kw
@@ -216,7 +309,7 @@ class TimeSeriesMicrogridSimulator:
                         reactive_interventions.append(wind_q_res)
 
                 net_load_kw = load_kw - pv_kw - wind_kw - battery_kw
-                grid_import_kw = min(max(0.0, net_load_kw), inputs.grid_import_limit_kw)
+                grid_import_kw = min(max(0.0, net_load_kw), step_grid_import_limit)
                 residual_kw = max(0.0, net_load_kw - grid_import_kw)
                 if inputs.load_specs:
                     load_setpoints = tuple(
@@ -234,7 +327,7 @@ class TimeSeriesMicrogridSimulator:
                     )
                     requested_grid_import = min(
                         max(0.0, load_kw - pv_kw - wind_kw - battery_kw),
-                        inputs.grid_import_limit_kw,
+                        step_grid_import_limit,
                     )
                     dispatch = coordinated_pipeline.execute(
                         CoordinatedDispatchRequest(
@@ -245,7 +338,7 @@ class TimeSeriesMicrogridSimulator:
                             battery_active_kw=battery_kw,
                             battery_available_discharge_kw=max(0.0, battery_kw),
                             grid_import_kw=requested_grid_import,
-                            grid_import_limit_kw=inputs.grid_import_limit_kw,
+                            grid_import_limit_kw=step_grid_import_limit,
                             active_network_loss_kw=0.0,
                             loads=load_setpoints,
                         ),
@@ -268,11 +361,10 @@ class TimeSeriesMicrogridSimulator:
                 else:
                     shed_kw = residual_kw
                     effective_load_kw = max(0.0, load_kw - shed_kw)
-                unserved_kw = max(0.0, residual_kw - shed_kw)
                 net_load_kw = effective_load_kw - pv_kw - wind_kw - battery_kw
-                grid_import_kw = min(max(0.0, net_load_kw), inputs.grid_import_limit_kw)
-                unserved_kw = max(0.0, unserved_kw + net_load_kw - grid_import_kw)
-                grid_export_kw = min(max(0.0, -net_load_kw), inputs.grid_export_limit_kw)
+                grid_import_kw = min(max(0.0, net_load_kw), step_grid_import_limit)
+                unserved_kw = shed_kw + max(0.0, net_load_kw - grid_import_kw)
+                grid_export_kw = min(max(0.0, -net_load_kw), step_grid_export_limit)
                 curtailment_kw = max(0.0, -net_load_kw - grid_export_kw)
                 renewable_kw = pv_kw + wind_kw
                 pv_curtailment_step = curtailment_kw * pv_kw / renewable_kw if renewable_kw else 0.0
@@ -281,11 +373,12 @@ class TimeSeriesMicrogridSimulator:
                 wind_used_kw = wind_kw - wind_curtailment_step
                 pv_curtailment_kw = max(0.0, pv_raw_kw - pv_used_kw)
                 wind_curtailment_kw = max(0.0, wind_raw_kw - wind_used_kw)
-                load_kw = effective_load_kw
             else:
-                pv_used_kw = schedule.pv_generation_kw[step]
-                wind_used_kw = schedule.wind_generation_kw[step]
+                pv_used_kw = min(schedule.pv_generation_kw[step], pv_step_available)
+                wind_used_kw = min(schedule.wind_generation_kw[step], wind_step_available)
                 requested_battery_kw = schedule.battery_power_kw[step]
+                if not battery_available:
+                    requested_battery_kw = 0.0
                 if inputs.battery is not None:
                     outcome = step_battery(
                         inputs.battery,
@@ -317,8 +410,8 @@ class TimeSeriesMicrogridSimulator:
                 if wind_q_res.clipped:
                     reactive_interventions.append(wind_q_res)
 
-                grid_import_kw = schedule.grid_import_kw[step]
-                grid_export_kw = schedule.grid_export_kw[step]
+                grid_import_kw = min(schedule.grid_import_kw[step], step_grid_import_limit)
+                grid_export_kw = min(schedule.grid_export_kw[step], step_grid_export_limit)
                 unserved_kw = schedule.unserved_load_kw[step]
                 if inputs.load_specs:
                     load_setpoints = tuple(
@@ -337,13 +430,13 @@ class TimeSeriesMicrogridSimulator:
                     dispatch = coordinated_pipeline.execute(
                         CoordinatedDispatchRequest(
                             pv_active_kw=pv_used_kw,
-                            pv_available_kw=pv_available[step],
+                            pv_available_kw=pv_step_available,
                             wind_active_kw=wind_used_kw,
-                            wind_available_kw=wind_available[step],
+                            wind_available_kw=wind_step_available,
                             battery_active_kw=battery_kw,
                             battery_available_discharge_kw=max(0.0, battery_kw),
                             grid_import_kw=grid_import_kw,
-                            grid_import_limit_kw=inputs.grid_import_limit_kw,
+                            grid_import_limit_kw=step_grid_import_limit,
                             loads=load_setpoints,
                         ),
                         timestep_hours=inputs.timestep_hours,
@@ -358,13 +451,14 @@ class TimeSeriesMicrogridSimulator:
                         load.served_fraction for load in dispatch.adjusted.loads
                     )
                     shed_kw = sum(step_shed_by_load)
-                    load_kw = sum(
-                        load.demand_active_kw * load.served_fraction
-                        for load in dispatch.adjusted.loads
+                    unserved_kw = shed_kw + max(
+                        0.0, -dispatch.active_power_balance_residual_kw
                     )
-                    unserved_kw = max(
+                else:
+                    unserved_kw = schedule.unserved_load_kw[step] + max(
                         0.0,
-                        -dispatch.active_power_balance_residual_kw,
+                        load_kw - pv_used_kw - wind_used_kw - battery_kw
+                        - grid_import_kw + grid_export_kw,
                     )
                 pv_curtailment_kw = max(0.0, pv_available[step] - pv_used_kw)
                 wind_curtailment_kw = max(0.0, wind_available[step] - wind_used_kw)
@@ -398,6 +492,11 @@ class TimeSeriesMicrogridSimulator:
                     if res.clipped:
                         reactive_interventions.append(res)
 
+            balance_load_kw = (
+                sum(profile[step] for profile in inputs.load_profiles_kw)
+                if inputs.load_specs
+                else load_kw
+            )
             balance_error = balance_error_kw(
                 pv_generation_kw=pv_used_kw,
                 wind_generation_kw=wind_used_kw,
@@ -405,7 +504,7 @@ class TimeSeriesMicrogridSimulator:
                 grid_import_kw=grid_import_kw,
                 unserved_load_kw=unserved_kw,
                 grid_export_kw=grid_export_kw,
-                load_kw=load_kw,
+                load_kw=balance_load_kw,
             )
 
             imports.append(grid_import_kw)
@@ -422,6 +521,26 @@ class TimeSeriesMicrogridSimulator:
             balance_errors.append(balance_error)
             load_shedding_kw.append(step_shed_by_load)
             load_served_fraction.append(step_served_fraction)
+            if grid_connected and inputs.max_grid_import_ramp_kw_per_hour is not None:
+                ramp = inputs.max_grid_import_ramp_kw_per_hour * inputs.timestep_hours
+                change = abs(grid_import_kw - previous_grid_import_kw)
+                if change > ramp + 1e-9:
+                    operating_violations.append(
+                        OperatingConstraintViolation(
+                            step, "grid_import_ramp", change, ramp, change - ramp
+                        )
+                    )
+            if grid_connected and inputs.max_grid_export_ramp_kw_per_hour is not None:
+                ramp = inputs.max_grid_export_ramp_kw_per_hour * inputs.timestep_hours
+                change = abs(grid_export_kw - previous_grid_export_kw)
+                if change > ramp + 1e-9:
+                    operating_violations.append(
+                        OperatingConstraintViolation(
+                            step, "grid_export_ramp", change, ramp, change - ramp
+                        )
+                    )
+            previous_grid_import_kw = grid_import_kw
+            previous_grid_export_kw = grid_export_kw
 
         return SimulationResult(
             grid_import_kw=tuple(imports),
@@ -445,6 +564,11 @@ class TimeSeriesMicrogridSimulator:
             battery_reactive_kvar=tuple(battery_reactive),
             statcom_reactive_kvar=tuple(tuple(series) for series in statcom_reactive_by_device),
             reactive_interventions=tuple(reactive_interventions),
+            operating_mode=tuple(operating_modes),
+            grid_available=tuple(grid_states),
+            fault_events=inputs.fault_events,
+            operating_constraint_violations=tuple(operating_violations),
+            reconnection_checks=tuple(reconnection_checks),
         )
 
     @staticmethod

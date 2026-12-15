@@ -35,6 +35,40 @@ from gridtwin.core.types import MicrogridInput, SimulationResult
 from gridtwin.simulation.profiles import synthetic_profiles
 from gridtwin.simulation.state import ScheduledEnergyDispatch
 from gridtwin.reporting.report import RESULT_SCHEMA_VERSION, build_simulation_summary
+from gridtwin.core.operating import FaultEvent, GridModeEvent, OperatingModeError
+
+
+def _time_to_step(time: str, start_time: str, timestep_minutes: int) -> int:
+    event_minutes = int(time[:2]) * 60 + int(time[3:])
+    start_minutes = int(start_time[:2]) * 60 + int(start_time[3:])
+    delta = (event_minutes - start_minutes) % (24 * 60)
+    if delta % timestep_minutes:
+        raise ValueError(f"event time {time} does not align with timestep_minutes")
+    return delta // timestep_minutes
+
+
+def _grid_mode_events(config: SimulationConfig) -> tuple[GridModeEvent, ...]:
+    return tuple(
+        GridModeEvent(
+            step=_time_to_step(event.time, config.grid.start_time, config.timestep_minutes),
+            action=event.action,
+            voltage_difference_pu=event.voltage_difference_pu,
+            phase_angle_difference_degree=event.phase_angle_difference_degree,
+            frequency_difference_hz=event.frequency_difference_hz,
+        )
+        for event in config.grid.events
+    )
+
+
+def _fault_events(config: SimulationConfig) -> tuple[FaultEvent, ...]:
+    return tuple(
+        FaultEvent(
+            step=_time_to_step(event.time, config.grid.start_time, config.timestep_minutes),
+            kind=event.kind,
+            target_id=event.target_id,
+        )
+        for event in config.grid.faults
+    )
 
 
 def _optimizer_for(config: SimulationConfig) -> object:
@@ -73,8 +107,8 @@ def _optimized_schedule(
         load_by_priority_kw=load_by_priority,
         pv_available_kw=profiles["pv_kw"],
         wind_available_kw=profiles["wind_kw"],
-        import_price_per_kwh=(0.2,) * config.time_steps,
-        export_price_per_kwh=(0.05,) * config.time_steps,
+        import_price_per_kwh=(config.grid.import_price_per_kwh,) * config.time_steps,
+        export_price_per_kwh=(config.grid.export_price_per_kwh,) * config.time_steps,
         timestep_hours=timestep_hours,
         initial_soc=config.battery.initial_soc,  # type: ignore[union-attr]
         battery=battery,
@@ -172,6 +206,8 @@ def _power_flow(
                     target_power_factor=config.pv.target_power_factor,
                     reactive_injection_sign=config.pv.reactive_injection_sign,
                     volt_var_curve=config.pv.volt_var_curve(),
+                    grid_forming=config.pv.grid_forming,
+                    rated_power_kw=config.pv.capacity_kw,
                 ),
             )
             if config.pv
@@ -190,6 +226,8 @@ def _power_flow(
                     target_power_factor=config.wind.target_power_factor,
                     reactive_injection_sign=config.wind.reactive_injection_sign,
                     volt_var_curve=config.wind.volt_var_curve(),
+                    grid_forming=config.wind.grid_forming,
+                    rated_power_kw=config.wind.capacity_kw,
                 ),
             )
             if config.wind
@@ -208,6 +246,11 @@ def _power_flow(
                     inverter=config.battery.inverter_spec(),
                     reactive_control_mode=config.battery.reactive_control_mode,
                     volt_var_curve=config.battery.volt_var_curve(),
+                    grid_forming=config.battery.grid_forming,
+                    max_discharge_power_kw=config.battery.max_discharge_power_kw,
+                    max_charge_power_kw=config.battery.max_charge_power_kw,
+                    min_soc=config.battery.min_soc,
+                    state_of_charge_profile=tuple(simulation.battery_soc),
                 ),
             )
             if config.battery
@@ -235,12 +278,14 @@ def _power_flow(
         max_iterations=config.power_flow_max_iterations,
         tolerance_mva=config.power_flow_tolerance_mva,
         switching=switching,
+        grid_available=simulation.grid_available or (True,),
+        fault_events=_fault_events(config),
     )
-    failure: PowerFlowConvergenceError | SwitchingOperationError | None = None
+    failure: PowerFlowConvergenceError | SwitchingOperationError | OperatingModeError | None = None
     network_result = None
     try:
         network_result = simulator.simulate(NetworkInput(), step_config)
-    except (PowerFlowConvergenceError, SwitchingOperationError) as error:
+    except (PowerFlowConvergenceError, SwitchingOperationError, OperatingModeError) as error:
         failure = error
         snapshots = error.snapshots
     else:
@@ -251,7 +296,12 @@ def _power_flow(
     # not a claim of dynamic frequency or transient stability.
     coordinated_load_scale = tuple(value / base_load for value in profiles["load_kw"])
     for _ in range(20):
-        if not any(not snapshot.feasible for snapshot in snapshots):
+        if not any(
+            violation.kind in {
+                "undervoltage", "overvoltage", "thermal_overload", "grid_forming_source_limit"
+            }
+            for snapshot in snapshots for violation in snapshot.constraint_violations
+        ):
             break
         coordinated_load_scale = tuple(max(0.0, value * 0.95) for value in coordinated_load_scale)
         adjusted_config = replace(step_config, load_scale=coordinated_load_scale)
@@ -292,6 +342,10 @@ def _power_flow(
                 "constraint_violations": json.dumps(violations, sort_keys=True),
                 "topology_valid": snapshot.topology_valid,
                 "topology_errors": json.dumps(snapshot.topology_errors),
+                "connected_buses": json.dumps(snapshot.topology_connected_buses),
+                "isolated_buses": json.dumps(snapshot.topology_isolated_buses),
+                "island_count": snapshot.topology_island_count,
+                "radial": snapshot.topology_radial,
                 "switch_states": json.dumps(dict(snapshot.switch_states), sort_keys=True),
                 "switching_cost": snapshot.switching_cost,
                 "coordinated_load_scale": coordinated_load_scale[step]
@@ -320,6 +374,7 @@ def _power_flow(
                 "bus": bus.bus,
                 "voltage_pu": bus.voltage_pu,
                 "voltage_angle_degree": bus.voltage_angle_degree,
+                "in_service": bus.in_service,
             }
             for bus in snapshot.buses
         )
@@ -354,6 +409,10 @@ def _power_flow(
                 "constraint_violations": "[]",
                 "topology_valid": False if isinstance(failure, SwitchingOperationError) else None,
                 "topology_errors": json.dumps(failure.errors) if isinstance(failure, SwitchingOperationError) else "[]",
+                "connected_buses": "[]",
+                "isolated_buses": "[]",
+                "island_count": None,
+                "radial": None,
                 "switch_states": "{}",
                 "switching_cost": 0.0,
                 "reactive_dispatch": "[]",
@@ -455,13 +514,47 @@ def run_simulation(
         pv_requested_reactive_kvar=pv_req_q,
         wind_requested_reactive_kvar=wind_req_q,
         battery_requested_reactive_kvar=batt_req_q,
+        grid_available_at_start=config.grid.available_at_start,
+        grid_mode_events=_grid_mode_events(config),
+        fault_events=_fault_events(config),
+        grid_forming_sources=tuple(
+            name for name, source in (
+                ("pv", config.pv), ("wind", config.wind), ("battery", config.battery)
+            ) if source is not None and source.grid_forming
+        ),
+        grid_forming_source_buses=tuple(
+            (name, source.bus)
+            for name, source in (
+                ("pv", config.pv), ("wind", config.wind), ("battery", config.battery)
+            ) if source is not None and source.grid_forming
+        ),
+        grid_import_price_per_kwh=config.grid.import_price_per_kwh,
+        grid_export_price_per_kwh=config.grid.export_price_per_kwh,
+        max_grid_import_ramp_kw_per_hour=config.grid.max_import_ramp_kw_per_hour,
+        max_grid_export_ramp_kw_per_hour=config.grid.max_export_ramp_kw_per_hour,
+        reconnection_limits=config.grid.reconnection_limits(),
     )
-    simulation = TimeSeriesMicrogridSimulator().simulate(inputs)
+    try:
+        simulation = TimeSeriesMicrogridSimulator().simulate(inputs)
+    except OperatingModeError as error:
+        with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
+            stream.write(f"operating_mode=failed step={error.step} reason={error}\n")
+        (run_directory / "failure.json").write_text(
+            json.dumps(
+                {"kind": "operating_mode", "step": error.step, "reason": str(error)},
+                indent=2,
+                sort_keys=True,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        raise
     flow_rows, bus_rows, line_rows, flow_log = _power_flow(config, profiles, simulation)
     time_rows = [
         {
             "step": step,
             "time_hours": step * timestep_hours,
+            "operating_mode": simulation.operating_mode[step].value,
+            "grid_available": simulation.grid_available[step],
             "load_kw": simulation.load_kw[step],
             "pv_generation_kw": simulation.pv_generation_kw[step],
             "wind_generation_kw": simulation.wind_generation_kw[step],
@@ -469,6 +562,46 @@ def run_simulation(
             "battery_soc": simulation.battery_soc[step] if simulation.battery_soc else None,
             "grid_import_kw": simulation.grid_import_kw[step],
             "grid_export_kw": simulation.grid_export_kw[step],
+            "grid_import_cost": (
+                simulation.grid_import_kw[step] * timestep_hours * config.grid.import_price_per_kwh
+            ),
+            "grid_export_revenue": (
+                simulation.grid_export_kw[step] * timestep_hours * config.grid.export_price_per_kwh
+            ),
+            "fault_events": json.dumps(
+                [
+                    {"kind": event.kind, "target_id": event.target_id}
+                    for event in simulation.fault_events if event.step == step
+                ],
+                sort_keys=True,
+            ),
+            "operating_constraint_violations": json.dumps(
+                [
+                    {
+                        "kind": item.kind,
+                        "measured": item.measured,
+                        "limit": item.limit,
+                        "excess": item.excess,
+                    }
+                    for item in simulation.operating_constraint_violations
+                    if item.step == step
+                ],
+                sort_keys=True,
+            ),
+            "reconnection_check": json.dumps(
+                next(
+                    (
+                        {
+                            "accepted": check.accepted,
+                            "assessed": check.assessed,
+                            "errors": check.errors,
+                        }
+                        for check in simulation.reconnection_checks if check.step == step
+                    ),
+                    None,
+                ),
+                sort_keys=True,
+            ),
             "pv_curtailed_kw": simulation.pv_curtailed_kw[step],
             "wind_curtailed_kw": simulation.wind_curtailed_kw[step],
             "renewable_curtailment_kw": simulation.pv_curtailed_kw[step]
@@ -506,8 +639,12 @@ def run_simulation(
         run_directory / "timeseries.csv",
         time_rows,
         (
-            "step", "time_hours", "load_kw", "pv_generation_kw", "wind_generation_kw",
+            "step", "time_hours", "operating_mode", "grid_available", "load_kw",
+            "pv_generation_kw", "wind_generation_kw",
             "battery_power_kw", "battery_soc", "grid_import_kw", "grid_export_kw",
+            "grid_import_cost", "grid_export_revenue", "fault_events",
+            "operating_constraint_violations",
+            "reconnection_check",
             "pv_curtailed_kw", "wind_curtailed_kw", "renewable_curtailment_kw",
             "unserved_load_kw", "load_shedding_kw", "load_served_fraction",
             "power_balance_error_kw", "pv_reactive_kvar", "wind_reactive_kvar",
@@ -518,13 +655,14 @@ def run_simulation(
         "step", "time_hours", "converged", "constraint_feasible", "active_losses_kw",
         "reactive_losses_kvar", "maximum_line_loading_percent", "constraint_violations",
         "topology_valid", "topology_errors", "switch_states", "switching_cost",
+        "connected_buses", "isolated_buses", "island_count", "radial",
         "reactive_dispatch", "coordinated_load_scale", "failure_reason",
     )
     _write_csv(run_directory / "power_flow.csv", flow_rows, flow_fields)
     _write_csv(
         run_directory / "bus_voltages.csv",
         bus_rows,
-        ("step", "time_hours", "bus", "voltage_pu", "voltage_angle_degree"),
+        ("step", "time_hours", "bus", "voltage_pu", "voltage_angle_degree", "in_service"),
     )
     _write_csv(
         run_directory / "line_loadings.csv",
@@ -536,9 +674,9 @@ def run_simulation(
     )
     summary = build_simulation_summary(config, simulation, flow_rows)
     if bus_rows:
-        voltages = [row["voltage_pu"] for row in bus_rows]
-        summary["power_flow"]["minimum_voltage_pu"] = min(voltages)
-        summary["power_flow"]["maximum_voltage_pu"] = max(voltages)
+        voltages = [row["voltage_pu"] for row in bus_rows if row["in_service"]]
+        summary["power_flow"]["minimum_voltage_pu"] = min(voltages, default=None)
+        summary["power_flow"]["maximum_voltage_pu"] = max(voltages, default=None)
     (run_directory / "summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
     )

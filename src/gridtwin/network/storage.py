@@ -24,6 +24,11 @@ class BatteryConfig:
     reactive_control_mode: BatteryReactiveMode = "unity"
     volt_var_curve: VoltVarCurve = field(default_factory=VoltVarCurve)
     id: str = "battery"
+    grid_forming: bool = False
+    max_discharge_power_kw: float | None = None
+    max_charge_power_kw: float | None = None
+    min_soc: float = 0.0
+    state_of_charge_profile: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_bus(self.bus)
@@ -33,6 +38,19 @@ class BatteryConfig:
             raise ValueError("battery capacity_kwh must be finite and positive")
         if not 0 <= self.initial_soc <= 1:
             raise ValueError("battery initial_soc must be between 0 and 1")
+        for label, value in (
+            ("max_discharge_power_kw", self.max_discharge_power_kw),
+            ("max_charge_power_kw", self.max_charge_power_kw),
+        ):
+            if value is not None and (not isfinite(value) or value <= 0):
+                raise ValueError(f"battery {label} must be finite and positive")
+        if not 0 <= self.min_soc < 1:
+            raise ValueError("battery min_soc must be in [0, 1)")
+        if self.state_of_charge_profile and any(
+            not isfinite(value) or not 0 <= value <= 1
+            for value in self.state_of_charge_profile
+        ):
+            raise ValueError("battery state_of_charge_profile must contain fractions in [0, 1]")
         if self.reactive_control_mode not in ("unity", "fixed_q", "volt_var"):
             raise ValueError("battery reactive_control_mode must be unity, fixed_q, or volt_var")
         if self.inverter is None:

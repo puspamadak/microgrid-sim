@@ -13,6 +13,14 @@ from gridtwin.components.reactive import ReactiveDispatchResult
 from gridtwin.components.solar import SolarPVSpec
 from gridtwin.components.statcom import STATCOMSpec
 from gridtwin.components.wind import WindSourceSpec
+from gridtwin.core.operating import (
+    FaultEvent,
+    GridModeEvent,
+    OperatingMode,
+    OperatingConstraintViolation,
+    ReconnectionLimits,
+    ReconnectionCheck,
+)
 
 
 @dataclass(frozen=True)
@@ -55,6 +63,16 @@ class MicrogridInput:
     pv_requested_reactive_kvar: tuple[float, ...] = ()
     wind_requested_reactive_kvar: tuple[float, ...] = ()
     battery_requested_reactive_kvar: tuple[float, ...] = ()
+    grid_available_at_start: bool = True
+    grid_mode_events: tuple[GridModeEvent, ...] = ()
+    fault_events: tuple[FaultEvent, ...] = ()
+    grid_forming_sources: tuple[str, ...] = ()
+    grid_forming_source_buses: tuple[tuple[str, int], ...] = ()
+    grid_import_price_per_kwh: float = 0.2
+    grid_export_price_per_kwh: float = 0.05
+    max_grid_import_ramp_kw_per_hour: float | None = None
+    max_grid_export_ramp_kw_per_hour: float | None = None
+    reconnection_limits: ReconnectionLimits = ReconnectionLimits()
 
     def __post_init__(self) -> None:
         if not self.load_kw or len(self.load_kw) != len(self.renewable_generation_kw):
@@ -98,6 +116,30 @@ class MicrogridInput:
             raise ValueError("initial_soc must be within battery SOC limits")
         if self.battery_dispatch_policy not in ("clip", "reject"):
             raise ValueError("battery_dispatch_policy must be 'clip' or 'reject'")
+        if any(event.step >= steps for event in self.grid_mode_events + self.fault_events):
+            raise ValueError("grid and fault events must occur within the simulation horizon")
+        if len({event.step for event in self.grid_mode_events}) != len(self.grid_mode_events):
+            raise ValueError("only one grid mode event is allowed per time step")
+        valid_sources = {"pv", "wind", "battery"}
+        if len(set(self.grid_forming_sources)) != len(self.grid_forming_sources) or not set(
+            self.grid_forming_sources
+        ) <= valid_sources:
+            raise ValueError("grid_forming_sources must be unique values from pv, wind, and battery")
+        if any(name not in self.grid_forming_sources or not 1 <= bus <= 33
+               for name, bus in self.grid_forming_source_buses):
+            raise ValueError("grid-forming source buses must reference configured sources and IEEE-33 buses")
+        for label, value in (
+            ("grid_import_price_per_kwh", self.grid_import_price_per_kwh),
+            ("grid_export_price_per_kwh", self.grid_export_price_per_kwh),
+        ):
+            if not isfinite(value) or value < 0:
+                raise ValueError(f"{label} must be finite and nonnegative")
+        for label, value in (
+            ("max_grid_import_ramp_kw_per_hour", self.max_grid_import_ramp_kw_per_hour),
+            ("max_grid_export_ramp_kw_per_hour", self.max_grid_export_ramp_kw_per_hour),
+        ):
+            if value is not None and (not isfinite(value) or value <= 0):
+                raise ValueError(f"{label} must be finite and positive")
         for label, profile in (
             ("pv_requested_reactive_kvar", self.pv_requested_reactive_kvar),
             ("wind_requested_reactive_kvar", self.wind_requested_reactive_kvar),
@@ -161,3 +203,8 @@ class SimulationResult:
     battery_reactive_kvar: tuple[float, ...] = ()
     statcom_reactive_kvar: tuple[tuple[float, ...], ...] = ()
     reactive_interventions: tuple[ReactiveDispatchResult, ...] = ()
+    operating_mode: tuple[OperatingMode, ...] = ()
+    grid_available: tuple[bool, ...] = ()
+    fault_events: tuple[FaultEvent, ...] = ()
+    operating_constraint_violations: tuple[OperatingConstraintViolation, ...] = ()
+    reconnection_checks: tuple[ReconnectionCheck, ...] = ()

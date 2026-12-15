@@ -47,9 +47,15 @@ class PVConfig:
     reactive_injection_sign: int = 1
     volt_var_curve: VoltVarCurve = field(default_factory=VoltVarCurve)
     id: str = "pv"
+    grid_forming: bool = False
+    rated_power_kw: float | None = None
 
     def __post_init__(self) -> None:
         _validate_bus(self.bus)
+        if self.rated_power_kw is not None and (
+            not isfinite(self.rated_power_kw) or self.rated_power_kw <= 0
+        ):
+            raise ValueError("PV rated_power_kw must be finite and positive")
         _validate_profile(self.generation_kw, "PV generation_kw", nonnegative=True)
         _validate_generator_reactive(
             label="PV",
@@ -72,9 +78,15 @@ class WindConfig:
     reactive_injection_sign: int = 1
     volt_var_curve: VoltVarCurve = field(default_factory=VoltVarCurve)
     id: str = "wind"
+    grid_forming: bool = False
+    rated_power_kw: float | None = None
 
     def __post_init__(self) -> None:
         _validate_bus(self.bus)
+        if self.rated_power_kw is not None and (
+            not isfinite(self.rated_power_kw) or self.rated_power_kw <= 0
+        ):
+            raise ValueError("wind rated_power_kw must be finite and positive")
         _validate_profile(self.generation_kw, "wind generation_kw", nonnegative=True)
         _validate_generator_reactive(
             label="wind",

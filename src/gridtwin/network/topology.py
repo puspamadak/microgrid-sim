@@ -165,6 +165,31 @@ class SwitchingController:
             self._branches = candidate
         return result
 
+    def set_branch_fault(self, branch_id: str, *, faulted: bool) -> None:
+        """Apply or clear a physical branch outage without changing switch state."""
+
+        matching = [branch for branch in self._branches if branch.branch_id == branch_id]
+        if not matching:
+            raise ValueError(f"unknown branch ID: {branch_id}")
+        self._branches = tuple(
+            replace(branch, electrically_connected=not faulted)
+            if branch.branch_id == branch_id else branch
+            for branch in self._branches
+        )
+
+    def set_bus_fault(self, bus_id: int, *, faulted: bool) -> None:
+        """Disconnect all incident physical branches for a bus outage."""
+
+        if bus_id not in {
+            bus for branch in self._branches for bus in (branch.from_bus_id, branch.to_bus_id)
+        }:
+            raise ValueError(f"unknown bus ID: {bus_id}")
+        self._branches = tuple(
+            replace(branch, electrically_connected=not faulted)
+            if bus_id in (branch.from_bus_id, branch.to_bus_id) else branch
+            for branch in self._branches
+        )
+
     def validate_candidate(
         self, action: SwitchAction
     ) -> tuple[SwitchRequestResult, tuple[Branch, ...]]:

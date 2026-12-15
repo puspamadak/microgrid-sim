@@ -51,6 +51,26 @@ def build_simulation_summary(
         "battery_intervention_count": len(simulation.battery_interventions),
         "battery_self_discharge_kwh": sum(simulation.battery_self_discharge_kwh),
         "battery_degradation_cost": sum(simulation.battery_degradation_cost),
+        "grid_operating_cost": sum(simulation.grid_import_kw) * timestep_hours * config.grid.import_price_per_kwh,
+        "grid_export_revenue": sum(simulation.grid_export_kw) * timestep_hours * config.grid.export_price_per_kwh,
+        "operating_modes": {
+            mode: simulation.operating_mode.count(mode)
+            for mode in sorted({value.value for value in simulation.operating_mode})
+        },
+        "fault_events": [
+            {"step": event.step, "kind": event.kind, "target_id": event.target_id}
+            for event in simulation.fault_events
+        ],
+        "operating_constraint_violation_count": len(simulation.operating_constraint_violations),
+        "reconnection_checks": [
+            {
+                "step": item.step,
+                "accepted": item.accepted,
+                "assessed": item.assessed,
+                "errors": list(item.errors),
+            }
+            for item in simulation.reconnection_checks
+        ],
         "reactive_intervention_count": len(simulation.reactive_interventions),
         "power_flow": {
             "enabled": enabled,

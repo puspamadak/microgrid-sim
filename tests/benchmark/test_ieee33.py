@@ -13,7 +13,9 @@ from gridtwin.network.ieee33 import (
     load_ieee33_config,
     SwitchingConfig,
     SwitchingEvent,
+    BatteryConfig,
 )
+from gridtwin.simulation.operating import FaultEvent, OperatingModeError
 
 
 def test_case33bw_reference_ac_power_flow() -> None:
@@ -132,3 +134,86 @@ def test_scheduled_make_before_break_switching_sequence() -> None:
     assert final.topology_valid
     assert make_before_break.switching_cost == 2.5
     assert final.switching_cost == 2.5
+
+
+def test_islanded_power_flow_uses_explicit_grid_forming_source() -> None:
+    config = IEEE33Config(
+        min_voltage_pu=0.5, max_voltage_pu=1.5, load_scale=(0.1,),
+        pv=(PVConfig(18, (500.0,), grid_forming=True),), grid_available=(False,),
+    )
+    result = PandapowerIEEE33Simulator().simulate(NetworkInput(), config)
+    assert result.converged
+    assert result.snapshots[0].topology_valid
+    assert not any(
+        item.kind == "grid_forming_source_limit"
+        for item in result.snapshots[0].constraint_violations
+    )
+
+
+def test_islanded_power_flow_rejects_implicit_utility_slack() -> None:
+    with pytest.raises(OperatingModeError, match="no available grid-forming"):
+        PandapowerIEEE33Simulator().simulate(
+            NetworkInput(), IEEE33Config(grid_available=(False,))
+        )
+
+
+def test_grid_forming_battery_can_establish_island_at_idle_setpoint() -> None:
+    battery = BatteryConfig(
+        bus=30, injection_kw=(0.0,), capacity_kwh=1000, initial_soc=0.8,
+        grid_forming=True, max_discharge_power_kw=500, max_charge_power_kw=500,
+        min_soc=0.1, state_of_charge_profile=(0.8,),
+    )
+    result = PandapowerIEEE33Simulator().simulate(
+        NetworkInput(),
+        IEEE33Config(
+            min_voltage_pu=0.5, max_voltage_pu=1.5, load_scale=(0.1,),
+            batteries=(battery,), grid_available=(False,),
+        ),
+    )
+    assert result.converged
+    assert result.snapshots[0].topology_valid
+
+
+def test_branch_fault_can_be_isolated_and_restored_through_tie() -> None:
+    config = IEEE33Config(
+        min_voltage_pu=0.5, max_voltage_pu=1.5, load_scale=(0.1,),
+        switching=SwitchingConfig(
+            enabled=True,
+            permitted_topology="radial",
+            events=(SwitchingEvent("00:00", "tie_33", "close"),),
+        ),
+        fault_events=(FaultEvent(0, "branch_outage", "line_05"),),
+    )
+    result = PandapowerIEEE33Simulator().simulate(NetworkInput(), config)
+    snapshot = result.snapshots[0]
+    assert snapshot.lines[4].in_service is False
+    assert snapshot.lines[32].in_service is True
+    assert snapshot.topology_valid
+
+
+def test_branch_fault_without_restoration_is_reported_as_invalid() -> None:
+    try:
+        result = PandapowerIEEE33Simulator().simulate(
+            NetworkInput(),
+            IEEE33Config(
+                min_voltage_pu=0.5, max_voltage_pu=1.5, load_scale=(0.1,),
+                fault_events=(FaultEvent(0, "branch_outage", "line_05"),),
+            ),
+        )
+    except PowerFlowConvergenceError:
+        return
+    assert not result.snapshots[0].topology_valid
+
+
+def test_bus_fault_is_recorded_in_network_constraints() -> None:
+    result = PandapowerIEEE33Simulator().simulate(
+        NetworkInput(),
+        IEEE33Config(
+            min_voltage_pu=0.5, max_voltage_pu=1.5, load_scale=(0.1,),
+            fault_events=(FaultEvent(0, "bus_outage", "33"),),
+        ),
+    )
+    bus = result.snapshots[0].buses[32]
+    assert not bus.in_service
+    assert any(item.kind == "bus_outage" and item.element == 33
+               for item in result.snapshots[0].constraint_violations)

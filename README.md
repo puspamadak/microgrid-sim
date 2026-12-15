@@ -351,3 +351,18 @@ GridTwin exposes `ParticleSwarmOptimizer`, `GeneticAlgorithm`, `GreyWolfOptimize
 The original single-objective optimizers (including `ExperimentalSMOFA`) return a ranked population and use lexicographic objective ordering after feasibility and positive constraint violation. That ordering does not represent a Pareto trade-off. Multi-objective optimization has no unique best candidate: `NSGAII` returns multiple non-dominated trade-offs, preferring feasible candidates and otherwise minimizing summed positive constraint violation. Its generation records include feasible count, front size, objective means, and (when configured) hypervolume. The standalone `non_dominated_solutions` utility extracts a constrained Pareto front; `hypervolume` requires an explicit reference point and evaluates only feasible solutions inside that reference region. A fixed seed reproduces the search and candidate set; runtime is measured after completion.
 
 `MultiObjectiveEMSOptimizationProblem` exposes four minimization objectives in order: operating cost, active losses in kWh over the horizon, voltage deviation in pu-hours, and renewable curtailment in kWh. Since EMS dispatch inputs alone cannot determine AC network losses or bus voltages, construction requires a caller-supplied network-metrics evaluator. It should calculate losses as $\sum_t P_{loss,t}\Delta t$ and voltage deviation as $\sum_t (\Delta t/N_b)\sum_b|V_{b,t}-1|$, and may return additional signed network constraints through `EMSNetworkMetrics`. GridTwin does not silently approximate these network objectives. This adapter can be optimized with `NSGAII`; the ZDT1 benchmark and this four-objective EMS path have reproducibility and constraint-tracking tests.
+
+## Grid-connected, islanded, and fault operation
+
+The time-series state explicitly records `grid_connected` or `islanded`. Grid availability events set utility import and export to zero while islanded. Import/export tariffs and optional grid ramp rates are configurable under `grid`. A DER must set `grid_forming: true` to establish an island; ordinary grid-following PV/wind inverters do not count. Grid-forming battery power is checked against configured battery ratings in the AC results. Weighted shedding uses configured named loads and priorities, and unserved power is reported when available supply cannot meet the required minimum service.
+
+Reconnection events require voltage magnitude, phase angle, and frequency difference measurements by default. These are checked against configured thresholds. The current model does not simulate frequency or synchronisation; measurements are explicit event inputs for a simplified compatibility check. Branch and bus faults change topology/availability; generator faults disable the selected PV, wind, or battery resource. Tie-switch restoration is committed only after connectivity/radiality validation. Power-flow voltage, thermal, and grid-forming-source limit violations remain in the results.
+
+Runnable examples:
+
+```bash
+gridtwin validate-config examples/ieee33-islanding.yaml
+gridtwin simulate --config examples/ieee33-islanding.yaml
+gridtwin validate-config examples/ieee33-fault-restoration.yaml
+gridtwin simulate --config examples/ieee33-fault-restoration.yaml
+```
