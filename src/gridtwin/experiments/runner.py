@@ -4,32 +4,18 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, is_dataclass
 from time import perf_counter
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
-from gridtwin.algorithms.base import Optimizer
-from gridtwin.evaluation.performance import summarize_network_result
+from gridtwin.optimization.base import Optimizer
+from gridtwin.core.interfaces import OptimizationProblem
+from gridtwin.experiments.reproducibility import validate_seed
+from gridtwin.evaluation.network_metrics import summarize_network_result
+from gridtwin.experiments.scenarios import ExperimentScenario, OutputDecoder
 from gridtwin.optimization.problem import (
     CandidateSolution,
     ConvergenceRecord,
-    OptimizationProblem,
     OptimizationResult,
 )
-
-OutputDecoder = Callable[[Sequence[float]], Mapping[str, Any]]
-
-
-@dataclass(frozen=True)
-class ExperimentScenario:
-    """A named immutable input case shared unchanged by every algorithm/run."""
-
-    name: str
-    problem: OptimizationProblem
-    configuration: Mapping[str, Any] = field(default_factory=dict)
-    output_decoder: OutputDecoder | None = None
-
-    def __post_init__(self) -> None:
-        if not self.name:
-            raise ValueError("scenario name must not be empty")
 
 
 @dataclass(frozen=True)
@@ -172,8 +158,7 @@ def run_experiment(
 ) -> ExperimentRecord:
     """Run one seeded optimizer and preserve inputs, metrics, and decoded outputs."""
 
-    if isinstance(random_seed, bool) or not isinstance(random_seed, int) or random_seed < 0:
-        raise ValueError("random_seed must be a nonnegative integer")
+    validate_seed(random_seed)
     started_at = perf_counter()
     result = optimizer.optimize(problem, random_seed)
     elapsed = perf_counter() - started_at
@@ -201,39 +186,3 @@ def run_experiment(
         network_metrics=_network_metrics(network, record_configuration, problem),
         decision=candidate.decision,
     )
-
-
-def run_batch(
-    scenarios: Sequence[ExperimentScenario],
-    algorithms: Mapping[str, Optimizer],
-    random_seeds: Sequence[int],
-) -> tuple[ExperimentRecord, ...]:
-    """Run every algorithm/scenario/seed combination with identical scenario inputs."""
-
-    if not scenarios or not algorithms or not random_seeds:
-        raise ValueError("scenarios, algorithms, and random_seeds must all be nonempty")
-    if len({scenario.name for scenario in scenarios}) != len(scenarios):
-        raise ValueError("scenario names must be unique")
-    if any(not name for name in algorithms):
-        raise ValueError("algorithm names must not be empty")
-    if any(isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 for seed in random_seeds):
-        raise ValueError("random seeds must be nonnegative integers")
-    if len(set(random_seeds)) != len(random_seeds):
-        raise ValueError("random_seeds must be unique independent seeds")
-
-    records = []
-    for scenario in scenarios:
-        for algorithm_name, optimizer in algorithms.items():
-            for seed in random_seeds:
-                records.append(
-                    run_experiment(
-                        name=scenario.name,
-                        problem=scenario.problem,
-                        optimizer=optimizer,
-                        random_seed=seed,
-                        configuration=scenario.configuration,
-                        algorithm=algorithm_name,
-                        output_decoder=scenario.output_decoder,
-                    )
-                )
-    return tuple(records)

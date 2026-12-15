@@ -18,7 +18,7 @@ The installation declares NumPy, SciPy, Pandas, pandapower, Pyomo, HiGHS, pymoo,
 
 ## Initial scope
 
-The package separates component data, energy management, optimization, network simulation, experiments, statistics, and results. The time-series energy-balance simulator applies rule-based or optimizer-produced dispatch. The IEEE 33-bus module performs steady-state AC power flow independently at each requested interval.
+The `src/gridtwin/` package separates shared contracts and records (`core/`), component data (`components/`), time-series energy-balance simulation (`simulation/`), IEEE 33-bus AC network models (`network/`), optimization problems and algorithms (`optimization/`), dispatch policies (`ems/`), experiment execution (`experiments/`), metrics and comparisons (`evaluation/`), and exports and plots (`reporting/`). The time-series simulator applies rule-based or optimizer-produced dispatch. The IEEE 33-bus module performs steady-state AC power flow independently at each requested interval.
 
 ## Model conventions
 

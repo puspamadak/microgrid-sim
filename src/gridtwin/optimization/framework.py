@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Protocol, Sequence
+from typing import Protocol, Sequence
 
 import numpy as np
 
+from gridtwin.core.constraints import Constraint, FunctionalConstraint
+from gridtwin.core.objectives import FunctionalObjective, ObjectiveFunction
 from gridtwin.optimization.problem import (
     CandidateSolution,
     ConvergenceRecord,
@@ -32,42 +34,6 @@ class DecisionVariable:
             raise ValueError("decision variable bounds must be finite")
         if self.lower_bound > self.upper_bound:
             raise ValueError("lower_bound must be less than or equal to upper_bound")
-
-
-class ObjectiveFunction(Protocol):
-    """A deterministic objective to minimize over a decision vector."""
-
-    @property
-    def name(self) -> str: ...
-
-    def evaluate(self, decision: tuple[float, ...]) -> float: ...
-
-
-class Constraint(Protocol):
-    """A deterministic inequality constraint; values <= 0 are feasible."""
-
-    @property
-    def name(self) -> str: ...
-
-    def evaluate(self, decision: tuple[float, ...]) -> float: ...
-
-
-@dataclass(frozen=True)
-class FunctionalObjective:
-    name: str
-    function: Callable[[tuple[float, ...]], float]
-
-    def evaluate(self, decision: tuple[float, ...]) -> float:
-        return float(self.function(decision))
-
-
-@dataclass(frozen=True)
-class FunctionalConstraint:
-    name: str
-    function: Callable[[tuple[float, ...]], float]
-
-    def evaluate(self, decision: tuple[float, ...]) -> float:
-        return float(self.function(decision))
 
 
 @dataclass(frozen=True)

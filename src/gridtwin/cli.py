@@ -11,7 +11,7 @@ from pydantic import ValidationError
 import yaml
 
 from gridtwin import __version__
-from gridtwin.config import SimulationConfig, load_config, parse_duration, parse_timestep
+from gridtwin.core.config import SimulationConfig, load_config, parse_duration, parse_timestep
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -64,7 +64,7 @@ def _project_path(*parts: str) -> Path:
 def _validate_network(case: str) -> int:
     if case != "ieee33":
         raise ValueError(f"unknown network case '{case}'; available case: ieee33")
-    from gridtwin.networks.ieee33 import IEEE33Config, NetworkInput, PandapowerIEEE33Simulator
+    from gridtwin.network.ieee33 import IEEE33Config, NetworkInput, PandapowerIEEE33Simulator
 
     result = PandapowerIEEE33Simulator().simulate(NetworkInput(), IEEE33Config())
     snapshot = result.snapshots[0]
@@ -130,7 +130,7 @@ def _simulate(args: argparse.Namespace) -> int:
 def _visualize(args: argparse.Namespace) -> int:
     try:
         from gridtwin.experiments.simulation import resolve_run
-        from gridtwin.results.simulation_plotting import generate_simulation_plots
+        from gridtwin.reporting.simulation_plots import generate_simulation_plots
 
         run_directory = resolve_run(args.run, args.results_dir)
         paths = generate_simulation_plots(run_directory)

@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 from math import isfinite
-from typing import Protocol, Sequence
+from typing import Sequence
+
+from gridtwin.core.interfaces import OptimizationProblem
 
 
 @dataclass(frozen=True)
@@ -15,21 +17,6 @@ class Evaluation:
     @property
     def feasible(self) -> bool:
         return all(value <= 0 for value in self.inequality_constraints)
-
-
-class OptimizationProblem(Protocol):
-    """Pure problem interface. Implementations own evaluation, not algorithms."""
-
-    @property
-    def dimension(self) -> int:
-        """Number of decision variables."""
-
-    @property
-    def bounds(self) -> tuple[tuple[float, ...], tuple[float, ...]]:
-        """Lower and upper decision-variable bounds."""
-
-    def evaluate(self, decision: Sequence[float]) -> Evaluation:
-        """Evaluate an immutable candidate without mutating simulator state."""
 
 
 @dataclass(frozen=True)

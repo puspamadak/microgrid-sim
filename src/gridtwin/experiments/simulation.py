@@ -6,17 +6,16 @@ import csv
 import json
 from dataclasses import replace
 from datetime import datetime, timezone
-from math import pi, sin
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
-from gridtwin.config import SimulationConfig
-from gridtwin.components.models import BatterySpec
-from gridtwin.energy_management.optimization import EMSOptimizationInputs, EMSOptimizationProblem
+from gridtwin.core.config import SimulationConfig
+from gridtwin.components.battery import BatterySpec
+from gridtwin.ems.optimizer_controller import EMSOptimizationInputs, EMSOptimizationProblem
 from gridtwin.experiments.runner import ExperimentRecord, run_experiment
-from gridtwin.networks.ieee33 import (
+from gridtwin.network.ieee33 import (
     BatteryConfig,
     IEEE33Config,
     NetworkInput,
@@ -25,36 +24,19 @@ from gridtwin.networks.ieee33 import (
     PowerFlowConvergenceError,
     WindConfig,
 )
-from gridtwin.simulation.microgrid import TimeSeriesMicrogridSimulator
-from gridtwin.simulation.types import MicrogridInput, ScheduledEnergyDispatch, SimulationResult
-
-RESULT_SCHEMA_VERSION = "gridtwin.simulation.v1"
-
-
-def _synthetic_profiles(config: SimulationConfig) -> dict[str, tuple[float, ...]]:
-    steps = config.time_steps
-    timestep_hours = config.timestep_minutes / 60
-    load_base_kw = config.load_base_kw or (3715.0 if config.environment == "ieee33" else 10.0)
-    load = []
-    pv = []
-    wind = []
-    for step in range(steps):
-        hour = (config.profile_start_hour + (step + 0.5) * timestep_hours) % 24
-        daily_phase = 2 * pi * hour / 24
-        load.append(load_base_kw * (0.85 + 0.15 * sin(daily_phase - pi / 2)))
-        daylight = max(0.0, sin(pi * (hour - 6) / 12))
-        pv.append((config.pv.capacity_kw if config.pv else 0.0) * daylight)
-        wind_factor = 0.5 + 0.25 * sin(daily_phase + pi / 3)
-        wind.append((config.wind.capacity_kw if config.wind else 0.0) * wind_factor)
-    return {"load_kw": tuple(load), "pv_kw": tuple(pv), "wind_kw": tuple(wind)}
+from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
+from gridtwin.core.types import MicrogridInput, SimulationResult
+from gridtwin.simulation.profiles import synthetic_profiles
+from gridtwin.simulation.state import ScheduledEnergyDispatch
+from gridtwin.reporting.report import RESULT_SCHEMA_VERSION, build_simulation_summary
 
 
 def _optimizer_for(config: SimulationConfig) -> object:
-    from gridtwin.algorithms.fa import FireflyAlgorithm
-    from gridtwin.algorithms.ga import GeneticAlgorithm
-    from gridtwin.algorithms.gwo import GreyWolfOptimizer
-    from gridtwin.algorithms.pso import ParticleSwarmOptimizer
-    from gridtwin.algorithms.smo_fa import ExperimentalSMOFA
+    from gridtwin.optimization.firefly import FireflyAlgorithm
+    from gridtwin.optimization.ga import GeneticAlgorithm
+    from gridtwin.optimization.gwo import GreyWolfOptimizer
+    from gridtwin.optimization.pso import ParticleSwarmOptimizer
+    from gridtwin.optimization.hybrid_smo_fa import ExperimentalSMOFA
 
     optimizer_types = {
         "pso": ParticleSwarmOptimizer,
@@ -253,74 +235,6 @@ def _power_flow(
     return flow_rows, bus_rows, line_rows, log_lines
 
 
-def _summary(
-    config: SimulationConfig,
-    simulation: SimulationResult,
-    flow_rows: list[dict[str, Any]],
-) -> dict[str, Any]:
-    timestep_hours = config.timestep_minutes / 60
-    converged = [row for row in flow_rows if row["converged"] is True]
-    valid_constraint_results = [row for row in converged if isinstance(row["constraint_feasible"], bool)]
-    voltage_rows = [row for row in flow_rows if row["converged"] is False]
-    balance_tolerance = 1e-6
-    max_balance_error = max((abs(value) for value in simulation.power_balance_error_kw), default=0.0)
-    soc_bounds_ok = (
-        config.battery is None
-        or all(
-            config.battery.min_soc - 1e-9 <= value <= config.battery.max_soc + 1e-9
-            for value in simulation.battery_soc
-        )
-    )
-    enabled = config.environment == "ieee33"
-    return {
-        "schema_version": RESULT_SCHEMA_VERSION,
-        "interval_count": config.time_steps,
-        "timestep_hours": timestep_hours,
-        "energy_kwh": {
-            "load_demand": sum(simulation.load_kw) * timestep_hours,
-            "pv_generation_used": sum(simulation.pv_generation_kw) * timestep_hours,
-            "wind_generation_used": sum(simulation.wind_generation_kw) * timestep_hours,
-            "grid_import": sum(simulation.grid_import_kw) * timestep_hours,
-            "grid_export": sum(simulation.grid_export_kw) * timestep_hours,
-            "renewable_curtailment": sum(
-                pv + wind
-                for pv, wind in zip(simulation.pv_curtailed_kw, simulation.wind_curtailed_kw)
-            )
-            * timestep_hours,
-            "unserved": sum(simulation.unserved_load_kw) * timestep_hours,
-        },
-        "maximum_absolute_power_balance_error_kw": max_balance_error,
-        "power_balance_feasible": max_balance_error <= balance_tolerance,
-        "battery_soc_feasible": soc_bounds_ok,
-        "power_flow": {
-            "enabled": enabled,
-            "converged_intervals": len(converged),
-            "failed_intervals": [row["step"] for row in voltage_rows],
-            "convergence_rate": (
-                len(converged) / config.time_steps if enabled and config.time_steps else None
-            ),
-            "network_constraints_feasible_on_converged_intervals": (
-                all(row["constraint_feasible"] for row in valid_constraint_results)
-                if valid_constraint_results
-                else None
-            ),
-            "all_intervals_assessed": len(converged) == config.time_steps if enabled else None,
-            "constraint_violation_count": sum(
-                len(json.loads(row["constraint_violations"])) for row in converged
-            ),
-            "active_losses_kwh": sum(row["active_losses_kw"] for row in converged) * timestep_hours,
-            "reactive_losses_kvarh": sum(row["reactive_losses_kvar"] for row in converged)
-            * timestep_hours,
-            "minimum_voltage_pu": None,
-            "maximum_voltage_pu": None,
-            "maximum_line_loading_percent": max(
-                (row["maximum_line_loading_percent"] for row in converged if row["maximum_line_loading_percent"] is not None),
-                default=None,
-            ),
-        },
-    }
-
-
 def run_simulation(
     config: SimulationConfig,
     *,
@@ -339,7 +253,7 @@ def run_simulation(
         f"run_id={run_directory.name}\nstarted_utc={datetime.now(timezone.utc).isoformat()}\n",
         encoding="utf-8",
     )
-    profiles = _synthetic_profiles(config)
+    profiles = synthetic_profiles(config)
     timestep_hours = config.timestep_minutes / 60
     battery_spec = config.battery.component_spec() if config.battery else None
     schedule = None
@@ -413,7 +327,7 @@ def run_simulation(
             "active_loss_kw", "reactive_loss_kvar", "loading_percent",
         ),
     )
-    summary = _summary(config, simulation, flow_rows)
+    summary = build_simulation_summary(config, simulation, flow_rows)
     if bus_rows:
         voltages = [row["voltage_pu"] for row in bus_rows]
         summary["power_flow"]["minimum_voltage_pu"] = min(voltages)

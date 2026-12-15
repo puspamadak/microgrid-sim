@@ -16,7 +16,7 @@
 
 ## Architecture
 
-- Keep the package boundaries in `src/gridtwin/`: component models, simulation, energy management, optimization, algorithms, network models, experiments, evaluation, statistics, and results.
+- Keep the package boundaries in `src/gridtwin/`: shared contracts and records in `core/`, component models in `components/`, dispatch simulation in `simulation/`, AC network models in `network/`, optimization problems and algorithms in `optimization/`, dispatch policies in `ems/`, orchestration in `experiments/`, metrics in `evaluation/`, and exports/plots in `reporting/`.
 - Establish or update interfaces before implementing algorithm or simulator internals.
 - An optimizer receives an `OptimizationProblem` and returns an `OptimizationResult`. It must not import or mutate simulator state.
 - Simulator implementations consume explicit input records and return result records. Do not expose mutable simulator internals through optimization interfaces.
