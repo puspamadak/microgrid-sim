@@ -49,6 +49,11 @@ def _build_parser() -> argparse.ArgumentParser:
     simulate.add_argument("--seed", type=int, help="override the random seed")
     simulate.add_argument("--output-dir", help="override the root directory for unique run outputs")
 
+    dynamic = commands.add_parser(
+        "dynamic-simulate", help="run a reduced-order dynamic frequency scenario"
+    )
+    dynamic.add_argument("--config", required=True, help="path to a dynamic-frequency YAML scenario")
+
     visualize = commands.add_parser("visualize", help="regenerate static plots for a saved run")
     visualize.add_argument("--run", required=True, help="run identifier, directory, or latest")
     visualize.add_argument("--results-dir", default="results", help="root directory containing runs")
@@ -170,6 +175,20 @@ def _show_summary(args: argparse.Namespace) -> int:
     return 0
 
 
+def _dynamic_simulate(args: argparse.Namespace) -> int:
+    try:
+        from gridtwin.experiments.dynamic import run_dynamic_simulation
+        from gridtwin.simulation.dynamic_config import load_dynamic_config
+
+        config = load_dynamic_config(args.config)
+        run_directory = run_dynamic_simulation(config, source_config=args.config)
+    except (OSError, ValueError, ValidationError, yaml.YAMLError, RuntimeError) as error:
+        print(f"Dynamic simulation failed: {error}")
+        return 2
+    print(f"Dynamic run {run_directory.name}: {run_directory}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
@@ -186,6 +205,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _scenario_list()
         if args.command == "simulate":
             return _simulate(args)
+        if args.command == "dynamic-simulate":
+            return _dynamic_simulate(args)
         if args.command == "visualize":
             return _visualize(args)
         if args.command == "results" and args.results_command == "summary":

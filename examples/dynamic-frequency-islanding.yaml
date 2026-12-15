@@ -1,0 +1,63 @@
+simulation_type: dynamic_frequency
+duration_seconds: 20
+timestep_seconds: 0.05
+integration_substeps: 2
+nominal_frequency_hz: 50
+initial_load_kw: 100
+initial_generation_kw: 80
+initial_grid_connected: true
+initial_grid_import_kw: 20
+damping_kw_per_hz: 8
+frequency_sensitive_load_kw_per_hz: 4
+grid_strength_kw_per_hz: 1500
+grid_response_time_constant_s: 0.08
+secondary_gain_kw_per_hz_s: 4
+secondary_limit_kw: 60
+secondary_ramp_kw_per_s: 10
+secondary_delay_s: 1
+frequency_min_hz: 49.5
+frequency_max_hz: 50.5
+settling_band_hz: 0.03
+reconnection_max_frequency_difference_hz: 0.2
+random_seed: 2025
+output_directory: results/dynamic
+
+resources:
+  - resource_id: synchronous_generator_1
+    kind: synchronous_generator
+    initial_output_kw: 80
+    synchronous_inertia_kw_s_per_hz: 1000
+    droop_kw_per_hz: 180
+    max_up_response_kw: 40
+    max_down_response_kw: 40
+    ramp_rate_kw_per_s: 12
+    time_constant_s: 0.25
+    delay_s: 0.1
+  - resource_id: battery_gfm
+    kind: battery
+    grid_forming: true
+    virtual_inertia_kw_s_per_hz: 250
+    droop_kw_per_hz: 220
+    max_up_response_kw: 50
+    max_down_response_kw: 50
+    ramp_rate_kw_per_s: 80
+    time_constant_s: 0.08
+    delay_s: 0.02
+
+events:
+  - time_seconds: 2
+    kind: grid_disconnection
+  - time_seconds: 4
+    kind: load_increase
+    delta_power_kw: 25
+  - time_seconds: 7
+    kind: generator_outage
+    target_id: synchronous_generator_1
+  - time_seconds: 19
+    kind: grid_reconnection
+
+load_shedding_stages:
+  - trigger_frequency_hz: 49.7
+    shed_power_kw: 35
+  - trigger_frequency_hz: 49.5
+    shed_power_kw: 45

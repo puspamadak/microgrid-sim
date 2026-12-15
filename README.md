@@ -440,3 +440,41 @@ gridtwin simulate --config examples/ieee33-islanding.yaml
 gridtwin validate-config examples/ieee33-fault-restoration.yaml
 gridtwin simulate --config examples/ieee33-fault-restoration.yaml
 ```
+
+## Dynamic frequency simulation
+
+`gridtwin simulate` remains the quasi-static workflow: it advances energy dispatch and can perform
+independent steady-state AC power flows. `gridtwin dynamic-simulate` is a separate differential
+equation workflow and does not call or replace pandapower. It uses an aggregated frequency
+deviation in Hz and the swing convention
+
+```text
+M * d(df_hz)/dt = power_imbalance_kw + control_power_kw - D * df_hz
+```
+
+Here `M` is kW*s/Hz and `D` is kW/Hz. Resource inertia is summed from
+`synchronous_inertia_kw_s_per_hz` for synchronous generators and explicit
+`virtual_inertia_kw_s_per_hz` for grid-forming inverters or batteries. Grid-following inverters
+may have delayed/ramped droop active-power response but cannot be assigned inertia. Islanded runs
+require an online synchronous or explicitly grid-forming source. Primary droop, finite grid
+frequency stiffness, a bounded slower secondary integrator with configurable delay, frequency-sensitive
+load damping, and one-shot under-frequency shedding are supported. Disturbances include load steps, renewable drops,
+generator outages, grid disconnection, and frequency-threshold grid reconnection checks.
+
+This reduced-order model omits voltage and phase-angle dynamics, electrical network modes, detailed
+turbine/governor stages, inverter inner controls, battery SOC/energy depletion, relay/protection
+coordination, electromagnetic transients, and synchronization physics. A reconnection event checks
+frequency difference only; it does not claim synchronization capability. `summary.json` reports
+nadir, RoCoF, settling time when observed, time outside frequency bounds, and shedding. Returning
+inside the frequency limits at the final sample is reported as a metric only and is not labeled
+stability.
+
+Run the bundled dynamic event sequence with:
+
+```bash
+.venv/bin/gridtwin dynamic-simulate --config examples/dynamic-frequency-islanding.yaml
+```
+
+The run writes `frequency.csv`, `summary.json`, and `metadata.json` under
+`results/dynamic/<run-id>/`. `integration_substeps` selects RK4 substeps per reported interval;
+smaller output time steps should be compared to establish time-step sensitivity for a study.
