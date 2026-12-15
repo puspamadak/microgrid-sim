@@ -103,6 +103,67 @@ result = CustomNetworkSimulator().simulate(network)
 
 Battery injection is positive when discharging into the network and negative when charging. PV/wind active power is positive generation; generator and STATCOM reactive power is positive injection. Battery SOC is metadata only in this network snapshot model; this does not advance storage energy between snapshots or represent dynamic/transient behavior.
 
+PV and wind components can also be declared with named specs and independent timestep switching:
+
+```python
+from gridtwin.network import CustomPVSpec, CustomWindSpec
+
+builder.add_pv(
+    load_bus,
+    CustomPVSpec(
+        active_power_kw=(30.0, 50.0),
+        reactive_power_kvar=(0.0, 5.0),
+        switching_profile=(True, False),
+        name="rooftop-pv",
+    ),
+)
+builder.add_wind(
+    source,
+    CustomWindSpec(
+        active_power_kw=(20.0, 40.0),
+        switching_profile=(False, True),
+        name="north-wind",
+    ),
+)
+```
+
+Loads support P, R, RL, and RLC representations:
+
+```python
+builder.add_load(
+    load_bus,
+    0.0,
+    name="heater",
+    load_type="R",
+    resistance_ohm=100.0,
+    rated_voltage_kv=12.66,
+    switching_profile=(True, False),
+)
+builder.add_load(
+    load_bus,
+    0.0,
+    name="motor",
+    load_type="RL",
+    resistance_ohm=20.0,
+    inductance_h=0.08,
+    rated_voltage_kv=12.66,
+    frequency_hz=50.0,
+)
+builder.add_load(
+    load_bus,
+    0.0,
+    name="office-load",
+    load_type="RLC",
+    resistance_ohm=30.0,
+    inductance_h=0.05,
+    capacitance_f=50e-6,
+    rated_voltage_kv=12.66,
+    frequency_hz=50.0,
+)
+```
+
+R, RL, and RLC loads are balanced three-phase admittance models converted from rated line-line voltage and `R`, `L`, `C` parameters. These and P/Q loads accept a singleton or time-varying `switching_profile`; an off step removes the component for that snapshot. These are steady-state AC models, not switching transient or dynamic-load models.
+
 ## CLI Simulation Workflow
 
 The one-hour smoke case uses the existing pandapower IEEE 33-bus model, deterministic synthetic load/PV/wind profiles, configurable DERs, a battery, rule-based EMS, and five-minute steps:

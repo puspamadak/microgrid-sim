@@ -1,6 +1,11 @@
 import pytest
 
-from gridtwin.network import CustomNetworkBuilder, CustomNetworkSimulator
+from gridtwin.network import (
+    CustomNetworkBuilder,
+    CustomNetworkSimulator,
+    CustomPVSpec,
+    CustomWindSpec,
+)
 
 
 def test_code_built_network_runs_time_varying_power_flow() -> None:
@@ -57,3 +62,75 @@ def test_builder_rejects_nonexistent_bus_component() -> None:
     builder = CustomNetworkBuilder()
     with pytest.raises(ValueError, match="existing 1-based bus"):
         builder.add_load(1, 10.0)
+
+
+def test_named_pv_wind_specs_support_switching_and_time_profiles() -> None:
+    builder = CustomNetworkBuilder()
+    source = builder.add_bus("source", 12.66)
+    feeder = builder.add_bus("feeder", 12.66)
+    builder.set_external_grid(source)
+    builder.add_line(
+        source, feeder, length_km=1.0,
+        resistance_ohm_per_km=0.4, reactance_ohm_per_km=0.3,
+        max_current_ka=0.2,
+    )
+    builder.add_load(feeder, (100.0, 100.0), switching_profile=(True, False))
+    builder.add_pv(
+        feeder,
+        CustomPVSpec(
+            active_power_kw=(30.0, 50.0),
+            reactive_power_kvar=(0.0, 5.0),
+            name="roof-pv",
+            switching_profile=(True, False),
+        ),
+    )
+    builder.add_wind(
+        source,
+        CustomWindSpec(
+            active_power_kw=(20.0, 40.0),
+            name="north-wind",
+            switching_profile=(False, True),
+        ),
+    )
+
+    network = builder.build()
+    result = CustomNetworkSimulator().simulate(network)
+
+    assert network.time_steps == 2
+    assert len(result.snapshots) == 2
+    assert result.snapshots[0].buses
+    assert result.converged
+
+
+@pytest.mark.parametrize("load_type", ("R", "RL", "RLC"))
+def test_r_rl_rlc_load_types_accept_switching_profiles(load_type: str) -> None:
+    builder = CustomNetworkBuilder()
+    source = builder.add_bus("source", 12.66)
+    load_bus = builder.add_bus("load", 12.66)
+    builder.set_external_grid(source)
+    builder.add_line(
+        source, load_bus, length_km=1.0,
+        resistance_ohm_per_km=0.4, reactance_ohm_per_km=0.3,
+        max_current_ka=0.2,
+    )
+    kwargs = {"rated_voltage_kv": 12.66, "resistance_ohm": 100.0}
+    if load_type in ("RL", "RLC"):
+        kwargs["inductance_h"] = 0.1
+    if load_type == "RLC":
+        kwargs["capacitance_f"] = 100e-6
+
+    builder.add_load(
+        load_bus,
+        0.0,
+        name=f"{load_type}-house",
+        load_type=load_type,
+        switching_profile=(True, False),
+        **kwargs,
+    )
+
+    network = builder.build()
+    result = CustomNetworkSimulator().simulate(network)
+
+    assert network.time_steps == 2
+    assert len(result.snapshots) == 2
+    assert result.converged

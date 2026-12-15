@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite
-from typing import Sequence
+from typing import Literal, Sequence
 
 
 def _profile(values: float | Sequence[float], label: str, *, nonnegative: bool = False) -> tuple[float, ...]:
@@ -44,6 +44,13 @@ class CustomLoad:
     active_power_kw: tuple[float, ...]
     reactive_power_kvar: tuple[float, ...]
     name: str
+    load_type: Literal["P", "R", "RL", "RLC"] = "P"
+    resistance_ohm: float = 0.0
+    inductance_h: float = 0.0
+    capacitance_f: float = 0.0
+    rated_voltage_kv: float | None = None
+    frequency_hz: float = 50.0
+    switching_profile: tuple[bool, ...] = (True,)
 
 
 @dataclass(frozen=True)
@@ -53,6 +60,27 @@ class CustomGenerator:
     reactive_power_kvar: tuple[float, ...]
     name: str
     technology: str
+    switching_profile: tuple[bool, ...] = (True,)
+
+
+@dataclass(frozen=True)
+class CustomPVSpec:
+    """Named PV profile with optional reactive support and switching."""
+
+    active_power_kw: float | Sequence[float]
+    reactive_power_kvar: float | Sequence[float] = 0.0
+    name: str = "pv"
+    switching_profile: tuple[bool, ...] = (True,)
+
+
+@dataclass(frozen=True)
+class CustomWindSpec:
+    """Named wind profile with optional reactive support and switching."""
+
+    active_power_kw: float | Sequence[float]
+    reactive_power_kvar: float | Sequence[float] = 0.0
+    name: str = "wind"
+    switching_profile: tuple[bool, ...] = (True,)
 
 
 @dataclass(frozen=True)
@@ -100,6 +128,8 @@ class CustomNetwork:
             for component in (*self.loads, *self.generators)
             for profile in (component.active_power_kw, component.reactive_power_kvar)
         ]
+        profiles.extend(load.switching_profile for load in self.loads)
+        profiles.extend(generator.switching_profile for generator in self.generators)
         profiles.extend(battery.injection_kw for battery in self.batteries)
         profiles.extend(statcom.reactive_power_kvar for statcom in self.statcoms)
         return max((len(profile) for profile in profiles), default=1)
@@ -218,13 +248,54 @@ class CustomNetworkBuilder:
         *,
         reactive_power_kvar: float | Sequence[float] = 0.0,
         name: str = "load",
+        load_type: Literal["P", "R", "RL", "RLC"] = "P",
+        resistance_ohm: float = 0.0,
+        inductance_h: float = 0.0,
+        capacitance_f: float = 0.0,
+        rated_voltage_kv: float | None = None,
+        frequency_hz: float = 50.0,
+        switching_profile: Sequence[bool] | bool = True,
     ) -> CustomNetworkBuilder:
         self._check_bus(bus)
         if not name.strip():
             raise ValueError("load name must not be empty")
+        if load_type not in ("P", "R", "RL", "RLC"):
+            raise ValueError("load_type must be P, R, RL, or RLC")
         p = _profile(active_power_kw, "active_power_kw", nonnegative=True)
         q = _profile(reactive_power_kvar, "reactive_power_kvar")
-        self._loads.append(CustomLoad(bus, p, q, name))
+        switch = self._switch_profile(switching_profile)
+        if load_type in ("R", "RL", "RLC"):
+            if rated_voltage_kv is None or not isfinite(rated_voltage_kv) or rated_voltage_kv <= 0:
+                raise ValueError("impedance loads require rated_voltage_kv")
+            if resistance_ohm < 0 or inductance_h < 0 or capacitance_f < 0:
+                raise ValueError("R, L, and C parameters must be nonnegative")
+            if load_type == "R" and (inductance_h != 0 or capacitance_f != 0):
+                raise ValueError("R load must not specify inductance or capacitance")
+            if load_type == "RL" and capacitance_f != 0:
+                raise ValueError("RL load must not specify capacitance")
+            if load_type == "RLC" and (inductance_h <= 0 or capacitance_f <= 0):
+                raise ValueError("RLC load requires positive inductance_h and capacitance_f")
+            if load_type == "R" and resistance_ohm <= 0:
+                raise ValueError("R load requires positive resistance_ohm")
+            if load_type == "RL" and (resistance_ohm <= 0 or inductance_h <= 0):
+                raise ValueError("RL load requires positive resistance_ohm and inductance_h")
+            if not isfinite(frequency_hz) or frequency_hz <= 0:
+                raise ValueError("frequency_hz must be finite and positive")
+        self._loads.append(
+            CustomLoad(
+                bus,
+                p,
+                q,
+                name,
+                load_type,
+                resistance_ohm,
+                inductance_h,
+                capacitance_f,
+                rated_voltage_kv,
+                frequency_hz,
+                switch,
+            )
+        )
         return self
 
     def add_generator(
@@ -235,27 +306,63 @@ class CustomNetworkBuilder:
         reactive_power_kvar: float | Sequence[float] = 0.0,
         name: str = "generator",
         technology: str = "generic",
+        switching_profile: Sequence[bool] | bool = True,
     ) -> CustomNetworkBuilder:
         self._check_bus(bus)
         if not name.strip() or not technology.strip():
             raise ValueError("generator name and technology must not be empty")
         p = _profile(active_power_kw, "active_power_kw", nonnegative=True)
         q = _profile(reactive_power_kvar, "reactive_power_kvar")
-        self._generators.append(CustomGenerator(bus, p, q, name, technology))
+        switch = self._switch_profile(switching_profile)
+        self._generators.append(CustomGenerator(bus, p, q, name, technology, switch))
         return self
 
     def add_pv(
-        self, bus: int, active_power_kw: float | Sequence[float], *, name: str = "pv"
+        self,
+        bus: int,
+        active_power_kw: float | Sequence[float] | CustomPVSpec,
+        *,
+        reactive_power_kvar: float | Sequence[float] = 0.0,
+        name: str = "pv",
+        switching_profile: Sequence[bool] | bool = True,
     ) -> CustomNetworkBuilder:
+        if isinstance(active_power_kw, CustomPVSpec):
+            spec = active_power_kw
+            reactive_power_kvar = spec.reactive_power_kvar
+            name = spec.name
+            switching_profile = spec.switching_profile
+            active_power_kw = spec.active_power_kw
         return self.add_generator(
-            bus, active_power_kw, name=name, technology="pv"
+            bus,
+            active_power_kw,
+            reactive_power_kvar=reactive_power_kvar,
+            name=name,
+            technology="pv",
+            switching_profile=switching_profile,
         )
 
     def add_wind(
-        self, bus: int, active_power_kw: float | Sequence[float], *, name: str = "wind"
+        self,
+        bus: int,
+        active_power_kw: float | Sequence[float] | CustomWindSpec,
+        *,
+        reactive_power_kvar: float | Sequence[float] = 0.0,
+        name: str = "wind",
+        switching_profile: Sequence[bool] | bool = True,
     ) -> CustomNetworkBuilder:
+        if isinstance(active_power_kw, CustomWindSpec):
+            spec = active_power_kw
+            reactive_power_kvar = spec.reactive_power_kvar
+            name = spec.name
+            switching_profile = spec.switching_profile
+            active_power_kw = spec.active_power_kw
         return self.add_generator(
-            bus, active_power_kw, name=name, technology="wind"
+            bus,
+            active_power_kw,
+            reactive_power_kvar=reactive_power_kvar,
+            name=name,
+            technology="wind",
+            switching_profile=switching_profile,
         )
 
     def add_battery(
@@ -306,6 +413,8 @@ class CustomNetworkBuilder:
         }
         profile_lengths.update(len(battery.injection_kw) for battery in self._batteries)
         profile_lengths.update(len(statcom.reactive_power_kvar) for statcom in self._statcoms)
+        profile_lengths.update(len(load.switching_profile) for load in self._loads)
+        profile_lengths.update(len(generator.switching_profile) for generator in self._generators)
         steps = max(profile_lengths, default=1)
         if any(length not in (1, steps) for length in profile_lengths):
             raise ValueError("component profiles must have length 1 or match the longest profile")
@@ -326,3 +435,12 @@ class CustomNetworkBuilder:
     def _check_bus(self, bus: int) -> None:
         if isinstance(bus, bool) or not isinstance(bus, int) or not 1 <= bus <= len(self._buses):
             raise ValueError("component bus must be an existing 1-based bus ID")
+
+    @staticmethod
+    def _switch_profile(value: Sequence[bool] | bool) -> tuple[bool, ...]:
+        if isinstance(value, bool):
+            return (value,)
+        profile = tuple(value)
+        if not profile or any(not isinstance(item, bool) for item in profile):
+            raise ValueError("switching_profile must contain booleans")
+        return profile
