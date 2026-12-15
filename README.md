@@ -28,6 +28,39 @@ Power and energy are represented in kW and kWh; time-series step sizes are in ho
 
 where charge/discharge powers are nonnegative kW, energy is kWh, efficiencies are fractions, and `delta_t` is hours. This equation tracks energy over time; it does not solve an electrical network. AC power flow instead solves bus voltage magnitudes and angles, branch flows, and losses for each snapshot, subject to the supplied network and injection data. The IEEE 33-bus implementation does not model transient or dynamic stability.
 
+## PV, Wind, and Household Load Profiles
+
+Standalone and IEEE 33-bus simulations can use deterministic component profiles:
+
+- PV supports `clear_sky` and `constant` generation. `clear_sky` uses latitude, day of year, panel efficiency, and solar elevation.
+- Wind supports `rated_power_curve`, `weibull`, and `constant` generation. The turbine curve uses cut-in, rated, and cut-out wind speeds.
+- Loads support `constant`, `residential`, `commercial`, `industrial`, and `agricultural` models. Profiles are normalized around `load_base_kw`, and `household_count` scales an aggregate household demand.
+
+Example:
+
+```yaml
+load_base_kw: 20
+household_count: 4
+load_model: commercial
+pv:
+  bus: 18
+  capacity_kw: 30
+  profile_model: clear_sky
+  latitude_deg: 22
+  day_of_year: 172
+  panel_efficiency: 0.85
+wind:
+  bus: 25
+  capacity_kw: 40
+  profile_model: rated_power_curve
+  wind_speed_mean_mps: 8
+  cut_in_speed_mps: 3
+  rated_speed_mps: 12
+  cut_out_speed_mps: 25
+```
+
+All profile values are synthetic and deterministic for a run seed/configuration; they are not treated as measured weather or survey data.
+
 ## IEEE 33-Bus AC Power Flow
 
 Network settings and DER profiles are external YAML files. `examples/ieee33-base.yaml` runs the unmodified benchmark. `examples/ieee33-network.yaml` shows time-varying load scaling, PV, wind, battery dispatch, fixed-Q STATCOM injections, and a per-line thermal-rating overlay. Load a file with `load_ieee33_config(path)` and run it with `PandapowerIEEE33Simulator().simulate(NetworkInput(), config)`. Bus identifiers and configured line identifiers are 1-based; powers are kW/kvar. PV and wind values are nonnegative generation. Battery `injection_kw` is positive when discharging into the network and negative when charging. STATCOM `q_injection_kvar` is positive for reactive injection; the simplified representation is a fixed-Q generator, not a voltage-regulating or dynamic device. A singleton profile value is held constant across all time steps.

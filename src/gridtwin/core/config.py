@@ -20,6 +20,25 @@ class DERConfig(BaseModel):
 
     bus: int = Field(ge=1, le=33)
     capacity_kw: float = Field(gt=0)
+    profile_model: Literal["constant", "clear_sky", "rated_power_curve", "weibull"] | None = None
+    latitude_deg: float = Field(default=22.0, ge=-90, le=90)
+    day_of_year: int = Field(default=172, ge=1, le=366)
+    panel_efficiency: float = Field(default=0.85, gt=0, le=1)
+    wind_speed_mean_mps: float = Field(default=8.0, gt=0)
+    cut_in_speed_mps: float = Field(default=3.0, ge=0)
+    rated_speed_mps: float = Field(default=12.0, gt=0)
+    cut_out_speed_mps: float = Field(default=25.0, gt=0)
+    wind_efficiency: float = Field(default=0.95, gt=0, le=1)
+
+    @model_validator(mode="after")
+    def validate_profile_limits(self) -> "DERConfig":
+        if self.cut_in_speed_mps >= self.rated_speed_mps:
+            raise ValueError("cut_in_speed_mps must be less than rated_speed_mps")
+        if self.rated_speed_mps >= self.cut_out_speed_mps:
+            raise ValueError("rated_speed_mps must be less than cut_out_speed_mps")
+        if self.profile_model in ("rated_power_curve", "weibull") and self.cut_out_speed_mps <= 0:
+            raise ValueError("cut_out_speed_mps must be positive")
+        return self
 
 
 class BatteryRunConfig(BaseModel):
@@ -76,6 +95,8 @@ class SimulationConfig(BaseModel):
     profile: Literal["synthetic"] = "synthetic"
     profile_start_hour: float = Field(default=12.0, ge=0, lt=24)
     load_base_kw: float | None = Field(default=None, gt=0)
+    load_model: Literal["constant", "residential", "commercial", "industrial", "agricultural"] = "residential"
+    household_count: int = Field(default=1, ge=1)
     pv: DERConfig | None = None
     wind: DERConfig | None = None
     battery: BatteryRunConfig | None = None
