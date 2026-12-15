@@ -366,7 +366,13 @@ class SimulationConfig(BaseModel):
     loads: tuple[PriorityLoadSpec, ...] = ()
     ems: Literal["rule-based", "optimization"] = "rule-based"
     rule_based_ems: RuleBasedEMSRunConfig = Field(default_factory=RuleBasedEMSRunConfig)
-    optimization_algorithm: Literal["pso", "ga", "gwo", "fa", "smo-fa"] | None = None
+    optimization_algorithm: Literal["pso", "ga", "gwo", "fa", "smo-fa", "nsga2"] | None = None
+    optimization_population_size: int = Field(default=12, ge=4)
+    optimization_iterations: int = Field(default=10, gt=0)
+    optimization_horizon_steps: int = Field(default=3, gt=0)
+    optimization_objective_mode: Literal["economic", "multi_objective"] = "economic"
+    optimization_objective_scales: tuple[float, float, float, float] = (1000.0, 100.0, 100.0, 100.0)
+    optimization_objective_weights: tuple[float, float, float, float] = (0.4, 0.3, 0.2, 0.1)
     grid_import_limit_kw: float = Field(default=10000.0, ge=0)
     grid_export_limit_kw: float = Field(default=10000.0, ge=0)
     grid: GridRunConfig = Field(default_factory=GridRunConfig)
@@ -412,6 +418,17 @@ class SimulationConfig(BaseModel):
             raise ValueError("optimization_algorithm requires ems: optimization")
         if self.ems == "optimization" and self.optimization_algorithm is None:
             raise ValueError("optimization EMS requires optimization_algorithm")
+        if self.ems == "optimization" and self.optimization_algorithm == "nsga2" and self.optimization_objective_mode != "multi_objective":
+            raise ValueError("nsga2 requires optimization_objective_mode: multi_objective")
+        if self.ems == "optimization" and self.optimization_objective_mode == "multi_objective" and self.optimization_algorithm != "nsga2":
+            raise ValueError("multi_objective mode currently requires nsga2")
+        if any(not isfinite(value) or value <= 0 for value in self.optimization_objective_scales):
+            raise ValueError("optimization_objective_scales must contain four finite positive scales")
+        if (
+            any(not isfinite(value) or value < 0 for value in self.optimization_objective_weights)
+            or abs(sum(self.optimization_objective_weights) - 1.0) > 1e-9
+        ):
+            raise ValueError("optimization_objective_weights must be nonnegative and sum to one")
         if self.ems == "optimization" and self.battery is None:
             raise ValueError("optimization EMS requires a configured battery")
         if len({load.id for load in self.loads}) != len(self.loads):

@@ -137,12 +137,22 @@ def test_ems_evaluation_is_deterministic_and_cost_uses_timestep_hours() -> None:
 
 
 def test_multiobjective_ems_uses_energy_metrics_and_network_constraints() -> None:
+    calls = 0
+
+    def metrics(dispatch):
+        nonlocal calls
+        calls += 1
+        return EMSNetworkMetrics(0.12, 0.03, (0.25,))
+
     problem = MultiObjectiveEMSOptimizationProblem(
         ems_inputs(),
-        lambda dispatch: EMSNetworkMetrics(0.12, 0.03, (0.25,)),
+        metrics,
     )
 
-    evaluation = problem.evaluate((1.0, 1.0, 0.0, 3.0, 0.0, 0.0, 0.0))
+    decision = (1.0, 1.0, 0.0, 3.0, 0.0, 0.0, 0.0)
+    evaluation = problem.evaluate(decision)
+    assert problem.evaluate(decision) == evaluation
+    assert calls == 1
 
     assert evaluation.objectives == pytest.approx((0.315, 0.12, 0.03, 0.5))
     assert evaluation.inequality_constraints[-1] == 0.25

@@ -379,6 +379,53 @@ The original single-objective optimizers (including `ExperimentalSMOFA`) return 
 
 `MultiObjectiveEMSOptimizationProblem` exposes four minimization objectives in order: operating cost, active losses in kWh over the horizon, voltage deviation in pu-hours, and renewable curtailment in kWh. Since EMS dispatch inputs alone cannot determine AC network losses or bus voltages, construction requires a caller-supplied network-metrics evaluator. It should calculate losses as $\sum_t P_{loss,t}\Delta t$ and voltage deviation as $\sum_t (\Delta t/N_b)\sum_b|V_{b,t}-1|$, and may return additional signed network constraints through `EMSNetworkMetrics`. GridTwin does not silently approximate these network objectives. This adapter can be optimized with `NSGAII`; the ZDT1 benchmark and this four-objective EMS path have reproducibility and constraint-tracking tests.
 
+### Coordinated optimization EMS and receding horizon
+
+The simulation CLI's optimization EMS now uses `OptimizationEMSController`, implementing the same
+`EMSController` contract as the rule-based EMS. At each interval it optimizes a configurable
+horizon, executes the first interval only, then solves again using the newly simulated battery SOC
+and operating mode. Future demand, renewable availability, and tariffs use a persistence assumption
+from the current interval. This is an assumed-profile experiment, not forecasting or perfect
+information. Candidate constraints include active balance, battery SOC and power, grid limits,
+load served bounds, STATCOM limits, and battery inverter P/Q capability when configured. The
+same deterministic feasibility repair is applied after every algorithm: it clips sequential battery
+power to SOC/ramp bounds, enforces one-way grid exchange, balances with grid import/export, sheds
+interruptible demand by lowest priority, and curtails renewable surplus. Any residual infeasibility
+is retained in the EMS trace and optimization record. The physical dispatch pipeline and AC
+power-flow validation still run after each setpoint.
+
+PSO, GA, GWO, FA, experimental SMO-FA, and NSGA-II receive the same EMS decision variables and
+physical constraints; single-objective runs use `EMSOptimizationProblem`, and Pareto runs wrap it
+with normalized objective components. The population size, iteration budget, and lookahead length are YAML
+settings. NSGA-II requires `optimization_objective_mode: multi_objective`; it returns trade-offs
+for normalized economic cost, weighted unserved energy, renewable curtailment, and battery
+throughput. The four `optimization_objective_scales` are positive reference magnitudes in those
+respective units; `optimization_objective_weights` must sum to one and select the dispatch to
+execute from the Pareto front. Single-objective mode minimizes the existing economic objective,
+which prices imports/exports, degradation, curtailment, and weighted shedding in currency units.
+No mixed engineering units are added without normalization. Per-step candidate count, feasibility
+rate, selected objective values, positive constraint violations, runtime, seed, and convergence
+history are written to `optimization.json`; run-level parameters and assumptions are in
+`metadata.json`. `MultiObjectiveEMSOptimizationProblem` remains available for callers to supply
+AC losses, voltage deviation, and network feasibility metrics; these candidate-dependent AC
+objectives are not implicitly fabricated by the persistence-profile controller.
+
+Example configuration:
+
+```yaml
+ems: optimization
+optimization_algorithm: pso
+optimization_population_size: 16
+optimization_iterations: 20
+optimization_horizon_steps: 4
+optimization_objective_mode: economic
+```
+
+For a Pareto run, set `optimization_algorithm: nsga2` and
+`optimization_objective_mode: multi_objective`. To compare rule-based and optimization EMS fairly,
+run the same scenario YAML and random seed twice, changing only the EMS and optimizer settings;
+both executions use the same deterministic profiles and physical model.
+
 ## Grid-connected, islanded, and fault operation
 
 The time-series state explicitly records `grid_connected` or `islanded`. Grid availability events set utility import and export to zero while islanded. Import/export tariffs and optional grid ramp rates are configurable under `grid`. A DER must set `grid_forming: true` to establish an island; ordinary grid-following PV/wind inverters do not count. Grid-forming battery power is checked against configured battery ratings in the AC results. Weighted shedding uses configured named loads and priorities, and unserved power is reported when available supply cannot meet the required minimum service.

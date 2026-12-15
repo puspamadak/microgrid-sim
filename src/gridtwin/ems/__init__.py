@@ -3,7 +3,9 @@
 from gridtwin.ems.optimizer_controller import (
     EMSNetworkMetrics,
     MultiObjectiveEMSOptimizationProblem,
+    ParetoEMSOptimizationProblem,
 )
+from gridtwin.ems.optimization_controller import OptimizationEMSController, OptimizationStepRecord
 from gridtwin.ems.load_priority import (
     DemandResponseAction,
     DemandResponseManager,
@@ -42,6 +44,9 @@ __all__ = (
     "LoadDispatchSetpoint",
     "LoadPriorityManager",
     "MultiObjectiveEMSOptimizationProblem",
+    "OptimizationEMSController",
+    "OptimizationStepRecord",
+    "ParetoEMSOptimizationProblem",
     "RuleBasedReactivePowerManager",
     "RuleBasedEMS",
     "RuleBasedEMSConfig",

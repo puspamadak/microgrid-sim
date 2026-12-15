@@ -12,12 +12,10 @@ from typing import Any
 from uuid import uuid4
 
 from gridtwin.core.config import SimulationConfig
-from gridtwin.components.battery import BatterySpec
 from gridtwin.components.solar import SolarPVSpec
 from gridtwin.components.wind import WindSourceSpec
-from gridtwin.ems.optimizer_controller import EMSOptimizationInputs, EMSOptimizationProblem
 from gridtwin.ems.rule_based_controller import RuleBasedEMS, RuleBasedEMSConfig
-from gridtwin.experiments.runner import ExperimentRecord, run_experiment
+from gridtwin.ems.optimization_controller import OptimizationEMSController
 from gridtwin.network.ieee33 import (
     BatteryConfig,
     IEEE33Config,
@@ -34,7 +32,6 @@ from gridtwin.network.topology import SwitchingOperationError
 from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
 from gridtwin.core.types import MicrogridInput, SimulationResult
 from gridtwin.simulation.profiles import synthetic_profiles
-from gridtwin.simulation.state import ScheduledEnergyDispatch
 from gridtwin.reporting.report import RESULT_SCHEMA_VERSION, build_simulation_summary
 from gridtwin.core.operating import FaultEvent, GridModeEvent, OperatingModeError
 
@@ -70,78 +67,6 @@ def _fault_events(config: SimulationConfig) -> tuple[FaultEvent, ...]:
         )
         for event in config.grid.faults
     )
-
-
-def _optimizer_for(config: SimulationConfig) -> object:
-    from gridtwin.optimization.firefly import FireflyAlgorithm
-    from gridtwin.optimization.ga import GeneticAlgorithm
-    from gridtwin.optimization.gwo import GreyWolfOptimizer
-    from gridtwin.optimization.pso import ParticleSwarmOptimizer
-    from gridtwin.optimization.hybrid_smo_fa import ExperimentalSMOFA
-
-    optimizer_types = {
-        "pso": ParticleSwarmOptimizer,
-        "ga": GeneticAlgorithm,
-        "gwo": GreyWolfOptimizer,
-        "fa": FireflyAlgorithm,
-        "smo-fa": ExperimentalSMOFA,
-    }
-    name = config.optimization_algorithm
-    if name not in optimizer_types:
-        raise ValueError(f"unsupported optimization algorithm: {name}")
-    return optimizer_types[name](population_size=12, iterations=10)
-
-
-def _optimized_schedule(
-    config: SimulationConfig,
-    profiles: dict[str, tuple[float, ...]],
-    battery: BatterySpec,
-    timestep_hours: float,
-) -> tuple[ScheduledEnergyDispatch, ExperimentRecord]:
-    load_profiles = profiles.get("load_profiles_kw", ())
-    load_specs = config.loads
-    if load_profiles:
-        load_by_priority = tuple(load_profiles)
-    else:
-        load_by_priority = (profiles["load_kw"],)
-    inputs = EMSOptimizationInputs(
-        load_by_priority_kw=load_by_priority,
-        pv_available_kw=profiles["pv_kw"],
-        wind_available_kw=profiles["wind_kw"],
-        import_price_per_kwh=(config.grid.import_price_per_kwh,) * config.time_steps,
-        export_price_per_kwh=(config.grid.export_price_per_kwh,) * config.time_steps,
-        timestep_hours=timestep_hours,
-        initial_soc=config.battery.initial_soc,  # type: ignore[union-attr]
-        battery=battery,
-        grid_import_limit_kw=config.grid_import_limit_kw,
-        grid_export_limit_kw=config.grid_export_limit_kw,
-        load_specs=load_specs,
-        load_priority_weights=tuple(load.priority_weight for load in load_specs) if load_specs else (),
-        load_min_served_fractions=tuple(load.min_served_fraction for load in load_specs) if load_specs else (),
-        load_max_served_fractions=tuple(load.max_served_fraction for load in load_specs) if load_specs else (),
-        load_interruptible=tuple(load.interruptible for load in load_specs) if load_specs else (),
-        statcoms=tuple(item.component_spec() for item in config.statcoms),
-    )
-    problem = EMSOptimizationProblem(inputs)
-    record = run_experiment(
-        "simulation",
-        problem,
-        _optimizer_for(config),  # type: ignore[arg-type]
-        config.random_seed,
-        algorithm=config.optimization_algorithm,
-    )
-    dispatch = problem.decode(record.decision)
-    schedule = ScheduledEnergyDispatch(
-        pv_generation_kw=dispatch.pv_used_kw,
-        wind_generation_kw=dispatch.wind_used_kw,
-        battery_power_kw=dispatch.battery_power_kw,
-        battery_soc=dispatch.state_of_charge,
-        grid_import_kw=dispatch.grid_import_kw,
-        grid_export_kw=dispatch.grid_export_kw,
-        unserved_load_kw=tuple(sum(step) for step in zip(*dispatch.load_shed_by_priority_kw)),
-        statcom_reactive_kvar=dispatch.statcom_q_kvar,
-    )
-    return schedule, record
 
 
 def _new_run_directory(output_root: Path) -> Path:
@@ -447,11 +372,6 @@ def run_simulation(
     timestep_hours = config.timestep_minutes / 60
     battery_spec = config.battery.component_spec() if config.battery else None
     schedule = None
-    experiment: ExperimentRecord | None = None
-    if config.ems == "optimization":
-        if battery_spec is None:
-            raise ValueError("optimization EMS requires a configured battery")
-        schedule, experiment = _optimized_schedule(config, profiles, battery_spec, timestep_hours)
 
     pv_spec = (
         SolarPVSpec(
@@ -550,7 +470,16 @@ def run_simulation(
                 )
             )
             if config.ems == "rule-based"
-            else None
+            else OptimizationEMSController(
+                algorithm=config.optimization_algorithm or "pso",
+                random_seed=config.random_seed,
+                population_size=config.optimization_population_size,
+                iterations=config.optimization_iterations,
+                horizon_steps=config.optimization_horizon_steps,
+                objective_mode=config.optimization_objective_mode,
+                objective_scales=config.optimization_objective_scales,
+                objective_weights=config.optimization_objective_weights,
+            )
         )
         simulation = TimeSeriesMicrogridSimulator(ems_controller=controller).simulate(inputs)
     except OperatingModeError as error:
@@ -566,6 +495,16 @@ def run_simulation(
         )
         raise
     flow_rows, bus_rows, line_rows, flow_log = _power_flow(config, profiles, simulation)
+    optimization_records = (
+        controller.records_as_dicts()
+        if isinstance(controller, OptimizationEMSController)
+        else ()
+    )
+    if optimization_records:
+        (run_directory / "optimization.json").write_text(
+            json.dumps(optimization_records, indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
     time_rows = [
         {
             "step": step,
@@ -724,11 +663,15 @@ def run_simulation(
                 else {}
             ),
             "algorithm": config.optimization_algorithm,
-            "feasible": experiment.feasible if experiment else None,
-            "constraint_violations": list(experiment.constraint_violations) if experiment else [],
-            "parameters": dict(experiment.algorithm_parameters) if experiment else {},
-            "objective_values": list(experiment.objective_values) if experiment else [],
-            "evaluations": experiment.result.evaluations if experiment else None,
+            "objective_mode": config.optimization_objective_mode if config.ems == "optimization" else None,
+            "objective_scales": list(config.optimization_objective_scales) if config.ems == "optimization" else [],
+            "objective_weights": list(config.optimization_objective_weights) if config.ems == "optimization" else [],
+            "population_size": config.optimization_population_size if config.ems == "optimization" else None,
+            "iterations": config.optimization_iterations if config.ems == "optimization" else None,
+            "horizon_steps": config.optimization_horizon_steps if config.ems == "optimization" else None,
+            "profile_assumption": "persistence" if config.ems == "optimization" else None,
+            "optimization_steps": len(optimization_records),
+            "optimization_records_file": "optimization.json" if optimization_records else None,
         },
     }
     (run_directory / "metadata.json").write_text(

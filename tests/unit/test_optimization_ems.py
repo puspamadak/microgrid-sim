@@ -1,0 +1,169 @@
+import pytest
+from dataclasses import replace
+
+from gridtwin.components.battery import BatterySpec
+from gridtwin.components.load import PriorityLoadSpec
+from gridtwin.components.inverter import InverterSpec
+from gridtwin.core.config import SimulationConfig
+from gridtwin.core.operating import OperatingMode
+from gridtwin.core.types import MicrogridInput
+from gridtwin.ems.base import EMSContext
+from gridtwin.ems.coordinated_dispatch import LoadDispatchSetpoint
+from gridtwin.ems.optimization_controller import OptimizationEMSController, make_optimizer
+from gridtwin.ems.optimizer_controller import EMSOptimizationInputs, EMSOptimizationProblem
+from gridtwin.ems.optimizer_controller import ParetoEMSOptimizationProblem
+from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
+
+
+def battery() -> BatterySpec:
+    return BatterySpec(
+        capacity_kwh=20, max_charge_power_kw=5, max_discharge_power_kw=5,
+        charge_efficiency=0.95, discharge_efficiency=0.95, min_soc=0.1,
+        max_soc=0.9, initial_soc=0.5,
+    )
+
+
+def ems_context(time_hours: float = 0.0) -> EMSContext:
+    spec = PriorityLoadSpec(
+        id="load", bus=2, active_power_kw=4, reactive_power_kvar=0,
+        priority_weight=3, min_served_fraction=0.25, interruptible=True,
+    )
+    return EMSContext(
+        time_hours=time_hours, timestep_hours=1, operating_mode=OperatingMode.GRID_CONNECTED,
+        loads=(LoadDispatchSetpoint("load", 4, 0),), load_specs=(spec,),
+        pv_available_kw=2, pv_available_reactive_kvar=0,
+        wind_available_kw=0, wind_available_reactive_kvar=0,
+        battery=battery(), battery_soc=0.5, battery_requested_reactive_kvar=0,
+        grid_available=True, grid_import_limit_kw=10, grid_export_limit_kw=10,
+        grid_import_price_per_kwh=0.2, grid_export_price_per_kwh=0.05,
+    )
+
+
+def test_algorithm_factories_share_the_same_problem_contract() -> None:
+    inputs = EMSOptimizationInputs(
+        load_by_priority_kw=((4.0,),), pv_available_kw=(2.0,), wind_available_kw=(0.0,),
+        import_price_per_kwh=(0.2,), export_price_per_kwh=(0.05,), timestep_hours=1,
+        initial_soc=0.5, battery=battery(), grid_import_limit_kw=10, grid_export_limit_kw=10,
+    )
+    problem = EMSOptimizationProblem(inputs)
+    factories = ("pso", "ga", "gwo", "fa", "smo-fa")
+    optimizers = [make_optimizer(name, population_size=4, iterations=1) for name in factories]
+    assert all(callable(optimizer.optimize) for optimizer in optimizers)
+    assert all(optimizer.optimize(problem, 7).candidates for optimizer in optimizers)
+    assert problem.evaluate(problem.bounds[0]).objectives == problem.evaluate(problem.bounds[0]).objectives
+
+
+def test_optimizer_ems_uses_persistence_horizon_and_receding_solves() -> None:
+    controller = OptimizationEMSController(
+        algorithm="pso", random_seed=19, population_size=4, iterations=1, horizon_steps=2,
+    )
+    first = controller.dispatch(ems_context(0))
+    second = controller.dispatch(ems_context(1))
+
+    assert "assumed_profile:persistence:horizon=2" in first.rules_applied
+    assert first.dispatch.loads[0].served_fraction >= 0.25
+    assert second.dispatch.loads[0].served_fraction >= 0.25
+    assert len(controller.records) == 2
+    assert [record.result.random_seed for record in controller.records] == [19, 20]
+    assert all(record.result.runtime_seconds >= 0 for record in controller.records)
+    assert len(controller.records_as_dicts()) == 2
+
+
+def test_unavoidable_infeasibility_is_returned_in_trace_and_record() -> None:
+    current = ems_context()
+    island = replace(
+        current,
+        operating_mode=OperatingMode.ISLANDED,
+        grid_available=False,
+        grid_import_limit_kw=0,
+        grid_export_limit_kw=0,
+        loads=(LoadDispatchSetpoint("load", 1000, 0),),
+    )
+    controller = OptimizationEMSController(
+        algorithm="pso", random_seed=23, population_size=4, iterations=1, horizon_steps=1,
+    )
+    decision = controller.dispatch(island)
+    assert any(item.startswith("infeasible_candidate:") for item in decision.rules_applied)
+    record = controller.records_as_dicts()[0]
+    assert record["feasibility_rate"] == 0.0
+    assert record["constraint_violations"]
+
+
+def test_optimization_controller_integrates_with_physical_simulation() -> None:
+    controller = OptimizationEMSController(
+        algorithm="pso", random_seed=3, population_size=4, iterations=1, horizon_steps=2,
+    )
+    result = TimeSeriesMicrogridSimulator(ems_controller=controller).simulate(MicrogridInput(
+        load_kw=(4.0, 4.0), renewable_generation_kw=(2.0, 2.0),
+        pv_generation_kw=(2.0, 2.0), wind_generation_kw=(0.0, 0.0),
+        timestep_hours=1.0, battery=battery(), initial_soc=0.5,
+    ))
+    assert len(result.battery_power_kw) == 2
+    assert len(controller.records) == 2
+
+
+def test_nsga2_requires_multiobjective_and_scales_are_validated() -> None:
+    base = {
+        "environment": "standalone", "duration_hours": 1, "timestep_minutes": 60,
+        "random_seed": 1, "ems": "optimization", "optimization_algorithm": "nsga2",
+        "battery": {
+            "bus": 1, "capacity_kwh": 10, "max_charge_power_kw": 2,
+            "max_discharge_power_kw": 2, "charge_efficiency": 1,
+            "discharge_efficiency": 1, "min_soc": 0.1, "max_soc": 0.9,
+            "initial_soc": 0.5,
+        },
+    }
+    with pytest.raises(ValueError, match="requires optimization_objective_mode"):
+        SimulationConfig.model_validate(base)
+    valid = SimulationConfig.model_validate({
+        **base, "optimization_objective_mode": "multi_objective",
+    })
+    assert valid.optimization_horizon_steps == 3
+    with pytest.raises(ValueError, match="four finite positive"):
+        OptimizationEMSController(
+            algorithm="nsga2", random_seed=1, objective_mode="multi_objective",
+            objective_scales=(1.0, 0.0, 1.0, 1.0),
+        ).dispatch(ems_context())
+
+
+def test_nsga2_returns_normalized_pareto_dispatch() -> None:
+    context = ems_context()
+    ems_inputs = OptimizationEMSController._problem(context, 1)
+    scalar_problem = EMSOptimizationProblem(ems_inputs)
+    pareto_problem = ParetoEMSOptimizationProblem(ems_inputs, (100.0, 10.0, 10.0, 10.0))
+    assert pareto_problem.dimension == scalar_problem.dimension
+    assert pareto_problem.bounds == scalar_problem.bounds
+    assert len(pareto_problem.evaluate(pareto_problem.bounds[0]).inequality_constraints) == len(
+        scalar_problem.evaluate(scalar_problem.bounds[0]).inequality_constraints
+    )
+    controller = OptimizationEMSController(
+        algorithm="nsga2", random_seed=5, population_size=4, iterations=1,
+        horizon_steps=1, objective_mode="multi_objective",
+        objective_scales=(100.0, 10.0, 10.0, 10.0),
+    )
+    decision = controller.dispatch(ems_context())
+    assert decision.dispatch.grid_import_kw >= 0
+    assert len(controller.records[0].selected_candidate.evaluation.objectives) == 4
+    assert controller.records[0].result.convergence_history
+
+
+def test_battery_reactive_power_is_decision_with_inverter_constraints() -> None:
+    configured_battery = battery().model_copy(update={
+        "inverter": InverterSpec(
+            apparent_power_kva=6, min_power_factor=0.8,
+            allow_reactive_at_zero_active_power=True,
+        ),
+    })
+    inputs = EMSOptimizationInputs(
+        load_by_priority_kw=((2.0,),), pv_available_kw=(0.0,), wind_available_kw=(0.0,),
+        import_price_per_kwh=(0.2,), export_price_per_kwh=(0.05,), timestep_hours=1,
+        initial_soc=0.5, battery=configured_battery, grid_import_limit_kw=5,
+        grid_export_limit_kw=5,
+    )
+    problem = EMSOptimizationProblem(inputs)
+    q_index = next(index for index, variable in enumerate(problem.variables) if variable.name == "battery_q[0]")
+    assert problem.variables[q_index].unit == "kvar"
+    decision = [0.0] * problem.dimension
+    decision[2] = 1.0  # battery active discharge
+    decision[q_index] = 5.0  # violates minimum power-factor capability at 1 kW
+    assert any(value > 0 for value in problem.evaluate(decision).inequality_constraints)

@@ -48,6 +48,7 @@ class EMSOptimizationInputs:
     load_interruptible: tuple[bool, ...] = ()
     load_specs: tuple[PriorityLoadSpec, ...] = ()
     statcoms: tuple[STATCOMSpec, ...] = ()
+    initial_battery_power_kw: float = 0.0
 
     def __post_init__(self) -> None:
         horizon = len(self.pv_available_kw)
@@ -75,6 +76,8 @@ class EMSOptimizationInputs:
             raise ValueError("load demand must be nonnegative")
         if not isfinite(self.timestep_hours) or self.timestep_hours <= 0:
             raise ValueError("timestep_hours must be finite and positive")
+        if not isfinite(self.initial_battery_power_kw):
+            raise ValueError("initial_battery_power_kw must be finite")
         priority_count = len(self.load_by_priority_kw)
         for name, values, expected_type in (
             ("load_priority_weights", self.load_priority_weights, float),
@@ -139,6 +142,7 @@ class EMSDispatch:
     pv_curtailed_kw: tuple[float, ...]
     wind_curtailed_kw: tuple[float, ...]
     statcom_q_kvar: tuple[tuple[float, ...], ...] = ()
+    battery_reactive_kvar: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -230,6 +234,25 @@ class EMSOptimizationProblem:
                     )
                 )
             indices["statcom_q"] = tuple(statcom_indices)
+            inverter = inputs.battery.inverter
+            if inverter is not None:
+                indices["battery_q"] = len(variables)
+                variables.append(DecisionVariable(
+                    f"battery_q[{timestep}]",
+                    max(
+                        -inverter.apparent_power_kva,
+                        inverter.min_reactive_power_kvar
+                        if inverter.min_reactive_power_kvar is not None
+                        else -inverter.apparent_power_kva,
+                    ),
+                    min(
+                        inverter.apparent_power_kva,
+                        inverter.max_reactive_power_kvar
+                        if inverter.max_reactive_power_kvar is not None
+                        else inverter.apparent_power_kva,
+                    ),
+                    "kvar",
+                ))
             self._indices.append(indices)
 
         self.variables = tuple(variables)
@@ -250,6 +273,114 @@ class EMSOptimizationProblem:
     def evaluate(self, decision: Sequence[float]) -> Evaluation:
         return self._problem.evaluate(decision)
 
+    def repair(self, decision: Sequence[float]) -> tuple[float, ...]:
+        """Project a bounded candidate onto energy, SOC and grid-direction feasibility.
+
+        Repair is deterministic and shared by every optimizer at the EMS
+        boundary. If generation, grid capacity and interruptible loads cannot
+        balance, the remaining signed balance violation stays visible.
+        """
+        vector = list(evaluate_candidate(self, decision).decision)
+        inputs = self.inputs
+        soc = inputs.initial_soc
+        previous_battery_power = inputs.initial_battery_power_kw
+        for t in range(inputs.horizon_steps):
+            # Enforce battery energy feasibility sequentially.
+            p_index = int(self._indices[t]["battery_power"])
+            p_min, p_max = inputs.battery.feasible_power_bounds_kw(
+                soc=soc,
+                timestep_hours=inputs.timestep_hours,
+                previous_power_kw=previous_battery_power,
+            )
+            vector[p_index] = min(p_max, max(p_min, vector[p_index]))
+            power = vector[p_index]
+            previous_battery_power = power
+            retention = (1.0 - inputs.battery.self_discharge_rate_per_hour) ** inputs.timestep_hours
+            soc *= retention
+            if power >= 0:
+                soc -= power * inputs.timestep_hours / (
+                    inputs.battery.discharge_efficiency * inputs.battery.capacity_kwh
+                )
+            else:
+                soc += -power * inputs.timestep_hours * inputs.battery.charge_efficiency / inputs.battery.capacity_kwh
+            if inputs.battery.inverter is not None:
+                q_index = int(self._indices[t]["battery_q"])
+                q_min, q_max = inputs.battery.inverter.reactive_bounds_kvar(power)
+                vector[q_index] = min(q_max, max(q_min, vector[q_index]))
+            for statcom_index, statcom in enumerate(inputs.statcoms):
+                q_index = self._indices[t]["statcom_q"][statcom_index]  # type: ignore[index]
+                variable = self.variables[q_index]
+                lower, upper = variable.lower_bound, variable.upper_bound
+                if t > 0 and statcom.max_ramp_rate_kvar_per_hour is not None:
+                    delta = statcom.max_ramp_rate_kvar_per_hour * inputs.timestep_hours
+                    previous_q = self._statcom_q(tuple(vector), t - 1, statcom_index)
+                    lower = max(lower, previous_q - delta)
+                    upper = min(upper, previous_q + delta)
+                vector[q_index] = min(upper, max(lower, vector[q_index]))
+
+            # Preserve load minimum-service bounds while shedding by lowest
+            # configured priority first when the available supply is short.
+            shed_indices = self._indices[t]["load_shed"]
+            for index in shed_indices:  # type: ignore[union-attr]
+                variable = self.variables[index]
+                vector[index] = min(variable.upper_bound, max(variable.lower_bound, vector[index]))
+            weights = (
+                tuple(spec.priority_weight for spec in inputs.load_specs)
+                if inputs.load_specs
+                else inputs.load_priority_weights or (1.0,) * len(shed_indices)  # type: ignore[arg-type]
+            )
+            order = sorted(range(len(shed_indices)), key=lambda i: (weights[i], -i))  # type: ignore[arg-type]
+
+            def balance_without_grid() -> float:
+                generation = sum(
+                    vector[int(self._indices[t][name])]
+                    for name in ("pv_used", "wind_used", "battery_power")
+                )
+                demand = sum(group[t] for group in inputs.load_by_priority_kw) - sum(
+                    vector[shed_indices[i]] for i in range(len(shed_indices))  # type: ignore[index]
+                )
+                return demand - generation
+
+            net_demand = balance_without_grid()
+            grid_import_index = int(self._indices[t]["grid_import"])
+            grid_export_index = int(self._indices[t]["grid_export"])
+            vector[grid_import_index] = 0.0
+            vector[grid_export_index] = 0.0
+            if net_demand >= 0:
+                import_limit = 0.0 if inputs.islanded else inputs.grid_import_limit_kw
+                vector[grid_import_index] = min(net_demand, import_limit)
+                shortage = net_demand - vector[grid_import_index]
+                for priority in order:
+                    if shortage <= inputs.balance_tolerance_kw:
+                        break
+                    index = shed_indices[priority]  # type: ignore[index]
+                    headroom = self.variables[index].upper_bound - vector[index]
+                    added = min(headroom, shortage)
+                    vector[index] += added
+                    shortage -= added
+            else:
+                surplus = -net_demand
+                export_limit = 0.0 if inputs.islanded else inputs.grid_export_limit_kw
+                vector[grid_export_index] = min(surplus, export_limit)
+                surplus -= vector[grid_export_index]
+                battery_index = int(self._indices[t]["battery_power"])
+                discharge_reduction = min(max(0.0, vector[battery_index]), surplus)
+                vector[battery_index] -= discharge_reduction
+                surplus -= discharge_reduction
+                if inputs.battery.inverter is not None:
+                    q_index = int(self._indices[t]["battery_q"])
+                    q_min, q_max = inputs.battery.inverter.reactive_bounds_kvar(vector[battery_index])
+                    vector[q_index] = min(q_max, max(q_min, vector[q_index]))
+                # Curtail renewable production to remove any surplus beyond
+                # the grid export limit; battery SOC/power remains feasible.
+                for name in ("pv_used", "wind_used"):
+                    index = int(self._indices[t][name])
+                    curtailed = min(vector[index], surplus)
+                    vector[index] -= curtailed
+                    surplus -= curtailed
+
+        return tuple(vector)
+
     def _value(self, decision: tuple[float, ...], timestep: int, name: str) -> float:
         return decision[int(self._indices[timestep][name])]
 
@@ -260,6 +391,10 @@ class EMSOptimizationProblem:
     def _statcom_q(self, decision: tuple[float, ...], timestep: int, statcom_index: int) -> float:
         indices = self._indices[timestep]["statcom_q"]
         return decision[indices[statcom_index]]  # type: ignore[index]
+
+    def _battery_q(self, decision: tuple[float, ...], timestep: int) -> float:
+        index = self._indices[timestep].get("battery_q")
+        return 0.0 if index is None else decision[int(index)]
 
     def _soc_trajectory(self, decision: tuple[float, ...]) -> tuple[float, ...]:
         inputs = self.inputs
@@ -328,6 +463,25 @@ class EMSOptimizationProblem:
                     lambda decision, t=timestep: balance(decision, t) - inputs.balance_tolerance_kw,
                 )
             )
+            inverter = inputs.battery.inverter
+            if inverter is not None:
+                def battery_q_bounds(decision: tuple[float, ...], t: int = timestep) -> tuple[float, float]:
+                    lower, upper = inverter.reactive_bounds_kvar(
+                        self._value(decision, t, "battery_power")
+                    )
+                    q = self._battery_q(decision, t)
+                    return q - upper, lower - q
+
+                constraints.extend((
+                    FunctionalConstraint(
+                        f"battery_reactive_max[{timestep}]",
+                        lambda decision, t=timestep: battery_q_bounds(decision, t)[0],
+                    ),
+                    FunctionalConstraint(
+                        f"battery_reactive_min[{timestep}]",
+                        lambda decision, t=timestep: battery_q_bounds(decision, t)[1],
+                    ),
+                ))
             constraints.append(
                 FunctionalConstraint(
                     f"power_balance_negative[{timestep}]",
@@ -512,6 +666,9 @@ class EMSOptimizationProblem:
             pv_curtailed_kw=tuple(inputs.pv_available_kw[t] - value for t, value in enumerate(pv_used)),
             wind_curtailed_kw=tuple(inputs.wind_available_kw[t] - value for t, value in enumerate(wind_used)),
             statcom_q_kvar=statcom_q,
+            battery_reactive_kvar=tuple(
+                self._battery_q(vector, t) for t in range(inputs.horizon_steps)
+            ),
         )
 
 
@@ -533,6 +690,7 @@ class MultiObjectiveEMSOptimizationProblem:
         self.inputs = inputs
         self._ems = EMSOptimizationProblem(inputs)
         self._network_metrics = network_metrics
+        self._network_cache: dict[tuple[float, ...], EMSNetworkMetrics] = {}
 
     @property
     def dimension(self) -> int:
@@ -545,7 +703,11 @@ class MultiObjectiveEMSOptimizationProblem:
     def evaluate(self, decision: Sequence[float]) -> Evaluation:
         ems_evaluation = self._ems.evaluate(decision)
         dispatch = self._ems.decode(decision)
-        network = self._network_metrics(dispatch)
+        key = tuple(float(value) for value in decision)
+        network = self._network_cache.get(key)
+        if network is None:
+            network = self._network_metrics(dispatch)
+            self._network_cache[key] = network
         curtailment_kwh = self.inputs.timestep_hours * sum(
             pv + wind
             for pv, wind in zip(dispatch.pv_curtailed_kw, dispatch.wind_curtailed_kw)
@@ -562,3 +724,68 @@ class MultiObjectiveEMSOptimizationProblem:
                 *network.inequality_constraints,
             ),
         )
+
+
+class ParetoEMSOptimizationProblem:
+    """Normalized Pareto problem for economic cost, shedding, curtailment and wear.
+
+    Each scale is a documented reference magnitude in the corresponding unit;
+    NSGA-II minimizes each normalized value independently. This avoids adding
+    unlike quantities into an unscaled scalar objective.
+    """
+
+    def __init__(
+        self,
+        inputs: EMSOptimizationInputs,
+        objective_scales: tuple[float, float, float, float],
+    ) -> None:
+        if len(objective_scales) != 4 or any(not isfinite(v) or v <= 0 for v in objective_scales):
+            raise ValueError("multi-objective scales must contain four finite positive values")
+        self.inputs = inputs
+        self.objective_scales = objective_scales
+        self._ems = EMSOptimizationProblem(inputs)
+
+    @property
+    def dimension(self) -> int:
+        return self._ems.dimension
+
+    @property
+    def bounds(self) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        return self._ems.bounds
+
+    def evaluate(self, decision: Sequence[float]) -> Evaluation:
+        base = self._ems.evaluate(decision)
+        dispatch = self._ems.decode(decision)
+        dt = self.inputs.timestep_hours
+        weights = (
+            tuple(spec.priority_weight for spec in self.inputs.load_specs)
+            if self.inputs.load_specs
+            else self.inputs.load_priority_weights or (1.0,) * len(dispatch.load_shed_by_priority_kw)
+        )
+        weighted_shed = sum(
+            weight * sum(profile)
+            for weight, profile in zip(weights, dispatch.load_shed_by_priority_kw)
+        ) * dt
+        curtailed = sum(dispatch.pv_curtailed_kw + dispatch.wind_curtailed_kw) * dt
+        throughput = sum(abs(power) for power in dispatch.battery_power_kw) * dt
+        economic_cost = dt * sum(
+            dispatch.grid_import_kw[step] * self.inputs.import_price_per_kwh[step]
+            - dispatch.grid_export_kw[step] * self.inputs.export_price_per_kwh[step]
+            for step in range(self.inputs.horizon_steps)
+        )
+        values = (
+            economic_cost,
+            weighted_shed,
+            curtailed,
+            throughput,
+        )
+        return Evaluation(
+            tuple(value / scale for value, scale in zip(values, self.objective_scales)),
+            base.inequality_constraints,
+        )
+
+    def decode(self, decision: Sequence[float]) -> EMSDispatch:
+        return self._ems.decode(decision)
+
+    def repair(self, decision: Sequence[float]) -> tuple[float, ...]:
+        return self._ems.repair(decision)

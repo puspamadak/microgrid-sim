@@ -36,9 +36,16 @@ def _build_parser() -> argparse.ArgumentParser:
     simulate.add_argument("--timestep", help="override time step, for example 5m or 1h")
     simulate.add_argument("--ems", choices=("rule-based", "optimization"), help="override EMS policy")
     simulate.add_argument(
-        "--algorithm", choices=("pso", "ga", "gwo", "fa", "smo-fa"),
-        help="single-objective optimization algorithm (requires --ems optimization)",
+        "--algorithm", choices=("pso", "ga", "gwo", "fa", "smo-fa", "nsga2"),
+        help="optimization algorithm (requires --ems optimization)",
     )
+    simulate.add_argument(
+        "--objective-mode", choices=("economic", "multi_objective"),
+        help="optimization objective formulation (multi_objective requires nsga2)",
+    )
+    simulate.add_argument("--population-size", type=int, help="optimizer population size")
+    simulate.add_argument("--iterations", type=int, help="optimizer generation/iteration limit")
+    simulate.add_argument("--horizon-steps", type=int, help="receding-horizon lookahead length")
     simulate.add_argument("--seed", type=int, help="override the random seed")
     simulate.add_argument("--output-dir", help="override the root directory for unique run outputs")
 
@@ -112,6 +119,14 @@ def _simulate(args: argparse.Namespace) -> int:
             values["ems"] = args.ems
         if args.algorithm is not None:
             values["optimization_algorithm"] = args.algorithm
+        if args.objective_mode is not None:
+            values["optimization_objective_mode"] = args.objective_mode
+        if args.population_size is not None:
+            values["optimization_population_size"] = args.population_size
+        if args.iterations is not None:
+            values["optimization_iterations"] = args.iterations
+        if args.horizon_steps is not None:
+            values["optimization_horizon_steps"] = args.horizon_steps
         if args.seed is not None:
             values["random_seed"] = args.seed
         if args.output_dir is not None:

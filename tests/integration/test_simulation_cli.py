@@ -225,7 +225,15 @@ def test_optimizer_algorithm_override_is_executed_and_recorded(tmp_path: Path) -
     metadata = json.loads((run_directory / "metadata.json").read_text(encoding="utf-8"))
     assert metadata["ems"]["name"] == "optimization"
     assert metadata["ems"]["algorithm"] == "pso"
-    assert metadata["ems"]["parameters"]["population_size"] == 12
+    assert metadata["ems"]["population_size"] == 12
+    assert metadata["ems"]["horizon_steps"] == 3
+    assert metadata["ems"]["profile_assumption"] == "persistence"
+    optimization = json.loads((run_directory / "optimization.json").read_text(encoding="utf-8"))
+    assert len(optimization) == 1
+    assert optimization[0]["seed"] == metadata["random_seed"]
+    assert optimization[0]["runtime_seconds"] >= 0
+    assert optimization[0]["convergence_history"]
+    assert optimization[0]["feasibility_rate"] == 1.0
 
 
 def test_islanding_without_grid_former_writes_failure_record(tmp_path: Path) -> None:
