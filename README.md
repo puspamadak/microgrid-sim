@@ -80,6 +80,29 @@ The base reference below was reproduced with pandapower 3.5.6, the standard `cas
 
 The benchmark supplies `max_i_ka = 99999` for its lines, so its reported loading percentages are not meaningful thermal ratings. The base file preserves those values. A study may provide `line_ratings_ka` overrides in YAML; these are applied only to the fresh simulation copy, never written back to `case33bw`. The modified example intentionally assigns line 1 a 0.20 kA rating to exercise thermal-overload reporting. Voltage and thermal violations are returned in each snapshot; a nonconvergent snapshot raises `PowerFlowConvergenceError` with its step index. Battery profiles here are AC power setpoints: storage SOC is not advanced between snapshots, and no energy-balance or transient model is implied.
 
+## Code-Built Custom Networks
+
+Use `CustomNetworkBuilder` to create a network without the IEEE-33 benchmark. Bus IDs are assigned starting at 1. Add lines using ohm/km, km and kA, define one external-grid voltage reference, and attach constant or time-varying loads, PV/wind generators, battery injections, and STATCOM reactive injections. Component profiles must have length one or a common time-series length. The simulator returns the same bus, line, loss, convergence and constraint-result records as the IEEE-33 simulator.
+
+```python
+from gridtwin.network import CustomNetworkBuilder, CustomNetworkSimulator
+
+builder = CustomNetworkBuilder(min_voltage_pu=0.90)
+source = builder.add_bus("source", nominal_voltage_kv=12.66)
+load_bus = builder.add_bus("residential-feeder", nominal_voltage_kv=12.66)
+builder.set_external_grid(source)
+builder.add_line(
+    source, load_bus, length_km=1.2, resistance_ohm_per_km=0.4,
+    reactance_ohm_per_km=0.3, max_current_ka=0.2,
+)
+builder.add_load(load_bus, (100.0, 130.0), reactive_power_kvar=40.0, name="homes")
+builder.add_pv(load_bus, (0.0, 35.0), name="rooftop-pv")
+network = builder.build()
+result = CustomNetworkSimulator().simulate(network)
+```
+
+Battery injection is positive when discharging into the network and negative when charging. PV/wind active power is positive generation; generator and STATCOM reactive power is positive injection. Battery SOC is metadata only in this network snapshot model; this does not advance storage energy between snapshots or represent dynamic/transient behavior.
+
 ## CLI Simulation Workflow
 
 The one-hour smoke case uses the existing pandapower IEEE 33-bus model, deterministic synthetic load/PV/wind profiles, configurable DERs, a battery, rule-based EMS, and five-minute steps:
