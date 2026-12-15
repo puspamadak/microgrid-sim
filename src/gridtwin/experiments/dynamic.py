@@ -6,9 +6,13 @@ import csv
 import json
 from dataclasses import asdict
 from datetime import datetime, timezone
+from importlib.metadata import version
 from pathlib import Path
+import platform
+from time import perf_counter
 from uuid import uuid4
 
+from gridtwin import __version__
 from gridtwin.simulation.dynamic_config import DynamicSimulationConfig
 from gridtwin.simulation.dynamics import DynamicSimulationError, ReducedOrderFrequencySimulator
 
@@ -33,6 +37,11 @@ def run_dynamic_simulation(
 ) -> Path:
     """Execute a dynamic scenario separately from quasi-static power-flow runs."""
     run_directory = _create_run_directory(Path(config.output_directory))
+    started = perf_counter()
+    (run_directory / "execution.log").write_text(
+        f"run_id={run_directory.name}\nstarted_utc={datetime.now(timezone.utc).isoformat()}\n",
+        encoding="utf-8",
+    )
     try:
         result = ReducedOrderFrequencySimulator().simulate(config.to_input())
     except DynamicSimulationError as error:
@@ -41,10 +50,18 @@ def run_dynamic_simulation(
                 "kind": "dynamic_simulation",
                 "time_seconds": error.time_seconds,
                 "reason": error.reason,
+                "random_seed": config.random_seed,
+                "source_config": str(source_config) if source_config is not None else None,
+                "configuration": config.model_dump(mode="json"),
             }, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
+        with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
+            stream.write(
+                f"dynamic_simulation=failed time_seconds={error.time_seconds} reason={error.reason}\n"
+            )
         raise
+    runtime = perf_counter() - started
     with (run_directory / "frequency.csv").open("w", encoding="utf-8", newline="") as stream:
         fields = (
             "time_seconds", "frequency_hz", "frequency_deviation_hz", "rocof_hz_per_s",
@@ -60,6 +77,7 @@ def run_dynamic_simulation(
                 "resource_response_kw": json.dumps(dict(item.resource_response_kw), sort_keys=True),
             })
     summary = {
+        "schema_version": "gridtwin.dynamic-frequency.v1",
         "analysis_mode": "dynamic_frequency_reduced_order",
         "maximum_frequency_deviation_hz": result.maximum_frequency_deviation_hz,
         "minimum_frequency_hz": result.minimum_frequency_hz,
@@ -79,17 +97,25 @@ def run_dynamic_simulation(
             config.frequency_min_hz <= result.steps[-1].frequency_hz <= config.frequency_max_hz
         ),
         "stability_claim": False,
+        "execution_time_seconds": runtime,
     }
     (run_directory / "summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
     )
     metadata = {
+        "schema_version": "gridtwin.dynamic-frequency.v1",
         "analysis_mode": "dynamic_frequency_reduced_order",
+        "execution_time_seconds": runtime,
         "source_config": str(source_config) if source_config is not None else None,
         "random_seed": config.random_seed,
         "configuration": config.model_dump(mode="json"),
         "integration_method": "classical_RK4",
         "integration_substeps_per_output_step": config.integration_substeps,
+        "software_versions": {
+            "gridtwin": __version__,
+            "python": platform.python_version(),
+            "numpy": version("numpy"),
+        },
         "assumptions": [
             "aggregate frequency deviation in Hz",
             "resource inertia only from configured synchronous inertia or explicit virtual inertia",
@@ -102,4 +128,31 @@ def run_dynamic_simulation(
     (run_directory / "metadata.json").write_text(
         json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
     )
+    from gridtwin.reporting.dynamic_plots import generate_dynamic_frequency_plot
+
+    try:
+        generate_dynamic_frequency_plot(run_directory)
+    except (OSError, ValueError, RuntimeError) as error:
+        (run_directory / "failure.json").write_text(
+            json.dumps(
+                {
+                    "kind": "dynamic_plot_generation",
+                    "run_id": run_directory.name,
+                    "random_seed": config.random_seed,
+                    "error_type": type(error).__name__,
+                    "reason": str(error),
+                    "configuration": config.model_dump(mode="json"),
+                },
+                indent=2,
+                sort_keys=True,
+                allow_nan=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
+            stream.write(f"plot_generation=failed error={error}\n")
+        raise
+    with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
+        stream.write(f"completed runtime_seconds={runtime:.6f}\n")
     return run_directory

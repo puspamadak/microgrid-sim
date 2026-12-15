@@ -6,11 +6,14 @@ import csv
 import json
 from dataclasses import replace
 from datetime import datetime, timezone
+from importlib.metadata import version
 from pathlib import Path
+import platform
 from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
+from gridtwin import __version__
 from gridtwin.core.config import SimulationConfig
 from gridtwin.components.solar import SolarPVSpec
 from gridtwin.components.wind import WindSourceSpec
@@ -494,6 +497,28 @@ def run_simulation(
             encoding="utf-8",
         )
         raise
+    except (OSError, ValueError, RuntimeError) as error:
+        (run_directory / "failure.json").write_text(
+            json.dumps(
+                {
+                    "kind": "simulation",
+                    "run_id": run_directory.name,
+                    "random_seed": config.random_seed,
+                    "source_config": str(source_config) if source_config is not None else None,
+                    "error_type": type(error).__name__,
+                    "reason": str(error),
+                    "configuration": config_data,
+                },
+                indent=2,
+                sort_keys=True,
+                allow_nan=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
+            stream.write(f"simulation=failed error={error}\n")
+        raise
     flow_rows, bus_rows, line_rows, flow_log = _power_flow(config, profiles, simulation)
     optimization_records = (
         controller.records_as_dicts()
@@ -570,6 +595,25 @@ def run_simulation(
                 } if simulation.load_shedding_kw else {},
                 sort_keys=True,
             ),
+            "demand_response": json.dumps(
+                [
+                    {
+                        "load_id": item.load_id,
+                        "requested_reduction_kw": item.requested_reduction_kw,
+                        "actual_reduction_kw": item.actual_reduction_kw,
+                        "deferred_energy_kwh": item.deferred_energy_kwh,
+                        "recovered_energy_kwh": item.recovered_energy_kwh,
+                        "unrecovered_energy_kwh": item.unrecovered_energy_kwh,
+                        "compensation_cost": item.compensation_cost,
+                    }
+                    for item in (
+                        simulation.demand_response_by_step[step]
+                        if step < len(simulation.demand_response_by_step)
+                        else ()
+                    )
+                ],
+                sort_keys=True,
+            ),
             "load_served_fraction": json.dumps(
                 {
                     load.id: simulation.load_served_fraction[step][index]
@@ -605,7 +649,7 @@ def run_simulation(
             "operating_constraint_violations",
             "reconnection_check",
             "pv_curtailed_kw", "wind_curtailed_kw", "renewable_curtailment_kw",
-            "unserved_load_kw", "load_shedding_kw", "load_served_fraction",
+            "unserved_load_kw", "load_shedding_kw", "demand_response", "load_served_fraction",
             "power_balance_error_kw", "pv_reactive_kvar", "wind_reactive_kvar",
             "battery_reactive_kvar", "statcom_reactive_kvar",
             "ems_rules_applied",
@@ -632,7 +676,13 @@ def run_simulation(
             "active_loss_kw", "reactive_loss_kvar", "loading_percent",
         ),
     )
-    summary = build_simulation_summary(config, simulation, flow_rows)
+    summary = build_simulation_summary(
+        config,
+        simulation,
+        flow_rows,
+        bus_rows=bus_rows,
+        line_rows=line_rows,
+    )
     if bus_rows:
         voltages = [row["voltage_pu"] for row in bus_rows if row["in_service"]]
         summary["power_flow"]["minimum_voltage_pu"] = min(voltages, default=None)
@@ -652,6 +702,27 @@ def run_simulation(
         "simulation_scope": "quasi-static energy balance with independent steady-state AC power-flow snapshots",
         "transient_stability_simulated": False,
         "execution_time_seconds": runtime,
+        "software_versions": {
+            "gridtwin": __version__,
+            "python": platform.python_version(),
+            "numpy": version("numpy"),
+            "scipy": version("scipy"),
+            "pandas": version("pandas"),
+            "pandapower": version("pandapower") if config.environment == "ieee33" else None,
+        },
+        "network_benchmark": (
+            {
+                "name": "pandapower case33bw",
+                "base_mva": 10.0,
+                "nominal_voltage_kv": 12.66,
+                "solver": config.power_flow_algorithm,
+                "max_iterations": config.power_flow_max_iterations,
+                "tolerance_mva": config.power_flow_tolerance_mva,
+                "base_load_kw": config.load_base_kw,
+            }
+            if config.environment == "ieee33"
+            else None
+        ),
         "ems": {
             "name": config.ems,
             "rule_based_policy": (
@@ -694,6 +765,29 @@ def run_simulation(
             )
         stream.write("\n".join(flow_log))
         stream.write(f"\ncompleted runtime_seconds={runtime:.6f}\n")
+    from gridtwin.reporting.simulation_plots import generate_simulation_plots
+
+    try:
+        generate_simulation_plots(run_directory)
+    except (OSError, ValueError, RuntimeError) as error:
+        (run_directory / "failure.json").write_text(
+            json.dumps(
+                {
+                    "kind": "plot_generation",
+                    "run_id": run_directory.name,
+                    "random_seed": config.random_seed,
+                    "error_type": type(error).__name__,
+                    "reason": str(error),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
+            stream.write(f"plot_generation=failed error={error}\n")
+        raise
     return run_directory
 
 

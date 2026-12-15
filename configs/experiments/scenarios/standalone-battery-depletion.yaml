@@ -1,0 +1,18 @@
+environment: standalone
+duration_hours: 1
+timestep_minutes: 5
+random_seed: 1729
+load_model: constant
+load_base_kw: 10
+grid_import_limit_kw: 0
+grid_export_limit_kw: 0
+battery:
+  bus: 1
+  capacity_kwh: 20
+  max_charge_power_kw: 10
+  max_discharge_power_kw: 10
+  charge_efficiency: 0.95
+  discharge_efficiency: 0.95
+  min_soc: 0.1
+  max_soc: 0.9
+  initial_soc: 0.5

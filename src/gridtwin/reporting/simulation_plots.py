@@ -35,7 +35,7 @@ def _empty_note(axis: object, message: str) -> None:
 
 
 def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
-    """Regenerate the run's seven plot files from saved tables, without simulation."""
+    """Regenerate static dispatch, load-priority, and electrical plots without simulation."""
 
     import matplotlib.pyplot as plt
     import numpy as np
@@ -95,6 +95,8 @@ def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
     if not buses.empty:
         for bus, values in buses.groupby("bus", sort=True):
             axis.plot(values["time_hours"], values["voltage_pu"], linewidth=0.8, label=f"Bus {int(bus)}")
+        axis.axhline(config["min_voltage_pu"], color="#a12a23", linestyle="--", label="Voltage limits")
+        axis.axhline(config["max_voltage_pu"], color="#a12a23", linestyle="--")
         axis.legend(ncol=3, fontsize=7, loc="center left", bbox_to_anchor=(1, 0.5))
     else:
         _empty_note(axis, "No converged AC power-flow snapshots")
@@ -119,8 +121,8 @@ def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
         interpolation="nearest",
         origin="lower",
         extent=(-0.5, step_count - 0.5, 0.5, bus_count + 0.5),
-        vmin=0.9,
-        vmax=1.1,
+        vmin=config["min_voltage_pu"],
+        vmax=config["max_voltage_pu"],
         cmap="viridis",
     )
     figure.colorbar(image, ax=axis, label="Voltage magnitude (pu)")
@@ -157,6 +159,12 @@ def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
             marker=".",
             label="Maximum line loading",
         )
+        axis.axhline(
+            config["max_line_loading_pct"],
+            color="#a12a23",
+            linestyle="--",
+            label="Thermal limit",
+        )
         axis.legend(loc="best")
     else:
         _empty_note(axis, "No AC power-flow results in this run")
@@ -178,4 +186,169 @@ def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
     figure.savefig(path, dpi=150)
     plt.close(figure)
     saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 4))
+    axis.plot(times, series["grid_import_kw"], label="Grid import")
+    axis.plot(times, series["grid_export_kw"], label="Grid export")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Power (kW)",
+        title="Grid import and export",
+    )
+    axis.legend(loc="best")
+    figure.tight_layout()
+    path = output / "grid_import_export.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    served_by_load: dict[str, list[float]] = {}
+    for row in series.itertuples(index=False):
+        values = json.loads(row.load_served_fraction or "{}")
+        for load_id in set(served_by_load) | set(values):
+            served_by_load.setdefault(load_id, []).append(values.get(load_id, 1.0))
+    for load_id, values in sorted(served_by_load.items()):
+        axis.plot(times, values, marker=".", label=load_id)
+    if not served_by_load:
+        _empty_note(axis, "No per-load service fractions in this run")
+    else:
+        axis.legend(loc="best")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Served fraction",
+        ylim=(0, 1.05),
+        title="Per-load served fraction",
+    )
+    figure.tight_layout()
+    path = output / "per_load_served_fraction.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    timestep_hours = config["timestep_minutes"] / 60
+    unserved_history: dict[str, list[float]] = {}
+    cumulative_unserved: dict[str, float] = {}
+    for row in series.itertuples(index=False):
+        values = json.loads(row.load_shedding_kw or "{}")
+        for load_id in set(unserved_history) | set(values):
+            cumulative_unserved[load_id] = (
+                cumulative_unserved.get(load_id, 0.0)
+                + values.get(load_id, 0.0) * timestep_hours
+            )
+            unserved_history.setdefault(load_id, []).append(cumulative_unserved[load_id])
+    for load_id, values in sorted(unserved_history.items()):
+        axis.plot(times, values, marker=".", label=load_id)
+    if not unserved_history:
+        _empty_note(axis, "No per-load shedding data in this run")
+    else:
+        axis.legend(loc="best")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Cumulative unserved energy (kWh)",
+        title="Per-load unserved energy",
+    )
+    figure.tight_layout()
+    path = output / "per_load_unserved_energy.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    if not lines.empty:
+        for line, values in lines.groupby("line", sort=True):
+            axis.plot(
+                values["time_hours"],
+                values["loading_percent"],
+                linewidth=0.8,
+                label=f"Line {int(line)}",
+            )
+        axis.axhline(
+            config["max_line_loading_pct"],
+            color="#a12a23",
+            linestyle="--",
+            label="Thermal limit",
+        )
+        axis.legend(ncol=3, fontsize=7, loc="center left", bbox_to_anchor=(1, 0.5))
+    else:
+        _empty_note(axis, "No branch loading results")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Line loading (%)",
+        title="Branch loading",
+    )
+    figure.tight_layout()
+    path = output / "branch_loading.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 4))
+    reactive_columns = (
+        ("pv_reactive_kvar", "PV"),
+        ("wind_reactive_kvar", "Wind"),
+        ("battery_reactive_kvar", "Battery"),
+    )
+    for column, label in reactive_columns:
+        if column in series:
+            axis.plot(times, series[column], label=label)
+    statcom_values = [json.loads(value or "{}") for value in series["statcom_reactive_kvar"]]
+    statcom_ids = sorted({device for values in statcom_values for device in values})
+    for device_id in statcom_ids:
+        axis.plot(
+            times,
+            [values.get(device_id, 0.0) for values in statcom_values],
+            label=f"STATCOM {device_id}",
+        )
+    if axis.lines:
+        axis.legend(loc="best")
+    else:
+        _empty_note(axis, "No reactive setpoints in this run")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Reactive power (kvar)",
+        title="Reactive power dispatch",
+    )
+    figure.tight_layout()
+    path = output / "reactive_power_dispatch.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 4))
+    if not power_flow.empty and "switch_states" in power_flow:
+        previous: dict[str, bool] = {}
+        plotted_switch = False
+        for row in power_flow.itertuples(index=False):
+            states = json.loads(row.switch_states or "{}")
+            for switch_id, state in states.items():
+                if switch_id in previous and previous[switch_id] != state:
+                    axis.axvline(row.time_hours, alpha=0.35, linestyle="--")
+                    axis.text(
+                        row.time_hours,
+                        0.95 if state else 0.85,
+                        f"{switch_id} {'closed' if state else 'open'}",
+                        rotation=90,
+                        transform=axis.get_xaxis_transform(),
+                        fontsize=7,
+                    )
+                    plotted_switch = True
+            previous = states
+        if not plotted_switch:
+            _empty_note(axis, "No topology changes recorded")
+    else:
+        _empty_note(axis, "No network switching data in this run")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Switch operations",
+        yticks=[],
+        title="Switching events and topology changes",
+    )
+    figure.tight_layout()
+    path = output / "topology_changes.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
     return tuple(saved)

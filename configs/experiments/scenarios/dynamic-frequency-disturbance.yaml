@@ -1,0 +1,34 @@
+simulation_type: dynamic_frequency
+duration_seconds: 10
+timestep_seconds: 0.05
+integration_substeps: 2
+nominal_frequency_hz: 50
+initial_load_kw: 100
+initial_generation_kw: 80
+initial_grid_connected: true
+initial_grid_import_kw: 20
+damping_kw_per_hz: 8
+grid_strength_kw_per_hz: 1500
+frequency_min_hz: 49.5
+frequency_max_hz: 50.5
+settling_band_hz: 0.03
+random_seed: 2025
+resources:
+  - resource_id: synchronous_generator
+    kind: synchronous_generator
+    initial_output_kw: 80
+    synchronous_inertia_kw_s_per_hz: 1000
+    droop_kw_per_hz: 180
+    max_up_response_kw: 40
+    max_down_response_kw: 40
+    ramp_rate_kw_per_s: 12
+    time_constant_s: 0.25
+events:
+  - time_seconds: 2
+    kind: grid_disconnection
+  - time_seconds: 4
+    kind: load_increase
+    delta_power_kw: 25
+load_shedding_stages:
+  - trigger_frequency_hz: 49.7
+    shed_power_kw: 35

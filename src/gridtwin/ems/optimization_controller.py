@@ -253,6 +253,13 @@ class OptimizationEMSController:
                 "objective_scales": list(self.objective_scales),
                 "objective_weights": list(self.objective_weights),
             },
+            "optimizer_parameters": asdict(
+                make_optimizer(
+                    self.algorithm,
+                    population_size=self.population_size,
+                    iterations=self.iterations,
+                )
+            ),
             "seed": item.result.random_seed,
             "runtime_seconds": item.result.runtime_seconds,
             "evaluations": item.result.evaluations,
@@ -268,6 +275,13 @@ class OptimizationEMSController:
                 {"constraint": name, "excess": value}
                 for name, value in zip(item.constraint_names, item.selected_candidate.evaluation.inequality_constraints)
                 if value > 0
+            ],
+            "candidate_objectives": [
+                {
+                    "objectives": list(candidate.evaluation.objectives),
+                    "feasible": candidate.evaluation.feasible,
+                }
+                for candidate in item.result.candidates
             ],
             "convergence_history": [asdict(record) for record in item.result.convergence_history],
         } for item in self.records)

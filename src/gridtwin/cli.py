@@ -49,6 +49,12 @@ def _build_parser() -> argparse.ArgumentParser:
     simulate.add_argument("--seed", type=int, help="override the random seed")
     simulate.add_argument("--output-dir", help="override the root directory for unique run outputs")
 
+    benchmark = commands.add_parser(
+        "benchmark", help="compare EMS strategies over independent seeded runs"
+    )
+    benchmark.add_argument("--config", required=True, help="path to a benchmark YAML configuration")
+    benchmark.add_argument("--runs", type=int, help="override independent seed-run count")
+
     dynamic = commands.add_parser(
         "dynamic-simulate", help="run a reduced-order dynamic frequency scenario"
     )
@@ -63,6 +69,10 @@ def _build_parser() -> argparse.ArgumentParser:
     summary = result_commands.add_parser("summary", help="print summary metrics for a saved run")
     summary.add_argument("--run", required=True, help="run identifier, directory, or latest")
     summary.add_argument("--results-dir", default="results", help="root directory containing runs")
+    compare = result_commands.add_parser("compare", help="compare two saved run summaries")
+    compare.add_argument("run_a", help="first run identifier or directory")
+    compare.add_argument("run_b", help="second run identifier or directory")
+    compare.add_argument("--results-dir", default="results", help="root directory containing runs")
 
     validate = commands.add_parser("validate-config", help="validate a YAML run configuration")
     validate.add_argument("path", help="path to the YAML configuration")
@@ -104,9 +114,18 @@ def _validate_network(case: str) -> int:
 
 
 def _scenario_list() -> int:
-    examples = _project_path("examples")
-    for path in sorted(examples.glob("*.yaml")):
-        print(f"{path.stem}\t{path}")
+    scenarios = _project_path("configs", "experiments", "scenarios")
+    for path in sorted(scenarios.glob("*.yaml")):
+        with path.open("r", encoding="utf-8") as stream:
+            config = yaml.safe_load(stream)
+        kind = (
+            "dynamic-frequency"
+            if isinstance(config, dict) and config.get("simulation_type") == "dynamic_frequency"
+            else config.get("environment", "simulation")
+            if isinstance(config, dict)
+            else "invalid"
+        )
+        print(f"{path.stem}\t{kind}\t{path.relative_to(_project_path())}")
     return 0
 
 
@@ -150,10 +169,21 @@ def _simulate(args: argparse.Namespace) -> int:
 def _visualize(args: argparse.Namespace) -> int:
     try:
         from gridtwin.experiments.simulation import resolve_run
-        from gridtwin.reporting.simulation_plots import generate_simulation_plots
 
         run_directory = resolve_run(args.run, args.results_dir)
-        paths = generate_simulation_plots(run_directory)
+        metadata = json.loads((run_directory / "metadata.json").read_text(encoding="utf-8"))
+        if metadata.get("analysis_mode") == "dynamic_frequency_reduced_order":
+            from gridtwin.reporting.dynamic_plots import generate_dynamic_frequency_plot
+
+            paths = (generate_dynamic_frequency_plot(run_directory),)
+        elif metadata.get("analysis_mode") == "quasi_static_ems_comparison":
+            from gridtwin.reporting.benchmark_plots import generate_benchmark_plots
+
+            paths = generate_benchmark_plots(run_directory)
+        else:
+            from gridtwin.reporting.simulation_plots import generate_simulation_plots
+
+            paths = generate_simulation_plots(run_directory)
     except (OSError, ValueError, KeyError) as error:
         print(f"Visualization failed: {error}")
         return 2
@@ -172,6 +202,59 @@ def _show_summary(args: argparse.Namespace) -> int:
         return 2
     print(f"Run: {run_directory.name}")
     print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+def _benchmark(args: argparse.Namespace) -> int:
+    try:
+        from gridtwin.experiments.benchmark import run_benchmark
+
+        run_directory = run_benchmark(args.config, runs=args.runs)
+    except (OSError, ValueError, ValidationError, yaml.YAMLError, RuntimeError) as error:
+        print(f"Benchmark failed: {error}")
+        return 2
+    print(f"Benchmark {run_directory.name}: {run_directory}")
+    return 0
+
+
+def _flatten_numeric(value: object, prefix: str = "") -> dict[str, float]:
+    flattened: dict[str, float] = {}
+    if isinstance(value, dict):
+        for key, item in value.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            flattened.update(_flatten_numeric(item, path))
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        flattened[prefix] = float(value)
+    return flattened
+
+
+def _compare_results(args: argparse.Namespace) -> int:
+    try:
+        from gridtwin.experiments.simulation import resolve_run
+
+        first = resolve_run(args.run_a, args.results_dir)
+        second = resolve_run(args.run_b, args.results_dir)
+        first_summary = json.loads((first / "summary.json").read_text(encoding="utf-8"))
+        second_summary = json.loads((second / "summary.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError) as error:
+        print(f"Could not compare runs: {error}")
+        return 2
+    first_values = _flatten_numeric(first_summary)
+    second_values = _flatten_numeric(second_summary)
+    shared = sorted(first_values.keys() & second_values.keys())
+    payload = {
+        "run_a": first.name,
+        "run_b": second.name,
+        "numeric_metrics": {
+            key: {
+                "run_a": first_values[key],
+                "run_b": second_values[key],
+                "difference_b_minus_a": second_values[key] - first_values[key],
+            }
+            for key in shared
+        },
+    }
+    print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
 
 
@@ -205,12 +288,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _scenario_list()
         if args.command == "simulate":
             return _simulate(args)
+        if args.command == "benchmark":
+            return _benchmark(args)
         if args.command == "dynamic-simulate":
             return _dynamic_simulate(args)
         if args.command == "visualize":
             return _visualize(args)
         if args.command == "results" and args.results_command == "summary":
             return _show_summary(args)
+        if args.command == "results" and args.results_command == "compare":
+            return _compare_results(args)
     except (OSError, ValueError, ValidationError, yaml.YAMLError, RuntimeError) as error:
         print(f"Command failed: {error}")
         return 2

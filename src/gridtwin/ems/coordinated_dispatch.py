@@ -161,6 +161,7 @@ class CoordinatedDispatchPipeline:
         self._previous_served_fraction: dict[str, float] = {}
         self.demand_response_manager = DemandResponseManager()
         self.demand_response_results: list[DemandResponseResult] = []
+        self._demand_response_totals: dict[str, tuple[float, float]] = {}
 
     def apply_scheduled_demand_response(
         self,
@@ -186,8 +187,36 @@ class CoordinatedDispatchPipeline:
                         time_hours=time_hours,
                         timestep_hours=timestep_hours,
                     )
-                    if result.requested_reduction_kw > 0:
-                        step_results.append(result)
+                    if (
+                        result.requested_reduction_kw > 0
+                        or result.recovered_energy_kwh > 0
+                        or result.deferred_energy_kwh > 0
+                    ):
+                        previous_deferred, previous_recovered = (
+                            self._demand_response_totals.get(load.load_id, (0.0, 0.0))
+                        )
+                        deferred_increment = max(
+                            0.0, result.deferred_energy_kwh - previous_deferred
+                        )
+                        recovered_increment = max(
+                            0.0, result.recovered_energy_kwh - previous_recovered
+                        )
+                        self._demand_response_totals[load.load_id] = (
+                            result.deferred_energy_kwh,
+                            result.recovered_energy_kwh,
+                        )
+                        step_results.append(
+                            replace(
+                                result,
+                                deferred_energy_kwh=deferred_increment,
+                                recovered_energy_kwh=recovered_increment,
+                                compensation_cost=(
+                                    result.actual_reduction_kw
+                                    * timestep_hours
+                                    * spec.demand_response_compensation_per_kwh
+                                ),
+                            )
+                        )
             adjusted.append(replace(load, demand_active_kw=actual))
             self.demand_response_results.extend(step_results)
         return tuple(adjusted)

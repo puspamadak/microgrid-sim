@@ -1,0 +1,45 @@
+environment: ieee33
+duration_hours: 0.5
+timestep_minutes: 5
+random_seed: 2025
+load_base_kw: 3715
+min_voltage_pu: 0.8
+max_voltage_pu: 1.2
+grid:
+  start_time: "00:00"
+  events:
+    - time: "00:05"
+      action: disconnect
+    - time: "00:20"
+      action: reconnect
+      voltage_difference_pu: 0.01
+      phase_angle_difference_degree: 1
+      frequency_difference_hz: 0.02
+loads:
+  - id: hospital
+    bus: 18
+    active_power_kw: 1200
+    priority_weight: 100
+    min_served_fraction: 1
+    interruptible: false
+  - id: residential
+    bus: 22
+    active_power_kw: 1500
+    priority_weight: 20
+    min_served_fraction: 0.2
+  - id: industrial_flexible
+    bus: 25
+    active_power_kw: 1015
+    priority_weight: 5
+    min_served_fraction: 0
+battery:
+  bus: 30
+  capacity_kwh: 5000
+  max_charge_power_kw: 2000
+  max_discharge_power_kw: 2000
+  charge_efficiency: 0.95
+  discharge_efficiency: 0.95
+  min_soc: 0.1
+  max_soc: 0.9
+  initial_soc: 0.8
+  grid_forming: true

@@ -1,0 +1,16 @@
+environment: ieee33
+duration_hours: 1
+timestep_minutes: 5
+random_seed: 1729
+load_base_kw: 3715
+ems: rule-based
+grid_import_limit_kw: 10000
+grid_export_limit_kw: 10000
+pv:
+  bus: 18
+  capacity_kw: 25
+  profile_model: constant
+wind:
+  bus: 25
+  capacity_kw: 15
+  profile_model: constant

@@ -33,7 +33,11 @@ def test_dynamic_frequency_example_writes_metrics_and_model_scope(tmp_path: Path
     assert "frequency_nadir_hz" in summary
     assert summary["stability_claim"] is False
     assert metadata["integration_method"] == "classical_RK4"
+    assert metadata["schema_version"] == "gridtwin.dynamic-frequency.v1"
+    assert metadata["software_versions"]["numpy"]
+    assert (run_directory / "execution.log").is_file()
     assert any("phase synchronization" in item for item in metadata["assumptions"])
+    assert (run_directory / "plots" / "frequency_response.png").is_file()
 
 
 def test_dynamic_simulate_cli_loads_its_own_configuration_path(tmp_path: Path) -> None:
@@ -46,6 +50,16 @@ def test_dynamic_simulate_cli_loads_its_own_configuration_path(tmp_path: Path) -
     assert main(["dynamic-simulate", "--config", str(config_path)]) == 0
     run_directory = next((tmp_path / "runs").iterdir())
     assert (run_directory / "frequency.csv").is_file()
+    assert main(
+        [
+            "visualize",
+            "--run",
+            "latest",
+            "--results-dir",
+            str(tmp_path / "runs"),
+        ]
+    ) == 0
+    assert (run_directory / "plots" / "frequency_response.png").is_file()
 
 
 def test_dynamic_failure_writes_reproducible_failure_details(tmp_path: Path) -> None:

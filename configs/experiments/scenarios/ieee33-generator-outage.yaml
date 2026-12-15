@@ -1,0 +1,21 @@
+environment: ieee33
+duration_hours: 0.5
+timestep_minutes: 5
+random_seed: 1729
+load_base_kw: 3715
+grid_import_limit_kw: 10000
+grid_export_limit_kw: 10000
+pv:
+  bus: 18
+  capacity_kw: 500
+  profile_model: constant
+wind:
+  bus: 25
+  capacity_kw: 250
+  profile_model: constant
+grid:
+  start_time: "00:00"
+  faults:
+    - time: "00:10"
+      kind: generator_outage
+      target_id: pv

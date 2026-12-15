@@ -1,18 +1,22 @@
 """Simulation summary construction for versioned result reports."""
 
 import json
+from math import fsum
 from typing import Any
 
 from gridtwin.core.config import SimulationConfig
 from gridtwin.core.types import SimulationResult
 
-RESULT_SCHEMA_VERSION = "gridtwin.simulation.v1"
+RESULT_SCHEMA_VERSION = "gridtwin.simulation.v2"
 
 
 def build_simulation_summary(
     config: SimulationConfig,
     simulation: SimulationResult,
     flow_rows: list[dict[str, Any]],
+    *,
+    bus_rows: list[dict[str, Any]] | None = None,
+    line_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     timestep_hours = config.timestep_minutes / 60
     converged = [row for row in flow_rows if row["converged"] is True]
@@ -28,6 +32,132 @@ def build_simulation_summary(
         )
     )
     enabled = config.environment == "ieee33"
+    load_metrics: dict[str, dict[str, Any]] = {}
+    if config.loads and simulation.load_shedding_kw:
+        for index, load in enumerate(config.loads):
+            shedding = tuple(
+                row[index] if index < len(row) else 0.0
+                for row in simulation.load_shedding_kw
+            )
+            served = tuple(
+                row[index] if index < len(row) else 1.0
+                for row in simulation.load_served_fraction
+            )
+            interrupted_hours = 0.0
+            interruption_count = 0
+            current_interruption = 0.0
+            maximum_interruption = 0.0
+            restored_energy = 0.0
+            previous_shed = 0.0
+            for step, shed_kw in enumerate(shedding):
+                interrupted = shed_kw > 1e-9 or (
+                    step < len(served) and served[step] < 1.0 - 1e-9
+                )
+                if interrupted:
+                    interrupted_hours += timestep_hours
+                    current_interruption += timestep_hours
+                    if current_interruption == timestep_hours:
+                        interruption_count += 1
+                    maximum_interruption = max(maximum_interruption, current_interruption)
+                else:
+                    current_interruption = 0.0
+                if step:
+                    restored_energy += max(0.0, previous_shed - shed_kw) * timestep_hours
+                previous_shed = shed_kw
+            unserved_energy = fsum(shedding) * timestep_hours
+            load_metrics[load.id] = {
+                "priority_weight": load.priority_weight,
+                "unserved_energy_kwh": unserved_energy,
+                "weighted_unserved_energy_kwh": unserved_energy * load.priority_weight,
+                "load_shedding_duration_hours": interrupted_hours,
+                "interruption_count": interruption_count,
+                "maximum_interruption_duration_hours": maximum_interruption,
+                "restored_energy_kwh": restored_energy,
+            }
+    else:
+        unserved_energy = fsum(simulation.unserved_load_kw) * timestep_hours
+        load_metrics["aggregate"] = {
+            "priority_weight": 1.0,
+            "unserved_energy_kwh": unserved_energy,
+            "weighted_unserved_energy_kwh": unserved_energy,
+            "load_shedding_duration_hours": sum(
+                value > 1e-9 for value in simulation.unserved_load_kw
+            )
+            * timestep_hours,
+            "interruption_count": sum(
+                value > 1e-9
+                and (index == 0 or simulation.unserved_load_kw[index - 1] <= 1e-9)
+                for index, value in enumerate(simulation.unserved_load_kw)
+            ),
+            "maximum_interruption_duration_hours": max(
+                (
+                    (end - start) * timestep_hours
+                    for start, end in _interruption_ranges(simulation.unserved_load_kw)
+                ),
+                default=0.0,
+            ),
+            "restored_energy_kwh": fsum(
+                max(0.0, previous - current)
+                for previous, current in zip(
+                    simulation.unserved_load_kw,
+                    simulation.unserved_load_kw[1:],
+                )
+            )
+            * timestep_hours,
+        }
+
+    demand_response_by_load: dict[str, dict[str, float]] = {}
+    for step_results in simulation.demand_response_by_step:
+        for item in step_results:
+            totals = demand_response_by_load.setdefault(
+                item.load_id,
+                {
+                    "requested_reduction_energy_kwh": 0.0,
+                    "actual_reduction_energy_kwh": 0.0,
+                    "deferred_energy_kwh": 0.0,
+                    "recovered_energy_kwh": 0.0,
+                    "unrecovered_energy_kwh": 0.0,
+                    "compensation_cost": 0.0,
+                },
+            )
+            totals["requested_reduction_energy_kwh"] += item.requested_reduction_kw * timestep_hours
+            totals["actual_reduction_energy_kwh"] += item.actual_reduction_kw * timestep_hours
+            totals["deferred_energy_kwh"] += item.deferred_energy_kwh
+            totals["recovered_energy_kwh"] += item.recovered_energy_kwh
+            totals["unrecovered_energy_kwh"] = item.unrecovered_energy_kwh
+            totals["compensation_cost"] += item.compensation_cost
+
+    total_demand_response_cost = fsum(
+        values["compensation_cost"] for values in demand_response_by_load.values()
+    )
+    statcom_energy_by_device = {
+        item.id: fsum(abs(value) for value in simulation.statcom_reactive_kvar[index])
+        * timestep_hours
+        for index, item in enumerate(config.statcoms)
+        if index < len(simulation.statcom_reactive_kvar)
+    }
+    unserved_energy = fsum(item["unserved_energy_kwh"] for item in load_metrics.values())
+    renewable_used = (
+        fsum(simulation.pv_generation_kw) + fsum(simulation.wind_generation_kw)
+    ) * timestep_hours
+    renewable_curtailed = fsum(
+        pv + wind
+        for pv, wind in zip(simulation.pv_curtailed_kw, simulation.wind_curtailed_kw)
+    ) * timestep_hours
+    battery_throughput = fsum(abs(value) for value in simulation.battery_power_kw) * timestep_hours
+    battery_soc = simulation.battery_soc
+    total_operating_cost = (
+        fsum(simulation.grid_import_kw) * timestep_hours * config.grid.import_price_per_kwh
+        - fsum(simulation.grid_export_kw) * timestep_hours * config.grid.export_price_per_kwh
+        + fsum(simulation.battery_degradation_cost)
+        + fsum(row["switching_cost"] for row in flow_rows if row["converged"] is True)
+        + total_demand_response_cost
+        + (
+            unserved_energy * config.unserved_energy_cost_per_kwh
+            if config.unserved_energy_cost_per_kwh is not None
+            else 0.0
+        )
+    )
     return {
         "schema_version": RESULT_SCHEMA_VERSION,
         "interval_count": config.time_steps,
@@ -44,6 +174,63 @@ def build_simulation_summary(
             )
             * timestep_hours,
             "unserved": sum(simulation.unserved_load_kw) * timestep_hours,
+            "renewable_generation_available": renewable_used + renewable_curtailed,
+            "renewable_utilization": (
+                renewable_used / (renewable_used + renewable_curtailed)
+                if renewable_used + renewable_curtailed > 0
+                else None
+            ),
+            "battery_throughput": battery_throughput,
+        },
+        "load_priority": {
+            "total_unserved_energy_kwh": unserved_energy,
+            "weighted_unserved_energy_kwh": fsum(
+                item["weighted_unserved_energy_kwh"] for item in load_metrics.values()
+            ),
+            "per_load": load_metrics,
+        },
+        "demand_response": {
+            "per_load": demand_response_by_load,
+            "total_requested_reduction_energy_kwh": fsum(
+                item["requested_reduction_energy_kwh"]
+                for item in demand_response_by_load.values()
+            ),
+            "total_actual_reduction_energy_kwh": fsum(
+                item["actual_reduction_energy_kwh"]
+                for item in demand_response_by_load.values()
+            ),
+            "total_deferred_energy_kwh": fsum(
+                item["deferred_energy_kwh"] for item in demand_response_by_load.values()
+            ),
+            "total_recovered_energy_kwh": fsum(
+                item["recovered_energy_kwh"] for item in demand_response_by_load.values()
+            ),
+            "total_unrecovered_energy_kwh": fsum(
+                item["unrecovered_energy_kwh"] for item in demand_response_by_load.values()
+            ),
+            "total_compensation_cost": total_demand_response_cost,
+        },
+        "reactive_dispatch": {
+            "pv_reactive_energy_kvarh": fsum(
+                abs(value) for value in simulation.pv_reactive_kvar
+            )
+            * timestep_hours,
+            "wind_reactive_energy_kvarh": fsum(
+                abs(value) for value in simulation.wind_reactive_kvar
+            )
+            * timestep_hours,
+            "battery_reactive_energy_kvarh": fsum(
+                abs(value) for value in simulation.battery_reactive_kvar
+            )
+            * timestep_hours,
+            "statcom_energy_kvarh_by_device": statcom_energy_by_device,
+        },
+        "battery": {
+            "throughput_kwh": battery_throughput,
+            "soc_minimum": min(battery_soc) if battery_soc else None,
+            "soc_mean": fsum(battery_soc) / len(battery_soc) if battery_soc else None,
+            "soc_maximum": max(battery_soc) if battery_soc else None,
+            "degradation_proxy_cost": fsum(simulation.battery_degradation_cost),
         },
         "maximum_absolute_power_balance_error_kw": max_balance_error,
         "power_balance_feasible": max_balance_error <= balance_tolerance,
@@ -53,6 +240,12 @@ def build_simulation_summary(
         "battery_degradation_cost": sum(simulation.battery_degradation_cost),
         "grid_operating_cost": sum(simulation.grid_import_kw) * timestep_hours * config.grid.import_price_per_kwh,
         "grid_export_revenue": sum(simulation.grid_export_kw) * timestep_hours * config.grid.export_price_per_kwh,
+        "unserved_energy_cost": (
+            unserved_energy * config.unserved_energy_cost_per_kwh
+            if config.unserved_energy_cost_per_kwh is not None
+            else None
+        ),
+        "total_operating_cost": total_operating_cost,
         "operating_modes": {
             mode: simulation.operating_mode.count(mode)
             for mode in sorted({value.value for value in simulation.operating_mode})
@@ -97,5 +290,85 @@ def build_simulation_summary(
                 (row["maximum_line_loading_percent"] for row in converged if row["maximum_line_loading_percent"] is not None),
                 default=None,
             ),
+            "voltage_deviation_pu": (
+                fsum(abs(row["voltage_pu"] - 1.0) for row in bus_rows or [])
+                / len(bus_rows)
+                if bus_rows
+                else None
+            ),
+            "voltage_violation_intervals": len(
+                {
+                    row["step"]
+                    for row in bus_rows or []
+                    if row["in_service"]
+                    and not config.min_voltage_pu <= row["voltage_pu"] <= config.max_voltage_pu
+                }
+            ),
+            "voltage_violation_duration_hours": len(
+                {
+                    row["step"]
+                    for row in bus_rows or []
+                    if row["in_service"]
+                    and not config.min_voltage_pu <= row["voltage_pu"] <= config.max_voltage_pu
+                }
+            )
+            * timestep_hours,
+            "line_overload_intervals": len(
+                {
+                    row["step"]
+                    for row in line_rows or []
+                    if row["loading_percent"] is not None
+                    and row["loading_percent"] > config.max_line_loading_pct
+                }
+            ),
+            "line_overload_duration_hours": len(
+                {
+                    row["step"]
+                    for row in line_rows or []
+                    if row["loading_percent"] is not None
+                    and row["loading_percent"] > config.max_line_loading_pct
+                }
+            )
+            * timestep_hours,
+            "topology_changes": _topology_change_count(flow_rows),
+            "rejected_switching_operations": sum(
+                bool(row.get("failure_reason"))
+                and "switch" in str(row.get("failure_reason")).lower()
+                for row in flow_rows
+            ),
         },
     }
+
+
+def _interruption_ranges(values: tuple[float, ...]) -> tuple[tuple[int, int], ...]:
+    ranges: list[tuple[int, int]] = []
+    start: int | None = None
+    for index, value in enumerate(values):
+        if value > 1e-9 and start is None:
+            start = index
+        elif value <= 1e-9 and start is not None:
+            ranges.append((start, index))
+            start = None
+    if start is not None:
+        ranges.append((start, len(values)))
+    return tuple(ranges)
+
+
+def _topology_change_count(flow_rows: list[dict[str, Any]]) -> int:
+    import json
+
+    previous: dict[str, bool] | None = None
+    changes = 0
+    for row in flow_rows:
+        if row.get("converged") is not True:
+            continue
+        try:
+            states = json.loads(row.get("switch_states", "{}"))
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(states, dict):
+            continue
+        if previous is not None:
+            changes += sum(previous.get(key) != value for key, value in states.items())
+        previous = states
+    return changes

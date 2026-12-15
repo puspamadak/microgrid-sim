@@ -169,16 +169,30 @@ def test_ieee33_smoke_persists_power_flow_and_regenerates_plots(tmp_path: Path) 
 
     metadata = json.loads((run_directory / "metadata.json").read_text(encoding="utf-8"))
     summary = json.loads((run_directory / "summary.json").read_text(encoding="utf-8"))
-    assert metadata["schema_version"] == "gridtwin.simulation.v1"
+    assert metadata["schema_version"] == "gridtwin.simulation.v2"
     assert metadata["random_seed"] == 1729
+    assert metadata["software_versions"]["pandapower"]
+    assert metadata["network_benchmark"]["base_mva"] == 10.0
     assert summary["power_flow"]["converged_intervals"] == 12
     assert summary["power_flow"]["all_intervals_assessed"] is True
     assert isinstance(summary["power_flow"]["network_constraints_feasible_on_converged_intervals"], bool)
+    assert summary["power_flow"]["voltage_deviation_pu"] is not None
+    assert summary["power_flow"]["active_losses_kwh"] > 0
+    assert summary["load_priority"]["total_unserved_energy_kwh"] >= 0
     assert summary["power_balance_feasible"] is True
+    assert (run_directory / "plots" / "power_balance.png").is_file()
 
     plots = generate_simulation_plots(run_directory)
-    assert len(plots) == 7
+    assert len(plots) == 13
     assert all(path.is_file() and path.stat().st_size > 0 for path in plots)
+    assert {path.name for path in plots} >= {
+        "grid_import_export.png",
+        "per_load_served_fraction.png",
+        "per_load_unserved_energy.png",
+        "branch_loading.png",
+        "reactive_power_dispatch.png",
+        "topology_changes.png",
+    }
 
 
 def test_failed_power_flow_interval_is_saved_and_plotting_continues(
@@ -200,7 +214,7 @@ def test_failed_power_flow_interval_is_saved_and_plotting_continues(
     assert "forced test failure" in flow_row["failure_reason"]
     assert summary["power_flow"]["failed_intervals"] == [0]
     assert summary["power_flow"]["network_constraints_feasible_on_converged_intervals"] is None
-    assert len(generate_simulation_plots(run_directory)) == 7
+    assert len(generate_simulation_plots(run_directory)) == 13
 
 
 def test_optimizer_algorithm_override_is_executed_and_recorded(tmp_path: Path) -> None:
@@ -232,6 +246,7 @@ def test_optimizer_algorithm_override_is_executed_and_recorded(tmp_path: Path) -
     assert len(optimization) == 1
     assert optimization[0]["seed"] == metadata["random_seed"]
     assert optimization[0]["runtime_seconds"] >= 0
+    assert optimization[0]["optimizer_parameters"]["population_size"] == 12
     assert optimization[0]["convergence_history"]
     assert optimization[0]["feasibility_rate"] == 1.0
 

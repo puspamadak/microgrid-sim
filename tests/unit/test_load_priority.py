@@ -1,6 +1,6 @@
 import pytest
 
-from gridtwin.components.load import PriorityLoadSpec
+from gridtwin.components.load import DemandResponseScheduleSpec, PriorityLoadSpec
 from gridtwin.core.objectives import weighted_unserved_energy_kwh
 from gridtwin.ems.load_priority import (
     DemandResponseAction,
@@ -136,3 +136,36 @@ def test_demand_response_reduction_and_temporary_limit() -> None:
     )
 
     assert manager.apply_reduction(limit, 100.0) == 80.0
+
+
+def test_scheduled_recovery_restores_deferred_energy_within_power_limit() -> None:
+    manager = DemandResponseManager()
+    _, shifted = manager.execute_schedule(
+        "industrial",
+        10.0,
+        DemandResponseScheduleSpec(
+            action="load_shifting",
+            start_hour=0,
+            end_hour=1,
+            reduction_fraction=0.1,
+        ),
+        time_hours=0,
+        timestep_hours=0.5,
+    )
+    recovered_demand, recovered = manager.execute_schedule(
+        "industrial",
+        10.0,
+        DemandResponseScheduleSpec(
+            action="recovery",
+            start_hour=0.5,
+            end_hour=1,
+            active_power_limit_kw=1.0,
+        ),
+        time_hours=0.5,
+        timestep_hours=0.5,
+    )
+
+    assert shifted.deferred_energy_kwh == pytest.approx(0.5)
+    assert recovered_demand == pytest.approx(11)
+    assert recovered.recovered_energy_kwh == pytest.approx(0.5)
+    assert recovered.unrecovered_energy_kwh == pytest.approx(0)

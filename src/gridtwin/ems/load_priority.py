@@ -160,8 +160,17 @@ class DemandResponseManager:
             )
 
         if schedule.action == "recovery":
-            actual = nominal_demand_kw
-            recovered = 0.0
+            previous = self._shifts.get(load_id)
+            remaining = previous.unreported_energy_kwh if previous else 0.0
+            recovery_limit_kw = (
+                schedule.active_power_limit_kw
+                if schedule.active_power_limit_kw is not None
+                else nominal_demand_kw
+            )
+            recovered = min(remaining, recovery_limit_kw * timestep_hours)
+            if recovered > 0:
+                self.recover_shift(load_id, recovered)
+            actual = nominal_demand_kw + recovered / timestep_hours
         elif schedule.action in ("load_reduction", "temporary_limit"):
             if schedule.active_power_limit_kw is not None:
                 actual = min(nominal_demand_kw, schedule.active_power_limit_kw)
@@ -190,12 +199,8 @@ class DemandResponseManager:
             raise ValueError(f"unsupported demand-response action: {schedule.action}")
 
         requested = max(0.0, nominal_demand_kw - actual)
-        deferred_energy = (
-            self._shifts[load_id].deferred_energy_kwh
-            if schedule.action == "load_shifting" and load_id in self._shifts
-            else 0.0
-        )
         state = self._shifts.get(load_id)
+        deferred_energy = state.deferred_energy_kwh if state else 0.0
         recovered_energy = state.recovered_energy_kwh if state else 0.0
         unrecovered = max(
             0.0,

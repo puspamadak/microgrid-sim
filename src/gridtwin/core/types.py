@@ -22,6 +22,7 @@ from gridtwin.core.operating import (
     ReconnectionCheck,
 )
 from gridtwin.ems.base import EMSNetworkMeasurements
+from gridtwin.ems.load_priority import DemandResponseResult
 
 
 @dataclass(frozen=True)
@@ -199,6 +200,7 @@ class SimulationResult:
     power_balance_error_kw: tuple[float, ...] = ()
     load_shedding_kw: tuple[tuple[float, ...], ...] = ()
     load_served_fraction: tuple[tuple[float, ...], ...] = ()
+    demand_response_by_step: tuple[tuple[DemandResponseResult, ...], ...] = ()
     battery_interventions: tuple[BatteryIntervention, ...] = ()
     battery_self_discharge_kwh: tuple[float, ...] = ()
     battery_degradation_cost: tuple[float, ...] = ()

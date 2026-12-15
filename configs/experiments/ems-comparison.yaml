@@ -1,0 +1,12 @@
+scenario_config: ../../examples/ieee33-smoke.yaml
+strategies:
+  - rule-based
+  - pso
+  - ga
+  - gwo
+  - fa
+  - nsga2
+runs: 30
+seed_start: 1729
+output_directory: results
+value_of_lost_load_per_kwh: 1.0

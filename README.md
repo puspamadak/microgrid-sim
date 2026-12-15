@@ -138,6 +138,8 @@ demand_response_actions:
 ```
 
 Supported actions are `load_reduction`, `temporary_limit`, `load_shifting`, and `recovery`.
+For `recovery`, `active_power_limit_kw` caps the additional pickup used to recover deferred
+energy during each step; when omitted, the current nominal load is the recovery-power cap.
 For an IEEE-33 run, voltage and thermal violations trigger repeated steady-state coordinated
 load-scale revalidation; the resulting intervention scale is recorded in `power_flow.csv`.
 
@@ -352,9 +354,19 @@ results/<run-id>/
 		network_losses.png
 		maximum_line_loading.png
 		curtailment_unserved.png
+		grid_import_export.png
+		per_load_served_fraction.png
+		per_load_unserved_energy.png
+		branch_loading.png
+		reactive_power_dispatch.png
+		topology_changes.png
 ```
 
-`visualize` reads the saved CSV and JSON files only; it does not rerun the model. Failed AC intervals remain in `power_flow.csv` and the summary, while their missing values appear as gaps in plots. Metadata includes schema version `gridtwin.simulation.v1`, resolved configuration, seed, EMS/optimizer parameters, execution timing, and model scope.
+Simulation runs generate these plots from their saved CSV and JSON artifacts; `visualize` can
+regenerate them without rerunning the model. Failed AC intervals remain in `power_flow.csv` and the
+summary, while their missing values appear as gaps in plots. Metadata includes schema version
+`gridtwin.simulation.v2`, resolved configuration, seed, EMS/optimizer parameters, execution timing,
+software versions, network benchmark, solver settings, and model scope.
 
 Successful AC power-flow convergence is reported separately from voltage and thermal constraint feasibility. The IEEE 33-bus network is used for independent steady-state AC snapshots only; this workflow does not claim transient stability or electromagnetic transient simulation.
 
@@ -475,6 +487,53 @@ Run the bundled dynamic event sequence with:
 .venv/bin/gridtwin dynamic-simulate --config examples/dynamic-frequency-islanding.yaml
 ```
 
-The run writes `frequency.csv`, `summary.json`, and `metadata.json` under
-`results/dynamic/<run-id>/`. `integration_substeps` selects RK4 substeps per reported interval;
-smaller output time steps should be compared to establish time-step sensitivity for a study.
+The run writes `frequency.csv`, `summary.json`, `metadata.json`, `execution.log`, and
+`plots/frequency_response.png` under `results/dynamic/<run-id>/`. `integration_substeps` selects
+RK4 substeps per reported interval; smaller output time steps should be compared to establish
+time-step sensitivity for a study.
+
+## Scenario experiments and EMS benchmarks
+
+`gridtwin scenario list` lists the curated YAML scenarios in `configs/experiments/scenarios/`.
+Quasi-static scenarios define deterministic load/renewable profiles through the configured
+profile models, initial component states, event schedules, and operating limits. The
+`dynamic-frequency-disturbance` case is a separate reduced-order frequency scenario; run it with
+`dynamic-simulate`, never as part of a quasi-static EMS comparison.
+
+Run the same IEEE-33 scenario under the available EMS algorithms with independent seeds:
+
+```bash
+gridtwin scenario list
+gridtwin simulate --config configs/experiments/ieee33-islanded.yaml
+gridtwin benchmark --config configs/experiments/benchmark-smoke.yaml --runs 1
+gridtwin benchmark --config configs/experiments/ems-comparison.yaml --runs 30
+gridtwin visualize --run latest
+gridtwin results summary --run latest
+gridtwin results compare <benchmark-run-a> <benchmark-run-b>
+```
+
+Benchmark strategies are `rule-based`, `pso`, `ga`, `gwo`, `fa` (Firefly), and `nsga2` when
+multi-objective optimization is applicable. Each strategy receives the same scenario,
+component state, generated profiles, network, events, timestep, and constraints; the configured
+seed sequence is shared across strategies. Benchmark runs use unique directories and preserve
+resolved configurations, seeds, scenario fingerprints, optimizer parameters, raw per-run
+metrics, aggregated statistics, logs, and plots. The IEEE-33 metadata records the case33bw
+reference, pandapower version, 10 MVA / 12.66 kV bases, and power-flow solver settings.
+
+Summaries include best/worst/mean/median/sample standard deviation, feasibility rate, execution
+time, per-load weighted and unweighted unserved energy, interruption and restoration metrics,
+network violations/losses, renewable utilization, grid exchange, battery throughput/SOC,
+demand-response accounting, and operating cost. For at least ten paired seed runs, benchmark
+comparisons apply two-sided paired Wilcoxon signed-rank tests to total cost and weighted
+unserved energy with Holm correction; smaller samples are descriptive only. No deterministic
+LP/MILP reference is currently implemented. A configured value of lost load can be set with
+`value_of_lost_load_per_kwh` in the benchmark YAML; otherwise unserved-energy cost is not
+invented.
+
+Each quasi-static trial's plots include generation/demand, SOC, imports/exports, per-load service
+and cumulative unserved energy, bus voltage profiles/heatmap with limits, active/reactive network
+losses, branch loading with thermal thresholds, reactive dispatch, and topology changes.
+Optimization runs add convergence plots; NSGA-II runs also save Pareto candidate plots. Dynamic
+frequency summaries and `frequency_response.png` report nadir, maximum deviation, RoCoF, settling
+time, time outside limits, and frequency-related load shedding under a distinct analysis mode.
+These metrics are not merged with steady-state AC power-flow results.

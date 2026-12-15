@@ -98,6 +98,7 @@ class TimeSeriesMicrogridSimulator:
         balance_errors = []
         load_shedding_kw = []
         load_served_fraction = []
+        demand_response_by_step = []
         coordinated_pipeline = (
             CoordinatedDispatchPipeline(inputs.load_specs)
             if inputs.load_specs
@@ -171,6 +172,7 @@ class TimeSeriesMicrogridSimulator:
         reconnection_checks: list[ReconnectionCheck] = []
 
         for step, load_kw in enumerate(inputs.load_kw):
+            step_demand_response = ()
             current_faults = faults_by_step.get(step, ())
             for fault in current_faults:
                 if fault.kind == "generator_outage":
@@ -461,6 +463,7 @@ class TimeSeriesMicrogridSimulator:
                         timestep_hours=inputs.timestep_hours,
                         time_hours=step * inputs.timestep_hours,
                     )
+                    step_demand_response = dispatch.demand_response
                     if controller_dispatch is not None:
                         previous_controller_dispatch = replace(
                             controller_dispatch,
@@ -565,6 +568,7 @@ class TimeSeriesMicrogridSimulator:
                         timestep_hours=inputs.timestep_hours,
                         time_hours=step * inputs.timestep_hours,
                     )
+                    step_demand_response = dispatch.demand_response
                     step_shed_by_load = tuple(
                         load.demand_active_kw
                         * (1.0 - load.served_fraction)
@@ -649,6 +653,7 @@ class TimeSeriesMicrogridSimulator:
             balance_errors.append(balance_error)
             load_shedding_kw.append(step_shed_by_load)
             load_served_fraction.append(step_served_fraction)
+            demand_response_by_step.append(step_demand_response)
             if grid_connected and inputs.max_grid_import_ramp_kw_per_hour is not None:
                 ramp = inputs.max_grid_import_ramp_kw_per_hour * inputs.timestep_hours
                 change = abs(grid_import_kw - previous_grid_import_kw)
@@ -684,6 +689,7 @@ class TimeSeriesMicrogridSimulator:
             power_balance_error_kw=tuple(balance_errors),
             load_shedding_kw=tuple(load_shedding_kw),
             load_served_fraction=tuple(load_served_fraction),
+            demand_response_by_step=tuple(demand_response_by_step),
             battery_interventions=tuple(battery_interventions),
             battery_self_discharge_kwh=tuple(battery_sd_losses),
             battery_degradation_cost=tuple(battery_deg_costs),

@@ -375,6 +375,7 @@ class SimulationConfig(BaseModel):
     optimization_objective_weights: tuple[float, float, float, float] = (0.4, 0.3, 0.2, 0.1)
     grid_import_limit_kw: float = Field(default=10000.0, ge=0)
     grid_export_limit_kw: float = Field(default=10000.0, ge=0)
+    unserved_energy_cost_per_kwh: float | None = Field(default=None, ge=0)
     grid: GridRunConfig = Field(default_factory=GridRunConfig)
     min_voltage_pu: float = Field(default=0.95, gt=0)
     max_voltage_pu: float = Field(default=1.05, gt=0)
