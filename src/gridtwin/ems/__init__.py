@@ -18,6 +18,13 @@ from gridtwin.ems.coordinated_dispatch import (
     LoadDispatchSetpoint,
 )
 from gridtwin.ems.reactive_power import RuleBasedReactivePowerManager
+from gridtwin.ems.base import (
+    EMSContext,
+    EMSController,
+    EMSDecision,
+    EMSNetworkMeasurements,
+)
+from gridtwin.ems.rule_based_controller import RuleBasedEMS, RuleBasedEMSConfig
 
 __all__ = (
     "DemandResponseAction",
@@ -27,9 +34,15 @@ __all__ = (
     "CoordinatedDispatchRequest",
     "CoordinatedDispatchResult",
     "DispatchConstraintViolation",
+    "EMSContext",
+    "EMSController",
+    "EMSDecision",
+    "EMSNetworkMeasurements",
     "EMSNetworkMetrics",
     "LoadDispatchSetpoint",
     "LoadPriorityManager",
     "MultiObjectiveEMSOptimizationProblem",
     "RuleBasedReactivePowerManager",
+    "RuleBasedEMS",
+    "RuleBasedEMSConfig",
 )

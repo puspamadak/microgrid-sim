@@ -21,6 +21,7 @@ from gridtwin.core.operating import (
     ReconnectionLimits,
     ReconnectionCheck,
 )
+from gridtwin.ems.base import EMSNetworkMeasurements
 
 
 @dataclass(frozen=True)
@@ -73,11 +74,14 @@ class MicrogridInput:
     max_grid_import_ramp_kw_per_hour: float | None = None
     max_grid_export_ramp_kw_per_hour: float | None = None
     reconnection_limits: ReconnectionLimits = ReconnectionLimits()
+    network_measurements: tuple[EMSNetworkMeasurements, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.load_kw or len(self.load_kw) != len(self.renewable_generation_kw):
             raise ValueError("load and renewable profiles must have equal, nonzero length")
         steps = len(self.load_kw)
+        if self.network_measurements and len(self.network_measurements) != steps:
+            raise ValueError("network_measurements must match the simulation horizon")
         if not isfinite(self.timestep_hours) or self.timestep_hours <= 0:
             raise ValueError("timestep_hours must be finite and positive")
         for label, profile in (
@@ -208,3 +212,4 @@ class SimulationResult:
     fault_events: tuple[FaultEvent, ...] = ()
     operating_constraint_violations: tuple[OperatingConstraintViolation, ...] = ()
     reconnection_checks: tuple[ReconnectionCheck, ...] = ()
+    ems_decision_trace: tuple[tuple[int, tuple[str, ...]], ...] = ()

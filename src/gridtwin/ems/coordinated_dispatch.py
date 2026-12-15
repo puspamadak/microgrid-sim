@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import isfinite
+from math import isfinite, isnan
 from typing import Callable, Iterable, Sequence
 
 from gridtwin.components.load import PriorityLoadSpec
@@ -58,6 +58,7 @@ class CoordinatedDispatchRequest:
     switch_actions: tuple[str, ...] = ()
     active_network_loss_kw: float = 0.0
     reactive_network_loss_kvar: float = 0.0
+    check_reactive_balance: bool = True
 
     def __post_init__(self) -> None:
         active_values = (
@@ -73,8 +74,6 @@ class CoordinatedDispatchRequest:
             self.battery_available_charge_kw,
             self.grid_import_kw,
             self.grid_export_kw,
-            self.grid_import_limit_kw,
-            self.grid_export_limit_kw,
             self.grid_reactive_kvar,
             self.statcom_reactive_kvar,
             self.active_network_loss_kw,
@@ -82,6 +81,11 @@ class CoordinatedDispatchRequest:
         )
         if any(value is not None and (not isfinite(value)) for value in active_values):
             raise ValueError("dispatch powers must be finite")
+        if any(
+            isnan(value)
+            for value in (self.grid_import_limit_kw, self.grid_export_limit_kw)
+        ):
+            raise ValueError("grid limits must not be NaN")
         for name, value in (
             ("pv_active_kw", self.pv_active_kw),
             ("pv_available_kw", self.pv_available_kw),
@@ -209,7 +213,7 @@ class CoordinatedDispatchPipeline:
 
         violations = list(shortages)
         reactive_residual = self.reactive_balance_residual_kvar(accepted)
-        if reactive_residual < -1e-6:
+        if accepted.check_reactive_balance and reactive_residual < -1e-6:
             violations.append(
                 DispatchConstraintViolation(
                     "reactive",
@@ -233,7 +237,7 @@ class CoordinatedDispatchPipeline:
                 break
             violations = list(shortages)
             reactive_residual = self.reactive_balance_residual_kvar(adjusted)
-            if reactive_residual < -1e-6:
+            if adjusted.check_reactive_balance and reactive_residual < -1e-6:
                 violations.append(
                     DispatchConstraintViolation(
                         "reactive",
@@ -276,7 +280,7 @@ class CoordinatedDispatchPipeline:
                     excess=abs(active_residual),
                 ),
             )
-        if reactive_residual < -1e-6:
+        if adjusted.check_reactive_balance and reactive_residual < -1e-6:
             all_violations += (
                 DispatchConstraintViolation(
                     "reactive_balance",
@@ -367,7 +371,21 @@ class CoordinatedDispatchPipeline:
             load.demand_active_kw * load.served_fraction for load in request.loads
         )
         spec_order = tuple(
-            specs_by_id[load.load_id] for load in request.loads
+            specs_by_id[load.load_id].model_copy(
+                update={
+                    "min_served_fraction": (
+                        min(1.0, specs_by_id[load.load_id].min_served_fraction / load.served_fraction)
+                        if load.served_fraction > 0
+                        else 1.0
+                    ),
+                    "max_served_fraction": 1.0,
+                    "interruptible": (
+                        specs_by_id[load.load_id].interruptible
+                        and load.served_fraction > 0
+                    ),
+                }
+            )
+            for load in request.loads
             if load.load_id in specs_by_id
         )
         if len(spec_order) != len(request.loads):
@@ -386,7 +404,10 @@ class CoordinatedDispatchPipeline:
             shortage,
         )
         loads = tuple(
-            replace(load, served_fraction=recommendation.served_fraction)
+            replace(
+                load,
+                served_fraction=load.served_fraction * recommendation.served_fraction,
+            )
             for load, recommendation in zip(request.loads, recommendations)
         )
         adjusted = replace(request, loads=loads)
@@ -437,7 +458,45 @@ class CoordinatedDispatchPipeline:
             if target < load.served_fraction - 1e-9:
                 loads[index] = replace(load, served_fraction=target)
                 break
-        return replace(request, loads=tuple(loads))
+        return self._rebalance_active(replace(request, loads=tuple(loads)))
+
+    @staticmethod
+    def _rebalance_active(
+        request: CoordinatedDispatchRequest,
+    ) -> CoordinatedDispatchRequest:
+        """Re-match grid exchange after load/network intervention without crossing limits."""
+        battery_charge = max(0.0, -request.battery_active_kw)
+        battery_discharge = max(0.0, request.battery_active_kw)
+        net_grid_import = (
+            sum(load.demand_active_kw * load.served_fraction for load in request.loads)
+            + battery_charge
+            + request.active_network_loss_kw
+            - request.pv_active_kw
+            - request.wind_active_kw
+            - battery_discharge
+        )
+        if net_grid_import >= 0.0:
+            return replace(
+                request,
+                grid_import_kw=min(net_grid_import, request.grid_import_limit_kw),
+                grid_export_kw=0.0,
+            )
+        surplus = -net_grid_import
+        grid_export = min(surplus, request.grid_export_limit_kw)
+        surplus -= grid_export
+        pv = request.pv_active_kw
+        wind = request.wind_active_kw
+        wind_reduction = min(wind, surplus)
+        wind -= wind_reduction
+        surplus -= wind_reduction
+        pv -= min(pv, surplus)
+        return replace(
+            request,
+            pv_active_kw=pv,
+            wind_active_kw=wind,
+            grid_import_kw=0.0,
+            grid_export_kw=grid_export,
+        )
 
     def active_balance_residual_kw(self, request: CoordinatedDispatchRequest) -> float:
         battery = request.battery_active_kw

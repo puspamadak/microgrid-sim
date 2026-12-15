@@ -1,5 +1,6 @@
 """Time-series microgrid simulation using an injected energy-management policy."""
 
+from dataclasses import replace
 from typing import Protocol
 
 from gridtwin.components.battery import BatteryIntervention, BatterySpec, step_battery
@@ -8,7 +9,14 @@ from gridtwin.components.reactive import (
     ReactiveDispatchResult,
     STATCOMReactiveDevice,
 )
-from gridtwin.ems.base import Dispatch, EnergyManagementInput, EnergyManager
+from gridtwin.ems.base import (
+    Dispatch,
+    EMSContext,
+    EMSController,
+    EnergyManagementInput,
+    EnergyManager,
+    EMSNetworkMeasurements,
+)
 from gridtwin.ems.coordinated_dispatch import (
     CoordinatedDispatchPipeline,
     CoordinatedDispatchRequest,
@@ -39,8 +47,14 @@ class MicrogridSimulator(Protocol):
 class TimeSeriesMicrogridSimulator:
     """Advance a power-balance model at each configured interval."""
 
-    def __init__(self, energy_manager: EnergyManager | None = None) -> None:
+    def __init__(
+        self,
+        energy_manager: EnergyManager | None = None,
+        *,
+        ems_controller: EMSController | None = None,
+    ) -> None:
         self.energy_manager = energy_manager or RuleBasedEnergyManager()
+        self.ems_controller = ems_controller
 
     def simulate(self, inputs: MicrogridInput) -> SimulationResult:
         steps = len(inputs.load_kw)
@@ -48,7 +62,11 @@ class TimeSeriesMicrogridSimulator:
         wind_available = inputs.wind_generation_kw or (0.0,) * steps
         battery_dispatch: Dispatch | None = None
 
-        if inputs.scheduled_dispatch is None and inputs.battery is not None:
+        if (
+            inputs.scheduled_dispatch is None
+            and inputs.battery is not None
+            and self.ems_controller is None
+        ):
             ems_inputs = EnergyManagementInput(
                 load_forecast_kw=inputs.load_kw,
                 renewable_forecast_kw=inputs.renewable_generation_kw,
@@ -85,6 +103,19 @@ class TimeSeriesMicrogridSimulator:
             if inputs.load_specs
             else None
         )
+        reactive_check_enabled = bool(
+            inputs.network_measurements
+            or inputs.statcoms
+            or inputs.pv_requested_reactive_kvar
+            or inputs.wind_requested_reactive_kvar
+            or inputs.battery_requested_reactive_kvar
+            or (inputs.pv_spec and inputs.pv_spec.inverter)
+            or (inputs.wind_spec and inputs.wind_spec.inverter)
+            or (inputs.battery and inputs.battery.inverter)
+        )
+        ems_decision_trace: list[tuple[int, tuple[str, ...]]] = []
+        controller_history = []
+        previous_controller_dispatch = None
 
         pv_device = InverterReactiveDevice(
             device_id="pv",
@@ -220,12 +251,83 @@ class TimeSeriesMicrogridSimulator:
                 if schedule and schedule.battery_reactive_kvar
                 else (inputs.battery_requested_reactive_kvar[step] if inputs.battery_requested_reactive_kvar else 0.0)
             )
+            controller_dispatch = None
+            if self.ems_controller is not None and schedule is None:
+                if inputs.load_specs:
+                    prior_fractions = (
+                        {load.load_id: load.served_fraction for load in previous_controller_dispatch.loads}
+                        if previous_controller_dispatch is not None
+                        else {}
+                    )
+                    controller_loads = tuple(
+                        LoadDispatchSetpoint(
+                            spec.id,
+                            profile[step],
+                            spec.nominal_reactive_power_kvar
+                            * profile[step]
+                            / spec.active_power_kw,
+                            prior_fractions.get(spec.id, 1.0),
+                        )
+                        for spec, profile in zip(inputs.load_specs, inputs.load_profiles_kw)
+                    )
+                else:
+                    controller_loads = (LoadDispatchSetpoint("aggregate", load_kw, 0.0),)
+                network_measurements = (
+                    inputs.network_measurements[step]
+                    if inputs.network_measurements
+                    else EMSNetworkMeasurements()
+                )
+                operating_violations.extend(
+                    OperatingConstraintViolation(
+                        step,
+                        violation.kind,
+                        violation.measured,
+                        violation.limit,
+                        violation.excess,
+                    )
+                    for violation in network_measurements.constraint_violations
+                )
+                controller_battery_soc = soc if inputs.battery is not None else None
+                context = EMSContext(
+                    time_hours=step * inputs.timestep_hours,
+                    timestep_hours=inputs.timestep_hours,
+                    operating_mode=state_machine.mode,
+                    loads=controller_loads,
+                    pv_available_kw=pv_step_available,
+                    pv_available_reactive_kvar=pv_req_q,
+                    wind_available_kw=wind_step_available,
+                    wind_available_reactive_kvar=wind_req_q,
+                    battery=inputs.battery,
+                    battery_soc=controller_battery_soc,
+                    battery_requested_reactive_kvar=battery_req_q,
+                    grid_available=grid_connected,
+                    grid_import_limit_kw=step_grid_import_limit,
+                    grid_export_limit_kw=step_grid_export_limit,
+                    grid_import_price_per_kwh=inputs.grid_import_price_per_kwh,
+                    grid_export_price_per_kwh=inputs.grid_export_price_per_kwh,
+                    load_specs=inputs.load_specs,
+                    network=network_measurements,
+                    previous_dispatch=previous_controller_dispatch,
+                    dispatch_history=tuple(controller_history),
+                    statcoms=inputs.statcoms,
+                )
+                decision = self.ems_controller.dispatch(context)
+                controller_dispatch = decision.dispatch
+                controller_history.append(controller_dispatch)
+                ems_decision_trace.append((step, decision.rules_applied))
+                pv_req_q = controller_dispatch.pv_reactive_kvar
+                wind_req_q = controller_dispatch.wind_reactive_kvar
+                battery_req_q = controller_dispatch.battery_reactive_kvar
 
             if schedule is None:
                 requested_battery_kw = (
-                    battery_dispatch.discharge_power_kw[step] - battery_dispatch.charge_power_kw[step]
-                    if battery_dispatch is not None
-                    else 0.0
+                    controller_dispatch.battery_active_kw
+                    if controller_dispatch is not None
+                    else (
+                        battery_dispatch.discharge_power_kw[step] - battery_dispatch.charge_power_kw[step]
+                        if battery_dispatch is not None
+                        else 0.0
+                    )
                 )
                 if not battery_available:
                     requested_battery_kw = 0.0
@@ -250,8 +352,16 @@ class TimeSeriesMicrogridSimulator:
                 else:
                     battery_kw = 0.0
 
-                pv_raw_kw = pv_step_available
-                wind_raw_kw = wind_step_available
+                pv_raw_kw = (
+                    min(pv_step_available, controller_dispatch.pv_active_kw)
+                    if controller_dispatch is not None
+                    else pv_step_available
+                )
+                wind_raw_kw = (
+                    min(wind_step_available, controller_dispatch.wind_active_kw)
+                    if controller_dispatch is not None
+                    else wind_step_available
+                )
                 if inputs.pv_spec is not None:
                     pv_op = inputs.pv_spec.resolve_operating_point(pv_raw_kw, pv_req_q)
                     pv_kw = pv_op.active_power_kw
@@ -312,7 +422,7 @@ class TimeSeriesMicrogridSimulator:
                 grid_import_kw = min(max(0.0, net_load_kw), step_grid_import_limit)
                 residual_kw = max(0.0, net_load_kw - grid_import_kw)
                 if inputs.load_specs:
-                    load_setpoints = tuple(
+                    load_setpoints = controller_dispatch.loads if controller_dispatch is not None else tuple(
                         LoadDispatchSetpoint(
                             load.id,
                             profile[step],
@@ -325,9 +435,13 @@ class TimeSeriesMicrogridSimulator:
                             inputs.load_profiles_kw,
                         )
                     )
-                    requested_grid_import = min(
-                        max(0.0, load_kw - pv_kw - wind_kw - battery_kw),
-                        step_grid_import_limit,
+                    requested_grid_import = (
+                        controller_dispatch.grid_import_kw
+                        if controller_dispatch is not None
+                        else min(
+                            max(0.0, load_kw - pv_kw - wind_kw - battery_kw),
+                            step_grid_import_limit,
+                        )
                     )
                     dispatch = coordinated_pipeline.execute(
                         CoordinatedDispatchRequest(
@@ -337,14 +451,21 @@ class TimeSeriesMicrogridSimulator:
                             wind_available_kw=wind_kw,
                             battery_active_kw=battery_kw,
                             battery_available_discharge_kw=max(0.0, battery_kw),
+                            battery_available_charge_kw=max(0.0, -battery_kw),
                             grid_import_kw=requested_grid_import,
                             grid_import_limit_kw=step_grid_import_limit,
                             active_network_loss_kw=0.0,
                             loads=load_setpoints,
+                            check_reactive_balance=reactive_check_enabled,
                         ),
                         timestep_hours=inputs.timestep_hours,
                         time_hours=step * inputs.timestep_hours,
                     )
+                    if controller_dispatch is not None:
+                        previous_controller_dispatch = replace(
+                            controller_dispatch,
+                            loads=dispatch.adjusted.loads,
+                        )
                     step_shed_by_load = tuple(
                         load.demand_active_kw
                         * (1.0 - load.served_fraction)
@@ -435,9 +556,11 @@ class TimeSeriesMicrogridSimulator:
                             wind_available_kw=wind_step_available,
                             battery_active_kw=battery_kw,
                             battery_available_discharge_kw=max(0.0, battery_kw),
+                            battery_available_charge_kw=max(0.0, -battery_kw),
                             grid_import_kw=grid_import_kw,
                             grid_import_limit_kw=step_grid_import_limit,
                             loads=load_setpoints,
+                            check_reactive_balance=reactive_check_enabled,
                         ),
                         timestep_hours=inputs.timestep_hours,
                         time_hours=step * inputs.timestep_hours,
@@ -480,6 +603,11 @@ class TimeSeriesMicrogridSimulator:
                     for idx, device in enumerate(statcom_devices):
                         if idx < len(schedule.statcom_reactive_kvar):
                             req_statcom[device.device_id] = schedule.statcom_reactive_kvar[idx][step]
+                elif controller_dispatch is not None:
+                    share = controller_dispatch.statcom_reactive_kvar / len(statcom_devices)
+                    req_statcom.update(
+                        {device.device_id: share for device in statcom_devices}
+                    )
                 statcom_results = reactive_manager.dispatch(
                     statcom_devices,
                     requested_q_kvar_by_id=req_statcom,
@@ -569,6 +697,7 @@ class TimeSeriesMicrogridSimulator:
             fault_events=inputs.fault_events,
             operating_constraint_violations=tuple(operating_violations),
             reconnection_checks=tuple(reconnection_checks),
+            ems_decision_trace=tuple(ems_decision_trace),
         )
 
     @staticmethod

@@ -2,6 +2,15 @@ environment: standalone
 duration_hours: 24
 timestep_minutes: 60
 random_seed: 1729
+rule_based_ems:
+  policy: renewable_first
+  battery_reserve_soc: 0.2
+  voltage_support_low_pu: 0.95
+  voltage_support_high_pu: 1.05
+  line_loading_limit_percent: 100
+  restoration_fraction_per_step: 0.25
+  emergency_curtailment_fraction: 0.1
+  battery_wear_cost_per_kwh: 0.05
 loads:
   - id: hospital
     bus: 18

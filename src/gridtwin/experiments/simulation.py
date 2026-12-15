@@ -16,6 +16,7 @@ from gridtwin.components.battery import BatterySpec
 from gridtwin.components.solar import SolarPVSpec
 from gridtwin.components.wind import WindSourceSpec
 from gridtwin.ems.optimizer_controller import EMSOptimizationInputs, EMSOptimizationProblem
+from gridtwin.ems.rule_based_controller import RuleBasedEMS, RuleBasedEMSConfig
 from gridtwin.experiments.runner import ExperimentRecord, run_experiment
 from gridtwin.network.ieee33 import (
     BatteryConfig,
@@ -535,7 +536,23 @@ def run_simulation(
         reconnection_limits=config.grid.reconnection_limits(),
     )
     try:
-        simulation = TimeSeriesMicrogridSimulator().simulate(inputs)
+        controller = (
+            RuleBasedEMS(
+                RuleBasedEMSConfig(
+                    policy=config.rule_based_ems.policy,
+                    battery_reserve_soc=config.rule_based_ems.battery_reserve_soc,
+                    voltage_support_low_pu=config.rule_based_ems.voltage_support_low_pu,
+                    voltage_support_high_pu=config.rule_based_ems.voltage_support_high_pu,
+                    line_loading_limit_percent=config.rule_based_ems.line_loading_limit_percent,
+                    restoration_fraction_per_step=config.rule_based_ems.restoration_fraction_per_step,
+                    emergency_curtailment_fraction=config.rule_based_ems.emergency_curtailment_fraction,
+                    battery_wear_cost_per_kwh=config.rule_based_ems.battery_wear_cost_per_kwh,
+                )
+            )
+            if config.ems == "rule-based"
+            else None
+        )
+        simulation = TimeSeriesMicrogridSimulator(ems_controller=controller).simulate(inputs)
     except OperatingModeError as error:
         with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
             stream.write(f"operating_mode=failed step={error.step} reason={error}\n")
@@ -632,6 +649,9 @@ def run_simulation(
                 } if simulation.statcom_reactive_kvar else {},
                 sort_keys=True,
             ),
+            "ems_rules_applied": json.dumps(
+                dict(simulation.ems_decision_trace).get(step, ()),
+            ),
         }
         for step in range(config.time_steps)
     ]
@@ -649,6 +669,7 @@ def run_simulation(
             "unserved_load_kw", "load_shedding_kw", "load_served_fraction",
             "power_balance_error_kw", "pv_reactive_kvar", "wind_reactive_kvar",
             "battery_reactive_kvar", "statcom_reactive_kvar",
+            "ems_rules_applied",
         ),
     )
     flow_fields = (
@@ -694,6 +715,14 @@ def run_simulation(
         "execution_time_seconds": runtime,
         "ems": {
             "name": config.ems,
+            "rule_based_policy": (
+                config.rule_based_ems.policy if config.ems == "rule-based" else None
+            ),
+            "rule_based_thresholds": (
+                config.rule_based_ems.model_dump(mode="json")
+                if config.ems == "rule-based"
+                else {}
+            ),
             "algorithm": config.optimization_algorithm,
             "feasible": experiment.feasible if experiment else None,
             "constraint_violations": list(experiment.constraint_violations) if experiment else [],

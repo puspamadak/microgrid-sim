@@ -318,6 +318,33 @@ class GridRunConfig(BaseModel):
             max_frequency_difference_hz=self.max_reconnection_frequency_difference_hz,
             require_measurements=self.require_reconnection_measurements,
         )
+class RuleBasedEMSRunConfig(BaseModel):
+    """Serializable policy thresholds for the common rule-based EMS."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    policy: Literal[
+        "renewable_first",
+        "battery_reserve_first",
+        "cost_aware_grid",
+        "islanded_emergency",
+        "voltage_support",
+    ] = "renewable_first"
+    battery_reserve_soc: float = Field(default=0.2, ge=0, le=1)
+    voltage_support_low_pu: float = Field(default=0.95, gt=0)
+    voltage_support_high_pu: float = Field(default=1.05, gt=0)
+    line_loading_limit_percent: float = Field(default=100.0, gt=0)
+    restoration_fraction_per_step: float = Field(default=0.25, gt=0, le=1)
+    emergency_curtailment_fraction: float = Field(default=0.1, gt=0, le=1)
+    battery_wear_cost_per_kwh: float = Field(default=0.0, ge=0)
+
+    @model_validator(mode="after")
+    def validate_thresholds(self) -> "RuleBasedEMSRunConfig":
+        if self.voltage_support_low_pu >= self.voltage_support_high_pu:
+            raise ValueError("voltage support limits must be strictly ordered")
+        return self
+
+
 class SimulationConfig(BaseModel):
     """Validated, serializable settings for one reproducible simulation run."""
 
@@ -338,6 +365,7 @@ class SimulationConfig(BaseModel):
     statcoms: tuple[STATCOMRunConfig, ...] = ()
     loads: tuple[PriorityLoadSpec, ...] = ()
     ems: Literal["rule-based", "optimization"] = "rule-based"
+    rule_based_ems: RuleBasedEMSRunConfig = Field(default_factory=RuleBasedEMSRunConfig)
     optimization_algorithm: Literal["pso", "ga", "gwo", "fa", "smo-fa"] | None = None
     grid_import_limit_kw: float = Field(default=10000.0, ge=0)
     grid_export_limit_kw: float = Field(default=10000.0, ge=0)

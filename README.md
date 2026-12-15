@@ -141,6 +141,33 @@ Supported actions are `load_reduction`, `temporary_limit`, `load_shifting`, and 
 For an IEEE-33 run, voltage and thermal violations trigger repeated steady-state coordinated
 load-scale revalidation; the resulting intervention scale is recorded in `power_flow.csv`.
 
+## Common EMS Controllers
+
+The `EMSController` contract accepts an immutable `EMSContext` with simulation time, operating
+mode, per-load priorities and demand, DER availability, battery SOC and ratings, grid limits and
+prices, optional network measurements, previous dispatch history, and STATCOM specs. Controllers
+return an immutable coordinated dispatch request and a rule trace; they never access or mutate
+pandapower objects. The CLI's rule-based controller is configurable in YAML:
+
+```yaml
+rule_based_ems:
+  policy: renewable_first
+  battery_reserve_soc: 0.2
+  voltage_support_low_pu: 0.95
+  voltage_support_high_pu: 1.05
+  line_loading_limit_percent: 100
+  restoration_fraction_per_step: 0.25
+  battery_wear_cost_per_kwh: 0.05
+```
+
+Available policies are `renewable_first`, `battery_reserve_first`, `cost_aware_grid`,
+`islanded_emergency`, and `voltage_support`. Execution order is safety limits, measured-network
+response, renewable dispatch, policy-specific battery/grid balancing, coordinated weighted
+shedding or incremental restoration, and bounded reactive support. `ems_rules_applied` in
+`timeseries.csv` records the rule sequence for each interval. Network measurements are optional
+inputs to the controller; without supplied measurements, reactive/network actions are limited to
+configured device setpoints and post-simulation power-flow validation.
+
 ## IEEE 33-Bus AC Power Flow
 
 Network settings and DER profiles are external YAML files. `examples/ieee33-base.yaml` runs the unmodified benchmark. `examples/ieee33-network.yaml` shows time-varying load scaling, PV, wind, battery dispatch, fixed-Q STATCOM injections, and a per-line thermal-rating overlay. Load a file with `load_ieee33_config(path)` and run it with `PandapowerIEEE33Simulator().simulate(NetworkInput(), config)`. Bus identifiers and configured line identifiers are 1-based; powers are kW/kvar. PV and wind values are nonnegative generation. Battery `injection_kw` is positive when discharging into the network and negative when charging. STATCOM `q_injection_kvar` is positive for reactive injection; the simplified representation is a fixed-Q generator, not a voltage-regulating or dynamic device. A singleton profile value is held constant across all time steps.
