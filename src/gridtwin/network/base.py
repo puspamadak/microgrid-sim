@@ -65,10 +65,14 @@ class PowerFlowSnapshot:
     total_active_losses_kw: float
     total_reactive_losses_kvar: float
     constraint_violations: tuple[ConstraintViolation, ...]
+    topology_valid: bool = True
+    topology_errors: tuple[str, ...] = ()
+    switch_states: tuple[tuple[str, bool], ...] = ()
+    switching_cost: float = 0.0
 
     @property
     def feasible(self) -> bool:
-        return not self.constraint_violations
+        return self.topology_valid and not self.constraint_violations
 
 
 @dataclass(frozen=True)
@@ -89,8 +93,9 @@ class NetworkResult:
 class PowerFlowConvergenceError(RuntimeError):
     """Raised with the failing profile step when an AC power flow does not converge."""
 
-    def __init__(self, step: int, message: str) -> None:
+    def __init__(self, step: int, message: str, snapshots: tuple[PowerFlowSnapshot, ...] = ()) -> None:
         self.step = step
+        self.snapshots = snapshots
         super().__init__(f"AC power flow did not converge at step {step}: {message}")
 
 

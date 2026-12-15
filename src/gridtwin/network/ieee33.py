@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
@@ -22,6 +23,60 @@ from gridtwin.network.distributed_generation import PVConfig, STATCOMConfig, Win
 from gridtwin.network.power_flow import PandapowerIEEE33Simulator
 from gridtwin.network.storage import BatteryConfig
 from gridtwin.network.validation import _validate_profile, _validate_profile_lengths
+from gridtwin.network.topology import SwitchAction, SwitchingController, ieee33_topology
+
+
+@dataclass(frozen=True)
+class SwitchingEvent:
+    time: str
+    switch_id: str
+    action: str
+
+    def __post_init__(self) -> None:
+        if re.fullmatch(r"\d{2}:\d{2}", self.time) is None:
+            raise ValueError("switch event time must use HH:MM")
+        parts = self.time.split(":")
+        hour, minute = map(int, parts)
+        if hour > 23 or minute > 59:
+            raise ValueError("switch event time must be a valid 24-hour time")
+        if self.action not in ("open", "close"):
+            raise ValueError("switch action must be open or close")
+        if not self.switch_id:
+            raise ValueError("switch_id must not be empty")
+
+    @property
+    def minute_of_day(self) -> int:
+        hour, minute = map(int, self.time.split(":"))
+        return hour * 60 + minute
+
+
+@dataclass(frozen=True)
+class SwitchingConfig:
+    enabled: bool = False
+    initial_topology: str = "base_radial"
+    permitted_topology: str = "radial"
+    require_connected: bool = True
+    switching_policy: str = "reject_invalid"
+    operation_cost: float = 0.0
+    start_time: str = "00:00"
+    events: tuple[SwitchingEvent, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.initial_topology != "base_radial":
+            raise ValueError("initial_topology must be base_radial for IEEE-33")
+        if self.permitted_topology not in ("radial", "meshed", "any"):
+            raise ValueError("permitted_topology must be radial, meshed, or any")
+        if self.switching_policy not in ("reject_invalid", "allow_invalid"):
+            raise ValueError("switching_policy must be reject_invalid or allow_invalid")
+        if not isfinite(self.operation_cost) or self.operation_cost < 0:
+            raise ValueError("operation_cost must be finite and nonnegative")
+        if self.events and not self.enabled:
+            raise ValueError("switching events require switching.enabled: true")
+        if re.fullmatch(r"\d{2}:\d{2}", self.start_time) is None:
+            raise ValueError("start_time must use HH:MM")
+        hour, minute = map(int, self.start_time.split(":"))
+        if hour > 23 or minute > 59:
+            raise ValueError("start_time must be a valid 24-hour time")
 
 
 @dataclass(frozen=True)
@@ -41,6 +96,7 @@ class IEEE33Config:
     algorithm: str = "nr"
     max_iterations: int = 20
     tolerance_mva: float = 1e-8
+    switching: SwitchingConfig = SwitchingConfig()
 
     def __post_init__(self) -> None:
         if not 0 < self.min_voltage_pu < self.max_voltage_pu:
@@ -70,6 +126,14 @@ class IEEE33Config:
             asset.q_injection_kvar for asset in self.statcoms
         )
         _validate_profile_lengths(profiles)
+        switch_ids = {"tie_33", "tie_34", "tie_35", "tie_36", "tie_37", "sectionalizing_5_6"}
+        for event in self.switching.events:
+            if event.switch_id not in switch_ids:
+                raise ValueError(f"unknown switch ID: {event.switch_id}")
+            start_minute = int(self.switching.start_time[:2]) * 60 + int(self.switching.start_time[3:])
+            event_step = ((event.minute_of_day - start_minute) % 1440) / (self.timestep_hours * 60)
+            if abs(event_step - round(event_step)) > 1e-9:
+                raise ValueError("switch event time must align with timestep_hours")
 
     @property
     def time_steps(self) -> int:
@@ -93,6 +157,9 @@ def load_ieee33_config(path: str | Path) -> IEEE33Config:
     if not isinstance(payload, dict):
         raise ValueError("IEEE-33 configuration root must be a YAML mapping")
     values = dict(payload)
+    switching = dict(values.get("switching", {}))
+    switching["events"] = tuple(SwitchingEvent(**event) for event in switching.get("events", ()))
+    values["switching"] = SwitchingConfig(**switching)
     values["load_scale"] = tuple(values.get("load_scale", (1.0,)))
     values["line_ratings_ka"] = tuple(
         (line, rating) for line, rating in values.get("line_ratings_ka", ())

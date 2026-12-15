@@ -11,3 +11,10 @@ pv: []
 wind: []
 batteries: []
 statcoms: []
+switching:
+  enabled: false
+  initial_topology: base_radial
+  permitted_topology: radial
+  switching_policy: reject_invalid
+  start_time: "00:00"
+  events: []

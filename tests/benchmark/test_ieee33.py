@@ -11,6 +11,8 @@ from gridtwin.network.ieee33 import (
     PandapowerIEEE33Simulator,
     PVConfig,
     load_ieee33_config,
+    SwitchingConfig,
+    SwitchingEvent,
 )
 
 
@@ -73,3 +75,60 @@ def test_nonconvergent_power_flow_reports_profile_step(monkeypatch: pytest.Monke
     config = load_ieee33_config("examples/ieee33-network.yaml")
     with pytest.raises(PowerFlowConvergenceError, match="step 0"):
         PandapowerIEEE33Simulator().simulate(NetworkInput(), config)
+
+
+def test_ieee33_tie_switch_changes_and_restores_power_flow_topology() -> None:
+    simulator = PandapowerIEEE33Simulator()
+    base = simulator.simulate(NetworkInput(), IEEE33Config())
+    switched = simulator.simulate(
+        NetworkInput(),
+        IEEE33Config(
+            load_scale=(1.0, 1.0, 1.0), timestep_hours=5 / 60,
+            switching=SwitchingConfig(
+                enabled=True, permitted_topology="meshed", start_time="05:55",
+                events=(SwitchingEvent("06:00", "tie_33", "close"),
+                        SwitchingEvent("06:05", "tie_33", "open")),
+            ),
+        ),
+    )
+    first, closed, restored = switched.snapshots
+    assert not first.lines[32].in_service
+    assert closed.lines[32].in_service
+    assert restored.lines[32].in_service is False
+    assert closed.lines[32].active_loss_kw >= 0
+    assert closed.switch_states == (("sectionalizing_5_6", True), ("tie_33", True),
+                                    ("tie_34", False), ("tie_35", False),
+                                    ("tie_36", False), ("tie_37", False))
+    assert restored.total_active_losses_kw == pytest.approx(base.total_losses_kw)
+    assert [snapshot.switching_cost for snapshot in switched.snapshots] == [0, 0, 0]
+
+
+def test_ieee33_base_topology_has_32_closed_and_five_open_branches() -> None:
+    result = PandapowerIEEE33Simulator().simulate(NetworkInput(), IEEE33Config())
+    assert sum(line.in_service for line in result.snapshots[0].lines) == 32
+    assert result.snapshots[0].topology_valid
+    assert result.snapshots[0].switch_states[1] == ("tie_33", False)
+
+
+def test_scheduled_make_before_break_switching_sequence() -> None:
+    result = PandapowerIEEE33Simulator().simulate(
+        NetworkInput(),
+        IEEE33Config(
+            load_scale=(1.0, 1.0, 1.0), timestep_hours=5 / 60,
+            switching=SwitchingConfig(
+                enabled=True, permitted_topology="meshed", start_time="05:55",
+                operation_cost=2.5,
+                events=(SwitchingEvent("06:00", "tie_33", "close"),
+                        SwitchingEvent("06:05", "sectionalizing_5_6", "open")),
+            ),
+        ),
+    )
+    initial, make_before_break, final = result.snapshots
+    assert not initial.lines[32].in_service
+    assert make_before_break.lines[32].in_service
+    assert make_before_break.topology_valid
+    assert final.lines[4].in_service is False
+    assert final.lines[32].in_service
+    assert final.topology_valid
+    assert make_before_break.switching_cost == 2.5
+    assert final.switching_cost == 2.5

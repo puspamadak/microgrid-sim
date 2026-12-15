@@ -15,6 +15,12 @@ from gridtwin.network.base import (
     PowerFlowSnapshot,
 )
 from gridtwin.network.validation import _profile_value
+from gridtwin.network.topology import (
+    SwitchAction,
+    SwitchingController,
+    SwitchingOperationError,
+    ieee33_topology,
+)
 
 if TYPE_CHECKING:
     from gridtwin.network.ieee33 import IEEE33Config
@@ -31,6 +37,30 @@ class PandapowerIEEE33Simulator:
         network = pn.case33bw()
         for line, rating_ka in config.line_ratings_ka:
             network.line.at[line - 1, "max_i_ka"] = rating_ka
+        topology = ieee33_topology(tuple(
+            (int(row.from_bus) + 1, int(row.to_bus) + 1, float(row.r_ohm_per_km * row.length_km),
+             float(row.x_ohm_per_km * row.length_km), float(row.max_i_ka), bool(row.in_service))
+            for _, row in network.line.iterrows()
+        ))
+        switching = config.switching
+        controller = SwitchingController(
+            topology, permitted_topology=switching.permitted_topology,
+            require_connected=switching.require_connected,
+            switching_policy=switching.switching_policy, operation_cost=switching.operation_cost,
+        )
+        initial_validation = controller.validate()
+        if not initial_validation.valid:
+            raise ValueError("invalid initial network topology: " + "; ".join(initial_validation.errors))
+        event_steps: dict[int, list[SwitchAction]] = {}
+        if switching.enabled:
+            start_minutes = int(switching.start_time[:2]) * 60 + int(switching.start_time[3:])
+            for event in switching.events:
+                event_minutes = event.minute_of_day
+                delta = (event_minutes - start_minutes) % (24 * 60)
+                step_value = delta / (config.timestep_hours * 60)
+                if abs(step_value - round(step_value)) > 1e-9:
+                    raise ValueError(f"switch event {event.switch_id} does not align to a simulation step")
+                event_steps.setdefault(round(step_value), []).append(SwitchAction(event.switch_id, event.action))
         original_load_p_mw = network.load.p_mw.copy()
         original_load_q_mvar = network.load.q_mvar.copy()
         input_loads = []
@@ -65,6 +95,16 @@ class PandapowerIEEE33Simulator:
 
         snapshots = []
         for step in range(config.time_steps):
+            step_cost = 0.0
+            for action in event_steps.get(step, ()):
+                result = controller.request(action)
+                if not result.accepted:
+                    raise SwitchingOperationError(
+                        step, action, result.validation.errors, tuple(snapshots)
+                    )
+                step_cost += result.operation_cost
+            for branch_index, branch in enumerate(controller.branches):
+                network.line.at[branch_index, "in_service"] = branch.operational
             scale = _profile_value(config.load_scale, step)
             network.load.loc[original_load_p_mw.index, "p_mw"] = original_load_p_mw * scale
             network.load.loc[original_load_q_mvar.index, "q_mvar"] = original_load_q_mvar * scale
@@ -89,7 +129,7 @@ class PandapowerIEEE33Simulator:
                     init="flat",
                 )
             except LoadflowNotConverged as error:
-                raise PowerFlowConvergenceError(step, str(error)) from error
+                raise PowerFlowConvergenceError(step, str(error), tuple(snapshots)) from error
 
             buses = tuple(
                 BusResult(
@@ -146,6 +186,13 @@ class PandapowerIEEE33Simulator:
                     total_active_losses_kw=sum(line.active_loss_kw for line in lines),
                     total_reactive_losses_kvar=sum(line.reactive_loss_kvar for line in lines),
                     constraint_violations=tuple(violations),
+                    topology_valid=controller.validate().valid,
+                    topology_errors=controller.validate().errors,
+                    switch_states=tuple(
+                        (branch.switch_id, branch.switch_closed)
+                        for branch in controller.branches if branch.switch_id is not None
+                    ),
+                    switching_cost=step_cost,
                 )
             )
 

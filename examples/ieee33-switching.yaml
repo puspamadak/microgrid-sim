@@ -1,0 +1,27 @@
+# IEEE-33 make-before-break reconfiguration, using pandapower case33bw.
+environment: ieee33
+duration_hours: 0.25
+timestep_minutes: 5
+random_seed: 1729
+load_model: constant
+load_base_kw: 3715
+min_voltage_pu: 0.90
+max_voltage_pu: 1.10
+max_line_loading_pct: 100
+power_flow_algorithm: nr
+power_flow_max_iterations: 20
+power_flow_tolerance_mva: 0.00000001
+switching:
+  enabled: true
+  initial_topology: base_radial
+  permitted_topology: meshed
+  switching_policy: reject_invalid
+  start_time: "05:55"
+  operation_cost: 2.5
+  events:
+    - time: "06:00"
+      switch_id: tie_33
+      action: close
+    - time: "06:05"
+      switch_id: sectionalizing_5_6
+      action: open

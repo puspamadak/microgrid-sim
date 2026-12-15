@@ -117,6 +117,45 @@ The base reference below was reproduced with pandapower 3.5.6, the standard `cas
 
 The benchmark supplies `max_i_ka = 99999` for its lines, so its reported loading percentages are not meaningful thermal ratings. The base file preserves those values. A study may provide `line_ratings_ka` overrides in YAML; these are applied only to the fresh simulation copy, never written back to `case33bw`. The modified example intentionally assigns line 1 a 0.20 kA rating to exercise thermal-overload reporting. Voltage and thermal violations are returned in each snapshot; a nonconvergent snapshot raises `PowerFlowConvergenceError` with its step index. Battery profiles here are AC power setpoints: storage SOC is not advanced between snapshots, and no energy-balance or transient model is implied.
 
+### Dynamic topology and switching
+
+The solver-independent `Branch` records capture physical existence, electrical connection,
+switchability, normal switch state, current switch state, endpoints, impedance (ohms), and rating
+(kA). The IEEE-33 adapter maps pandapower `case33bw` branches to these records once per simulation
+and updates `in_service` before each power-flow solve. `SwitchingController.validate_candidate()`
+checks a proposed `SwitchAction` without committing it; `request()` validates and commits accepted
+actions. Connectivity, isolated buses, islands, parallel branches, and radiality are checked. Set
+`permitted_topology` to `radial`, `meshed`, or `any`; `switching_policy: reject_invalid` rejects
+invalid candidate operations, while `allow_invalid` commits them and preserves validation status
+in each result snapshot. A make-before-break transition can permit meshed topology during the
+sequence and finish radial.
+
+For `case33bw`, physical branches are `line_01` through `line_37`. Lines 1–32 are normally closed
+feeder branches. Lines 33–37 are normally open ties:
+
+| Switch ID | Branch | From bus | To bus | Normal state |
+| --- | ---: | ---: | ---: | --- |
+| `tie_33` | 33 | 21 | 8 | open |
+| `tie_34` | 34 | 9 | 15 | open |
+| `tie_35` | 35 | 12 | 22 | open |
+| `tie_36` | 36 | 18 | 33 | open |
+| `tie_37` | 37 | 25 | 29 | open |
+| `sectionalizing_5_6` | 5 | 5 | 6 | closed |
+
+Switch IDs are checked against this network catalog. Times are local simulation clock values in
+`HH:MM`; `start_time` defines the clock at step 0 and events execute before the solve at their
+matching timestep. Operation costs are recorded per operation in `power_flow.csv`. The included
+make-before-break example closes `tie_33` at 06:00 and opens `sectionalizing_5_6` at 06:05:
+
+```bash
+gridtwin validate-config examples/ieee33-switching.yaml
+gridtwin simulate --config examples/ieee33-switching.yaml
+```
+
+The pandapower model supports the closed-loop meshed interval in this example. Topology switching
+does not implement a reconfiguration optimizer, protection coordination, transient switching
+behavior, or dynamic frequency stability.
+
 ## Code-Built Custom Networks
 
 Use `CustomNetworkBuilder` to create a network without the IEEE-33 benchmark. Bus IDs are assigned starting at 1. Add lines using ohm/km, km and kA, define one external-grid voltage reference, and attach constant or time-varying loads, PV/wind generators, battery injections, and STATCOM reactive injections. Component profiles must have length one or a common time-series length. The simulator returns the same bus, line, loss, convergence and constraint-result records as the IEEE-33 simulator.

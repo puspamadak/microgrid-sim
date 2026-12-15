@@ -23,7 +23,10 @@ from gridtwin.network.ieee33 import (
     PVConfig,
     PowerFlowConvergenceError,
     WindConfig,
+    SwitchingConfig,
+    SwitchingEvent,
 )
+from gridtwin.network.topology import SwitchingOperationError
 from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
 from gridtwin.core.types import MicrogridInput, SimulationResult
 from gridtwin.simulation.profiles import synthetic_profiles
@@ -136,60 +139,60 @@ def _power_flow(
     simulator = PandapowerIEEE33Simulator()
     base_load = config.load_base_kw or 3715.0
     timestep_hours = config.timestep_minutes / 60
-    for step in range(config.time_steps):
-        step_config = IEEE33Config(
-            min_voltage_pu=config.min_voltage_pu,
-            max_voltage_pu=config.max_voltage_pu,
-            max_line_loading_pct=config.max_line_loading_pct,
-            load_scale=(profiles["load_kw"][step] / base_load,),
-            pv=(
-                (PVConfig(config.pv.bus, (simulation.pv_generation_kw[step],)),)
-                if config.pv
-                else ()
-            ),
-            wind=(
-                (WindConfig(config.wind.bus, (simulation.wind_generation_kw[step],)),)
-                if config.wind
-                else ()
-            ),
-            batteries=(
-                (
-                    BatteryConfig(
-                        config.battery.bus,
-                        (simulation.battery_power_kw[step],),
-                        config.battery.capacity_kwh,
-                        config.battery.initial_soc,
-                    ),
-                )
-                if config.battery
-                else ()
-            ),
-            timestep_hours=timestep_hours,
-            algorithm=config.power_flow_algorithm,
-            max_iterations=config.power_flow_max_iterations,
-            tolerance_mva=config.power_flow_tolerance_mva,
-        )
-        time_hours = step * timestep_hours
-        try:
-            result = simulator.simulate(NetworkInput(), step_config)
-        except PowerFlowConvergenceError as error:
-            flow_rows.append(
-                {
-                    "step": step,
-                    "time_hours": time_hours,
-                    "converged": False,
-                    "constraint_feasible": "unknown",
-                    "active_losses_kw": None,
-                    "reactive_losses_kvar": None,
-                    "maximum_line_loading_percent": None,
-                    "constraint_violations": "[]",
-                    "failure_reason": str(error),
-                }
+    switching = SwitchingConfig(
+        enabled=config.switching.enabled,
+        initial_topology=config.switching.initial_topology,
+        permitted_topology=config.switching.permitted_topology,
+        require_connected=config.switching.require_connected,
+        switching_policy=config.switching.switching_policy,
+        operation_cost=config.switching.operation_cost,
+        start_time=config.switching.start_time,
+        events=tuple(SwitchingEvent(**event.model_dump()) for event in config.switching.events),
+    )
+    step_config = IEEE33Config(
+        min_voltage_pu=config.min_voltage_pu,
+        max_voltage_pu=config.max_voltage_pu,
+        max_line_loading_pct=config.max_line_loading_pct,
+        load_scale=tuple(value / base_load for value in profiles["load_kw"]),
+        pv=(
+            (PVConfig(config.pv.bus, tuple(simulation.pv_generation_kw)),)
+            if config.pv
+            else ()
+        ),
+        wind=(
+            (WindConfig(config.wind.bus, tuple(simulation.wind_generation_kw)),)
+            if config.wind
+            else ()
+        ),
+        batteries=(
+            (
+                BatteryConfig(
+                    config.battery.bus,
+                    tuple(simulation.battery_power_kw),
+                    config.battery.capacity_kwh,
+                    config.battery.initial_soc,
+                ),
             )
-            log_lines.append(f"step={step} power_flow=failed reason={error}")
-            continue
+            if config.battery
+            else ()
+        ),
+        timestep_hours=timestep_hours,
+        algorithm=config.power_flow_algorithm,
+        max_iterations=config.power_flow_max_iterations,
+        tolerance_mva=config.power_flow_tolerance_mva,
+        switching=switching,
+    )
+    failure: PowerFlowConvergenceError | SwitchingOperationError | None = None
+    try:
+        network_result = simulator.simulate(NetworkInput(), step_config)
+    except (PowerFlowConvergenceError, SwitchingOperationError) as error:
+        failure = error
+        snapshots = error.snapshots
+    else:
+        snapshots = network_result.snapshots
 
-        snapshot = replace(result.snapshots[0], step=step)
+    for step, snapshot in enumerate(snapshots):
+        time_hours = step * timestep_hours
         violations = [
             {
                 "kind": item.kind,
@@ -213,6 +216,10 @@ def _power_flow(
                     default=None,
                 ),
                 "constraint_violations": json.dumps(violations, sort_keys=True),
+                "topology_valid": snapshot.topology_valid,
+                "topology_errors": json.dumps(snapshot.topology_errors),
+                "switch_states": json.dumps(dict(snapshot.switch_states), sort_keys=True),
+                "switching_cost": snapshot.switching_cost,
                 "failure_reason": "",
             }
         )
@@ -243,6 +250,27 @@ def _power_flow(
         log_lines.append(
             f"step={step} power_flow=converged constraints_feasible={snapshot.feasible}"
         )
+    if failure is not None:
+        step = failure.step
+        flow_rows.append(
+            {
+                "step": step,
+                "time_hours": step * timestep_hours,
+                "converged": False,
+                "constraint_feasible": "unknown",
+                "active_losses_kw": None,
+                "reactive_losses_kvar": None,
+                "maximum_line_loading_percent": None,
+                "constraint_violations": "[]",
+                "topology_valid": False if isinstance(failure, SwitchingOperationError) else None,
+                "topology_errors": json.dumps(failure.errors) if isinstance(failure, SwitchingOperationError) else "[]",
+                "switch_states": "{}",
+                "switching_cost": 0.0,
+                "failure_reason": str(failure),
+            }
+        )
+        flow_rows.sort(key=lambda row: row["step"])
+        log_lines.append(f"step={step} power_flow=failed reason={failure}")
     return flow_rows, bus_rows, line_rows, log_lines
 
 
@@ -339,7 +367,8 @@ def run_simulation(
     )
     flow_fields = (
         "step", "time_hours", "converged", "constraint_feasible", "active_losses_kw",
-        "reactive_losses_kvar", "maximum_line_loading_percent", "constraint_violations", "failure_reason",
+        "reactive_losses_kvar", "maximum_line_loading_percent", "constraint_violations",
+        "topology_valid", "topology_errors", "switch_states", "switching_cost", "failure_reason",
     )
     _write_csv(run_directory / "power_flow.csv", flow_rows, flow_fields)
     _write_csv(

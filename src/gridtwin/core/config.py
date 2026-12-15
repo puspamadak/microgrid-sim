@@ -84,6 +84,42 @@ class BatteryRunConfig(BaseModel):
         )
 
 
+class SwitchingEventConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    time: str
+    switch_id: str
+    action: Literal["open", "close"]
+
+
+class SwitchingRunConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    enabled: bool = False
+    initial_topology: Literal["base_radial"] = "base_radial"
+    permitted_topology: Literal["radial", "meshed", "any"] = "radial"
+    require_connected: bool = True
+    switching_policy: Literal["reject_invalid", "allow_invalid"] = "reject_invalid"
+    operation_cost: float = Field(default=0.0, ge=0)
+    start_time: str = "00:00"
+    events: tuple[SwitchingEventConfig, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_switch_times(self) -> "SwitchingRunConfig":
+        for value in (self.start_time, *(event.time for event in self.events)):
+            if re.fullmatch(r"\d{2}:\d{2}", value) is None:
+                raise ValueError("switching times must use HH:MM")
+            try:
+                hour, minute = (int(part) for part in value.split(":"))
+            except (ValueError, AttributeError) as error:
+                raise ValueError("switching times must use HH:MM") from error
+            if len(value.split(":")) != 2 or not 0 <= hour <= 23 or not 0 <= minute <= 59:
+                raise ValueError("switching times must use valid 24-hour HH:MM values")
+        switch_ids = {"tie_33", "tie_34", "tie_35", "tie_36", "tie_37", "sectionalizing_5_6"}
+        unknown = sorted({event.switch_id for event in self.events} - switch_ids)
+        if unknown:
+            raise ValueError(f"unknown switch ID(s): {', '.join(unknown)}")
+        if self.events and not self.enabled:
+            raise ValueError("switching events require switching.enabled: true")
+        return self
 class SimulationConfig(BaseModel):
     """Validated, serializable settings for one reproducible simulation run."""
 
@@ -109,6 +145,7 @@ class SimulationConfig(BaseModel):
     min_voltage_pu: float = Field(default=0.95, gt=0)
     max_voltage_pu: float = Field(default=1.05, gt=0)
     max_line_loading_pct: float = Field(default=100.0, gt=0)
+    switching: SwitchingRunConfig = Field(default_factory=SwitchingRunConfig)
     power_flow_algorithm: str = "nr"
     power_flow_max_iterations: int = Field(default=20, gt=0)
     power_flow_tolerance_mva: float = Field(default=1e-8, gt=0)
@@ -121,6 +158,8 @@ class SimulationConfig(BaseModel):
             raise ValueError("duration_hours must be an integer number of time steps")
         if self.min_voltage_pu >= self.max_voltage_pu:
             raise ValueError("voltage limits must satisfy 0 < min_voltage_pu < max_voltage_pu")
+        if self.environment != "ieee33" and self.switching.enabled:
+            raise ValueError("network switching is supported only for the ieee33 environment")
         if not self.power_flow_algorithm.strip():
             raise ValueError("power_flow_algorithm must not be empty")
         if not self.output_directory.strip():
