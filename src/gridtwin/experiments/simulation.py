@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.metadata import version
@@ -14,11 +15,15 @@ from typing import Any
 from uuid import uuid4
 
 from gridtwin import __version__
-from gridtwin.core.config import SimulationConfig
+from gridtwin.core.config import FaultEventConfig, SimulationConfig, SwitchingEventConfig
 from gridtwin.components.solar import SolarPVSpec
 from gridtwin.components.wind import WindSourceSpec
 from gridtwin.ems.rule_based_controller import RuleBasedEMS, RuleBasedEMSConfig
 from gridtwin.ems.optimization_controller import OptimizationEMSController
+from gridtwin.optimization.reconfiguration import (
+    NetworkReconfigurationOptimizer,
+    SwitchPlanEvaluation,
+)
 from gridtwin.network.ieee33 import (
     BatteryConfig,
     IEEE33Config,
@@ -32,12 +37,14 @@ from gridtwin.network.ieee33 import (
     SwitchingEvent,
 )
 from gridtwin.network.base import NetworkLoadProfile
-from gridtwin.network.topology import SwitchingOperationError
+from gridtwin.network.topology import SwitchAction, SwitchingOperationError
 from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
 from gridtwin.core.types import MicrogridInput, SimulationResult
 from gridtwin.simulation.profiles import synthetic_profiles
 from gridtwin.reporting.report import RESULT_SCHEMA_VERSION, build_simulation_summary
 from gridtwin.core.operating import FaultEvent, GridModeEvent, OperatingModeError
+
+logger = logging.getLogger(__name__)
 
 
 def _time_to_step(time: str, start_time: str, timestep_minutes: int) -> int:
@@ -283,6 +290,308 @@ def map_dispatch_to_ieee33(
         map_dispatch_to_network_input(config, profiles, simulation),
         network_config,
     )
+
+
+def _ac_constraint_evaluator(
+    config: SimulationConfig,
+    profiles: dict[str, tuple[float, ...]],
+) -> Any:
+    """Build a pure per-candidate AC feasibility check for online IEEE-33 EMS."""
+    from gridtwin.ems.coordinated_dispatch import CoordinatedDispatchRequest
+    from gridtwin.network.ieee33 import PandapowerIEEE33Simulator
+
+    simulator = PandapowerIEEE33Simulator()
+    timestep_hours = config.timestep_minutes / 60
+
+    def evaluate(
+        step: int,
+        request: CoordinatedDispatchRequest,
+        battery_soc: float | None,
+    ) -> tuple[float, ...]:
+        # Candidate evaluation is a one-snapshot AC solve. Scheduled switching
+        # and persistent faults through this step are replayed into that snapshot.
+        grid_available = config.grid.available_at_start
+        mode_events = _grid_mode_events(config)
+        fault_events = _fault_events(config)
+        for event_step in range(step + 1):
+            if any(
+                fault.step == event_step
+                and (
+                    fault.kind == "grid_outage"
+                    or (fault.kind == "bus_outage" and fault.target_id == "1")
+                )
+                for fault in fault_events
+            ):
+                grid_available = False
+            for event in mode_events:
+                if event.step == event_step:
+                    grid_available = event.action == "reconnect"
+
+        switch_events = tuple(
+            SwitchingEvent(time="00:00", switch_id=event.switch_id, action=event.action)
+            for event in config.switching.events
+            if _time_to_step(event.time, config.switching.start_time, config.timestep_minutes) <= step
+        )
+        faults = tuple(
+            FaultEventConfig(time="00:00", kind=event.kind, target_id=event.target_id)
+            for event in config.grid.faults
+            if _time_to_step(event.time, config.grid.start_time, config.timestep_minutes) <= step
+        )
+        trial_config = config.model_copy(update={
+            "duration_hours": timestep_hours,
+            "grid_import_limit_kw": request.grid_import_limit_kw,
+            "grid_export_limit_kw": request.grid_export_limit_kw,
+            "switching": config.switching.model_copy(update={
+                "start_time": "00:00", "events": switch_events,
+            }),
+            "grid": config.grid.model_copy(update={
+                "available_at_start": grid_available,
+                "start_time": "00:00", "events": (), "faults": faults,
+            }),
+        })
+        active_loads = tuple(
+            replace(
+                load,
+                demand_active_kw=load.demand_active_kw * load.served_fraction,
+                demand_reactive_kvar=load.demand_reactive_kvar * load.served_fraction,
+                served_fraction=1.0,
+            )
+            for load in request.loads
+        )
+        total_load = sum(load.demand_active_kw for load in active_loads)
+        if not active_loads:
+            total_load = profiles["load_kw"][step]
+        one_profiles = {
+            "load_kw": (total_load,),
+            "load_profiles_kw": tuple((load.demand_active_kw,) for load in active_loads),
+            "pv_kw": (request.pv_active_kw,),
+            "wind_kw": (request.wind_active_kw,),
+        }
+        load_served = tuple((1.0,) for _ in active_loads)
+        simulated = SimulationResult(
+            grid_import_kw=(request.grid_import_kw,),
+            grid_export_kw=(request.grid_export_kw,),
+            unserved_load_kw=(0.0,),
+            load_kw=(total_load,),
+            served_load_kw=(total_load,),
+            pv_generation_kw=(request.pv_active_kw,),
+            wind_generation_kw=(request.wind_active_kw,),
+            battery_power_kw=(request.battery_active_kw,),
+            battery_soc=(battery_soc if battery_soc is not None else (
+                config.battery.initial_soc if config.battery else 0.5
+            ),),
+            pv_reactive_kvar=(request.pv_reactive_kvar,),
+            wind_reactive_kvar=(request.wind_reactive_kvar,),
+            battery_reactive_kvar=(request.battery_reactive_kvar,),
+            statcom_reactive_kvar=tuple(
+                (request.statcom_reactive_kvar / max(1, len(config.statcoms)),)
+                for _ in config.statcoms
+            ),
+            load_served_fraction=load_served,
+            load_shedding_kw=tuple((0.0,) for _ in active_loads),
+            grid_available=(grid_available,),
+        )
+        network_input, network_config = map_dispatch_to_ieee33(
+            trial_config, one_profiles, simulated
+        )
+        power_flow_failed = False
+        try:
+            result = simulator.simulate(network_input, network_config)
+            snapshot = result.snapshots[0]
+        except (PowerFlowConvergenceError, SwitchingOperationError, OperatingModeError) as error:
+            power_flow_failed = True
+            logger.warning(
+                "AC candidate evaluation failed at simulation step %d: %s", step, error
+            )
+            snapshots = getattr(error, "snapshots", ())
+            snapshot = snapshots[0] if snapshots else None
+            if snapshot is None:
+                return (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        if snapshot is None:
+            return (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        undervoltage = max(
+            (config.min_voltage_pu - bus.voltage_pu for bus in snapshot.buses if bus.in_service),
+            default=0.0,
+        )
+        overvoltage = max(
+            (bus.voltage_pu - config.max_voltage_pu for bus in snapshot.buses if bus.in_service),
+            default=0.0,
+        )
+        thermal = max(
+            ((line.loading_percent or 0.0) - config.max_line_loading_pct)
+            / config.max_line_loading_pct
+            for line in snapshot.lines if line.in_service
+        ) if snapshot.lines else 0.0
+        grid = max(
+            (item.excess / max(1.0, item.limit) for item in snapshot.constraint_violations
+             if item.kind.startswith("grid_")),
+            default=0.0,
+        )
+        return (
+            1.0 if power_flow_failed else 0.0,
+            0.0 if snapshot.topology_valid else 1.0,
+            max(0.0, undervoltage),
+            max(0.0, overvoltage),
+            max(0.0, thermal),
+            max(0.0, grid),
+        )
+
+    return evaluate
+
+
+def _optimize_switching_schedule(
+    config: SimulationConfig,
+    profiles: dict[str, tuple[float, ...]],
+    simulation: SimulationResult,
+) -> tuple[SimulationConfig, dict[int, tuple[str, ...]], list[str]]:
+    """Greedily select switch plans by AC feasibility, losses and voltage deviation.
+
+    Each trial is validated by the solver-independent topology controller and
+    evaluated with the same IEEE-33 AC solver and physical dispatch as the run.
+    The committed plan is replayed before considering the next interval.
+    """
+    if not config.switching.optimize_network:
+        return config, {}, []
+    simulator = PandapowerIEEE33Simulator()
+    selected_events = list(config.switching.events)
+    selected_actions: dict[int, tuple[str, ...]] = {}
+    trace: list[str] = []
+    switch_ids = config.switching.candidate_switch_ids
+    normal_states = {
+        switch_id: switch_id == "sectionalizing_5_6"
+        for switch_id in switch_ids
+    }
+
+    def event_step(event: SwitchingEventConfig) -> int:
+        return _time_to_step(event.time, config.switching.start_time, config.timestep_minutes)
+
+    def score(events: list[SwitchingEventConfig], step: int) -> tuple[tuple[float, ...], str | None]:
+        trial = config.model_copy(update={
+            "switching": config.switching.model_copy(update={"events": tuple(events)}),
+        })
+        network_input, network_config = map_dispatch_to_ieee33(trial, profiles, simulation)
+        try:
+            result = simulator.simulate(network_input, network_config)
+        except (PowerFlowConvergenceError, SwitchingOperationError, OperatingModeError) as error:
+            snapshots = getattr(error, "snapshots", ())
+            if len(snapshots) <= step:
+                return (1.0, 1.0e9, 1.0e9), str(error)
+            snapshot = snapshots[step]
+        else:
+            if len(result.snapshots) <= step:
+                return (1.0, 1.0e9, 1.0e9), "AC solver returned no candidate snapshot"
+            snapshot = result.snapshots[step]
+        severity = sum(
+            item.excess / max(1.0, item.limit)
+            for item in snapshot.constraint_violations
+        )
+        if not snapshot.topology_valid:
+            severity += 1.0e6
+        voltage_deviation = sum(
+            abs(bus.voltage_pu - 1.0) for bus in snapshot.buses if bus.in_service
+        ) / max(1, sum(bus.in_service for bus in snapshot.buses))
+        operation_cost = snapshot.switching_cost
+        objective = (
+            snapshot.total_active_losses_kw
+            + 1000.0 * voltage_deviation
+            + operation_cost
+        )
+        feasible = snapshot.feasible and snapshot.topology_valid
+        return (0.0 if feasible else 1.0, severity, objective), None
+
+    for step in range(config.time_steps):
+        states = dict(normal_states)
+        for event in sorted(selected_events, key=event_step):
+            if event_step(event) <= step and event.switch_id in states:
+                states[event.switch_id] = event.action == "close"
+        event_minute = (
+            int(config.switching.start_time[:2]) * 60
+            + int(config.switching.start_time[3:])
+            + step * config.timestep_minutes
+        ) % 1440
+        time_text = f"{event_minute // 60:02d}:{event_minute % 60:02d}"
+        baseline_score, baseline_error = score(selected_events, step)
+        failures: list[str] = [baseline_error] if baseline_error else []
+
+        plans: list[tuple[SwitchAction, ...]] = []
+        for switch_id in switch_ids:
+            plans.append((SwitchAction(
+                switch_id, "open" if states[switch_id] else "close"
+            ),))
+        ties = [item for item in switch_ids if item.startswith("tie_")]
+        sectionalizers = [item for item in switch_ids if not item.startswith("tie_")]
+        for tie_id in ties:
+            for sectionalizer_id in sectionalizers:
+                if not states[tie_id] and states[sectionalizer_id]:
+                    plans.append((
+                        SwitchAction(tie_id, "close"),
+                        SwitchAction(sectionalizer_id, "open"),
+                    ))
+                elif states[tie_id] and not states[sectionalizer_id]:
+                    plans.append((
+                        SwitchAction(sectionalizer_id, "close"),
+                        SwitchAction(tie_id, "open"),
+                    ))
+
+        def evaluate_plan(plan: tuple[SwitchAction, ...]) -> SwitchPlanEvaluation:
+            candidate_events = [
+                *selected_events,
+                *(
+                    SwitchingEventConfig(time=time_text, switch_id=action.switch_id, action=action.action)
+                    for action in plan
+                ),
+            ]
+            candidate_score, error = score(candidate_events, step)
+            if error:
+                failures.append(error)
+            elif candidate_score[0] > 0:
+                failures.append(
+                    f"{','.join(f'{action.switch_id}:{action.action}' for action in plan)} "
+                    f"infeasible violation={candidate_score[1]:.8g}"
+                )
+            return SwitchPlanEvaluation(
+                plan,
+                feasible=candidate_score[0] == 0.0,
+                constraint_violation=candidate_score[1],
+                objective=candidate_score[2],
+                failure_reason=error,
+            )
+
+        baseline_evaluation = SwitchPlanEvaluation(
+            (),
+            feasible=baseline_score[0] == 0.0,
+            constraint_violation=baseline_score[1],
+            objective=baseline_score[2],
+            failure_reason=baseline_error,
+        )
+        optimization_result = NetworkReconfigurationOptimizer().optimize(
+            plans, baseline=baseline_evaluation, evaluator=evaluate_plan
+        )
+        chosen_plan = optimization_result.selected.actions
+        if chosen_plan:
+            selected_events.extend(
+                SwitchingEventConfig(time=time_text, switch_id=action.switch_id, action=action.action)
+                for action in chosen_plan
+            )
+            action_text = tuple(f"{item.switch_id}:{item.action}" for item in chosen_plan)
+            selected_actions[step] = action_text
+            trace.append(
+                f"network_switch_optimizer step={step} selected={','.join(action_text)} "
+                f"violation={optimization_result.selected.constraint_violation:.8g} "
+                f"objective={optimization_result.selected.objective:.8g} "
+                f"rejected_candidates={len(failures)}"
+            )
+        else:
+            trace.append(
+                f"network_switch_optimizer step={step} selected=none "
+                f"evaluated_candidates={len(plans)} rejected_candidates={len(failures)} "
+                f"reasons={' | '.join(dict.fromkeys(failures))[:500]}"
+            )
+
+    optimized = config.model_copy(update={
+        "switching": config.switching.model_copy(update={"events": tuple(selected_events)}),
+    })
+    return optimized, selected_actions, trace
 
 
 def _served_load_scale(
@@ -541,6 +850,10 @@ def _power_flow(
     if config.environment != "ieee33":
         return flow_rows, bus_rows, line_rows, log_lines, simulation
 
+    config, optimized_switch_actions, switch_optimizer_trace = _optimize_switching_schedule(
+        config, profiles, simulation
+    )
+    log_lines.extend(switch_optimizer_trace)
     simulator = PandapowerIEEE33Simulator()
     base_load = config.load_base_kw or 3715.0
     timestep_hours = config.timestep_minutes / 60
@@ -627,6 +940,9 @@ def _power_flow(
                 "island_count": snapshot.topology_island_count,
                 "radial": snapshot.topology_radial,
                 "switch_states": json.dumps(dict(snapshot.switch_states), sort_keys=True),
+                "switch_optimizer_actions": json.dumps(
+                    optimized_switch_actions.get(step, ())
+                ),
                 "switching_cost": snapshot.switching_cost,
                 "coordinated_load_scale": coordinated_load_scale[step]
                 if step < len(coordinated_load_scale) else None,
@@ -832,6 +1148,11 @@ def run_simulation(
         max_grid_import_ramp_kw_per_hour=config.grid.max_import_ramp_kw_per_hour,
         max_grid_export_ramp_kw_per_hour=config.grid.max_export_ramp_kw_per_hour,
         reconnection_limits=config.grid.reconnection_limits(),
+        network_candidate_evaluator=(
+            _ac_constraint_evaluator(config, profiles)
+            if config.optimization_ac_network_constraints
+            else None
+        ),
     )
     try:
         controller = (
@@ -977,6 +1298,13 @@ def run_simulation(
                 } if simulation.load_shedding_kw else {},
                 sort_keys=True,
             ),
+            "load_availability": json.dumps(
+                {
+                    load.id: profiles["load_availability_profiles"][index][step]
+                    for index, load in enumerate(config.loads)
+                } if profiles.get("load_availability_profiles") else {},
+                sort_keys=True,
+            ),
             "demand_response": json.dumps(
                 [
                     {
@@ -1032,7 +1360,7 @@ def run_simulation(
             "operating_constraint_violations",
             "reconnection_check",
             "pv_curtailed_kw", "wind_curtailed_kw", "renewable_curtailment_kw",
-            "unserved_load_kw", "load_shedding_kw", "demand_response", "load_served_fraction",
+            "unserved_load_kw", "load_shedding_kw", "load_availability", "demand_response", "load_served_fraction",
             "power_balance_error_kw", "pv_reactive_kvar", "wind_reactive_kvar",
             "battery_reactive_kvar", "statcom_reactive_kvar",
             "ems_rules_applied",
@@ -1043,7 +1371,7 @@ def run_simulation(
         "reactive_losses_kvar", "grid_active_exchange_kw", "grid_reactive_exchange_kvar",
         "requested_grid_import_kw", "requested_grid_export_kw",
         "maximum_line_loading_percent", "constraint_violations",
-        "topology_valid", "topology_errors", "switch_states", "switching_cost",
+        "topology_valid", "topology_errors", "switch_states", "switch_optimizer_actions", "switching_cost",
         "connected_buses", "isolated_buses", "island_count", "radial",
         "reactive_dispatch", "coordinated_load_scale", "failure_reason",
     )

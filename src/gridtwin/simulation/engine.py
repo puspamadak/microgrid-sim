@@ -316,6 +316,10 @@ class TimeSeriesMicrogridSimulator:
                     previous_dispatch=previous_controller_dispatch,
                     dispatch_history=tuple(controller_history),
                     statcoms=inputs.statcoms,
+                    network_constraint_evaluator=(
+                        lambda candidate, current_step=step, current_soc=controller_battery_soc:
+                        inputs.network_candidate_evaluator(current_step, candidate, current_soc)
+                    ) if inputs.network_candidate_evaluator is not None else None,
                 )
                 decision = self.ems_controller.dispatch(context)
                 controller_dispatch = decision.dispatch

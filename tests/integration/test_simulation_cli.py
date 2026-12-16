@@ -96,6 +96,70 @@ def test_import_emissions_and_carbon_price_are_reported_and_used(tmp_path: Path)
     assert summary["total_operating_cost"] == pytest.approx(202.0)
 
 
+def test_optimizer_evaluates_dispatch_candidates_with_ieee33_ac_constraints(tmp_path: Path) -> None:
+    config = SimulationConfig(
+        environment="ieee33",
+        duration_hours=1,
+        timestep_minutes=60,
+        random_seed=4,
+        load_base_kw=100,
+        load_model="constant",
+        output_directory=str(tmp_path),
+        ems="optimization",
+        optimization_algorithm="pso",
+        optimization_population_size=4,
+        optimization_iterations=1,
+        optimization_horizon_steps=1,
+        optimization_ac_network_constraints=True,
+        battery={
+            "bus": 18,
+            "capacity_kwh": 100,
+            "max_charge_power_kw": 50,
+            "max_discharge_power_kw": 50,
+            "charge_efficiency": 0.95,
+            "discharge_efficiency": 0.95,
+            "min_soc": 0.1,
+            "max_soc": 0.9,
+            "initial_soc": 0.5,
+        },
+        min_voltage_pu=0.5,
+        max_voltage_pu=1.5,
+    )
+
+    run_directory = run_simulation(config)
+    records = json.loads((run_directory / "optimization.json").read_text())
+
+    names = records[0]["constraint_names"]
+    assert "ac_power_flow_convergence" in names
+    assert "ac_thermal_overload_fraction" in names
+    assert len(records[0]["constraint_values"]) == len(names)
+
+
+def test_ac_reconfiguration_optimizer_selects_and_reports_switch_actions(tmp_path: Path) -> None:
+    config = SimulationConfig(
+        environment="ieee33",
+        duration_hours=1,
+        timestep_minutes=60,
+        random_seed=5,
+        output_directory=str(tmp_path),
+        min_voltage_pu=0.8,
+        max_voltage_pu=1.05,
+        switching={
+            "enabled": True,
+            "permitted_topology": "meshed",
+            "optimize_network": True,
+            "candidate_switch_ids": ["tie_33", "tie_34", "tie_35", "tie_36", "tie_37"],
+        },
+    )
+
+    run_directory = run_simulation(config)
+    rows = _read_rows(run_directory / "power_flow.csv")
+
+    assert rows
+    assert "switch_optimizer_actions" in rows[0]
+    assert any(json.loads(row["switch_optimizer_actions"]) for row in rows)
+
+
 def test_rule_based_simulation_respects_soc_and_interval_energy_balance() -> None:
     battery = BatterySpec(
         capacity_kwh=10,

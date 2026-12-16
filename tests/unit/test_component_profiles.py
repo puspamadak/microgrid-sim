@@ -2,6 +2,7 @@ from gridtwin.components.load import HouseholdLoadSpec, household_load_profile
 from gridtwin.components.solar import SolarPVSpec, solar_generation_profile
 from gridtwin.components.wind import WindSourceSpec, wind_generation_profile
 from gridtwin.core.config import DERConfig, SimulationConfig
+import pytest
 from gridtwin.simulation.profiles import synthetic_profiles
 
 
@@ -117,3 +118,58 @@ def test_priority_load_config_generates_constant_per_load_profiles() -> None:
 
     assert profiles["load_profiles_kw"] == ((150.0, 150.0), (300.0, 300.0))
     assert profiles["load_kw"] == (450.0, 450.0)
+
+
+def test_custom_per_interval_load_pv_and_wind_profiles_are_used() -> None:
+    config = SimulationConfig(
+        environment="standalone",
+        duration_hours=3,
+        timestep_minutes=60,
+        random_seed=2,
+        loads=(
+            {
+                "id": "flexible",
+                "bus": 2,
+                "active_power_kw": 20,
+                "active_power_profile_kw": [10, 20, 15],
+            },
+        ),
+        pv=DERConfig(bus=18, capacity_kw=50, generation_profile_kw=(0, 25, 50)),
+        wind=DERConfig(bus=25, capacity_kw=30, generation_profile_kw=(5, 10, 20)),
+    )
+
+    profiles = synthetic_profiles(config)
+
+    assert profiles["load_profiles_kw"] == ((10.0, 20.0, 15.0),)
+    assert profiles["load_kw"] == (10.0, 20.0, 15.0)
+    assert profiles["pv_kw"] == (0.0, 25.0, 50.0)
+    assert profiles["wind_kw"] == (5.0, 10.0, 20.0)
+
+
+def test_custom_profiles_reject_wrong_lengths_and_nameplate_excess() -> None:
+    with pytest.raises(ValueError, match="match the simulation time steps"):
+        SimulationConfig(
+            environment="standalone", duration_hours=2, timestep_minutes=60,
+            random_seed=1, pv={"bus": 1, "capacity_kw": 10, "generation_profile_kw": [1, 2, 3]},
+        )
+    with pytest.raises(ValueError, match=r"within \[0, capacity_kw\]"):
+        DERConfig(bus=1, capacity_kw=10, generation_profile_kw=(11,))
+
+
+def test_custom_load_availability_profile_switches_load_by_interval() -> None:
+    config = SimulationConfig(
+        environment="ieee33", duration_hours=3, timestep_minutes=60, random_seed=8,
+        loads=(
+            {
+                "id": "dispatchable_load",
+                "bus": 18,
+                "active_power_kw": 50,
+                "availability_profile": [True, False, True],
+            },
+        ),
+    )
+
+    profiles = synthetic_profiles(config)
+
+    assert profiles["load_profiles_kw"] == ((50.0, 0.0, 50.0),)
+    assert profiles["load_availability_profiles"] == ((True, False, True),)

@@ -29,16 +29,16 @@ The `src/gridtwin/` package separates shared contracts and records (`core/`), co
 | Power quality and power flow | AC bus voltage, angles, active/reactive balance, branch flow, losses and thermal/voltage checks | AC results are steady-state snapshots; they do not establish dynamic stability. |
 | Battery operation | SOC, power/ramp limits, efficiency, self-discharge, throughput and linear degradation proxy | No electrochemical aging, temperature or lifetime model. |
 | Voltage/reactive control | Bounded inverter dispatch, STATCOM control and AC validation | Control dynamics are outside quasi-static simulation. |
-| Switching, faults and operating modes | Scheduled switching, fault availability changes, isolation/restoration checks, grid islanding and reconnection events | No protection coordination or optimizer-driven network reconfiguration. |
+| Switching, faults and operating modes | Scheduled switching, AC-scored optimizer-driven reconfiguration, fault availability changes, isolation/restoration checks, grid islanding and reconnection events | No protection coordination or transient switching analysis. |
 | Frequency response | Separate reduced-order dynamic frequency simulator with response limits and metrics | Aggregate model only; no network transient stability or electromagnetic transient analysis. |
 | EMS comparison | Repeated matched-scenario runs, seeds, feasibility, runtime and network/energy metrics | Conclusions depend on selected scenarios and model assumptions. |
 | Emissions and carbon cost | Configurable utility import emissions factor and carbon price, included in EMS marginal import cost and reports | Conventional generation emissions are unavailable until that component is modeled; exports receive no inferred emissions credit. |
 
 Emissions use `grid.import_emissions_kg_per_kwh` (configured average kg CO2e/kWh)
 and `grid.carbon_price_per_kg` (currency/kg CO2e). Neither value is inferred from
-external data. Optimization currently dispatches PV, wind, battery, utility exchange,
-load service and reactive devices; it does not optimize switching or dispatch a
-conventional generator.
+external data. Optimization dispatches PV, wind, battery, utility exchange, load
+service and reactive devices, and can optionally optimize network switching against
+AC feasibility; it does not dispatch a conventional generator.
 
 ## Model conventions
 
@@ -97,6 +97,14 @@ wind:
 ```
 
 All profile values are synthetic and deterministic for a run seed/configuration; they are not treated as measured weather or survey data.
+
+PV and wind can also use explicit per-interval `generation_profile_kw` arrays in simulation
+YAML. Each value must be nonnegative and no greater than the source nameplate. Named loads
+accept `active_power_profile_kw`, which overrides the constant `active_power_kw` for each
+interval, and `availability_profile`, which schedules a load in or out of service. Availability
+is applied before EMS dispatch; AC results and `timeseries.csv` reflect the switched load state.
+The load's reactive power factor and priority remain configured when it is available. One-value
+profiles repeat for the full run; otherwise their length must equal the time-step count.
 
 ## Prioritized Loads and Demand Response
 
@@ -244,9 +252,10 @@ gridtwin validate-config examples/ieee33-switching.yaml
 gridtwin simulate --config examples/ieee33-switching.yaml
 ```
 
-The pandapower model supports the closed-loop meshed interval in this example. Topology switching
-does not implement a reconfiguration optimizer, protection coordination, transient switching
-behavior, or dynamic frequency stability.
+The pandapower model supports the closed-loop meshed interval in this example. Optional
+optimizer-driven reconfiguration is configured with `switching.optimize_network: true` (see
+the capability section above). Topology switching does not implement protection coordination,
+transient switching behavior, or dynamic frequency stability.
 
 ## Code-Built Custom Networks
 
@@ -426,6 +435,31 @@ interruptible demand by lowest priority, and curtails renewable surplus. Any res
 is retained in the EMS trace and optimization record. The physical dispatch pipeline and AC
 power-flow validation still run after each setpoint.
 
+For online IEEE-33 candidate checks, set `optimization_ac_network_constraints: true`. Every
+optimizer candidate is passed through a one-snapshot AC solve for its executed first-step
+dispatch. Convergence, topology, voltage, branch thermal loading, and grid exchange limits
+enter the common candidate feasibility ranking, and their values are retained in
+`optimization.json`. Candidate power-flow failures count as infeasible and are logged. The
+future persistence horizon still uses dispatch-model balance and equipment constraints; only
+the first action is checked by AC power flow, matching receding-horizon execution. AC checks add
+solver work proportional to candidate evaluations.
+
+Network reconfiguration can be enabled with `switching.optimize_network: true`. It evaluates
+single-switch actions and make-before-break tie/sectionalizer pairs against AC feasibility,
+losses, and voltage deviation at each interval, then commits only the best improving feasible
+plan. For radial topology, set `switching.switching_policy: allow_invalid` to permit the
+temporary meshed state during the make-before-break sequence; the final topology must still
+pass configured radiality and connectivity checks. Candidate switch IDs default to all
+IEEE-33 switches and can be narrowed with `switching.candidate_switch_ids`.
+
+Runnable examples are `examples/ieee33-ac-aware-optimization.yaml` and
+`examples/ieee33-switch-optimization.yaml`:
+
+```bash
+gridtwin simulate --config examples/ieee33-ac-aware-optimization.yaml
+gridtwin simulate --config examples/ieee33-switch-optimization.yaml
+```
+
 PSO, GA, GWO, FA, experimental SMO-FA, and NSGA-II receive the same EMS decision variables and
 physical constraints; single-objective runs use `EMSOptimizationProblem`, and Pareto runs wrap it
 with normalized objective components. The population size, iteration budget, and lookahead length are YAML
@@ -439,8 +473,8 @@ No mixed engineering units are added without normalization. Per-step candidate c
 rate, selected objective values, positive constraint violations, runtime, seed, and convergence
 history are written to `optimization.json`; run-level parameters and assumptions are in
 `metadata.json`. `MultiObjectiveEMSOptimizationProblem` remains available for callers to supply
-AC losses, voltage deviation, and network feasibility metrics; these candidate-dependent AC
-objectives are not implicitly fabricated by the persistence-profile controller.
+AC losses and voltage deviation. The optional online check adds AC feasibility constraints to
+the common EMS problem without treating steady-state AC results as dynamic stability evidence.
 
 Example configuration:
 

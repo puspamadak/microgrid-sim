@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from math import isfinite, isnan
-from typing import Protocol, TYPE_CHECKING
+from typing import Callable, Protocol, TYPE_CHECKING
 
 from gridtwin.components.battery import BatterySpec
 from gridtwin.components.load import PriorityLoadSpec
@@ -68,6 +68,9 @@ class EMSContext:
     voltage_support_high_pu: float = 1.05
     line_loading_limit_percent: float = 100.0
     restoration_fraction_per_step: float = 0.25
+    network_constraint_evaluator: Callable[
+        [CoordinatedDispatchRequest], tuple[float, ...]
+    ] | None = None
 
     def __post_init__(self) -> None:
         if self.time_hours < 0 or not isfinite(self.time_hours):

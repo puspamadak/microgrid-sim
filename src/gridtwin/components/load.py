@@ -110,6 +110,8 @@ class PriorityLoadSpec(BaseModel):
     id: str = Field(min_length=1)
     bus: int = Field(ge=1)
     active_power_kw: float = Field(gt=0)
+    active_power_profile_kw: tuple[float, ...] = ()
+    availability_profile: tuple[bool, ...] = ()
     reactive_power_kvar: float | None = Field(default=None, ge=0)
     power_factor: float = Field(default=1.0, gt=0, le=1)
     category: str | None = None
@@ -122,6 +124,14 @@ class PriorityLoadSpec(BaseModel):
     recovery_delay_hours: float | None = Field(default=None, ge=0)
     demand_response_compensation_per_kwh: float = Field(default=0.0, ge=0)
     demand_response_actions: tuple[DemandResponseScheduleSpec, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_active_profile(self) -> "PriorityLoadSpec":
+        if any(not isfinite(value) or value < 0 for value in self.active_power_profile_kw):
+            raise ValueError("active_power_profile_kw must contain finite nonnegative kW values")
+        if any(not isinstance(value, bool) for value in self.availability_profile):
+            raise ValueError("availability_profile must contain booleans")
+        return self
 
     @model_validator(mode="after")
     def validate_served_limits(self) -> "PriorityLoadSpec":

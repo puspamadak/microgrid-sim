@@ -25,6 +25,7 @@ class DERConfig(BaseModel):
 
     bus: int = Field(ge=1, le=33)
     capacity_kw: float = Field(gt=0)
+    generation_profile_kw: tuple[float, ...] = ()
     grid_forming: bool = False
     profile_model: Literal["constant", "clear_sky", "rated_power_curve", "weibull"] | None = None
     latitude_deg: float = Field(default=22.0, ge=-90, le=90)
@@ -50,6 +51,11 @@ class DERConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_profile_limits(self) -> "DERConfig":
+        if any(
+            not isfinite(value) or not 0 <= value <= self.capacity_kw
+            for value in self.generation_profile_kw
+        ):
+            raise ValueError("generation_profile_kw must contain finite values within [0, capacity_kw]")
         if self.cut_in_speed_mps >= self.rated_speed_mps:
             raise ValueError("cut_in_speed_mps must be less than rated_speed_mps")
         if self.rated_speed_mps >= self.cut_out_speed_mps:
@@ -233,6 +239,10 @@ class SwitchingRunConfig(BaseModel):
     require_connected: bool = True
     switching_policy: Literal["reject_invalid", "allow_invalid"] = "reject_invalid"
     operation_cost: float = Field(default=0.0, ge=0)
+    optimize_network: bool = False
+    candidate_switch_ids: tuple[str, ...] = (
+        "tie_33", "tie_34", "tie_35", "tie_36", "tie_37", "sectionalizing_5_6"
+    )
     start_time: str = "00:00"
     events: tuple[SwitchingEventConfig, ...] = ()
 
@@ -248,6 +258,22 @@ class SwitchingRunConfig(BaseModel):
             if len(value.split(":")) != 2 or not 0 <= hour <= 23 or not 0 <= minute <= 59:
                 raise ValueError("switching times must use valid 24-hour HH:MM values")
         switch_ids = {"tie_33", "tie_34", "tie_35", "tie_36", "tie_37", "sectionalizing_5_6"}
+        unknown_candidates = set(self.candidate_switch_ids) - switch_ids
+        if unknown_candidates:
+            raise ValueError(f"unknown candidate switch ID(s): {', '.join(sorted(unknown_candidates))}")
+        if len(self.candidate_switch_ids) != len(set(self.candidate_switch_ids)):
+            raise ValueError("candidate_switch_ids must be unique")
+        if self.optimize_network and not self.enabled:
+            raise ValueError("optimize_network requires switching.enabled: true")
+        if (
+            self.optimize_network
+            and self.permitted_topology == "radial"
+            and self.switching_policy != "allow_invalid"
+        ):
+            raise ValueError(
+                "radial network optimization uses make-before-break candidate sequences; "
+                "set switching_policy: allow_invalid"
+            )
         unknown = sorted({event.switch_id for event in self.events} - switch_ids)
         if unknown:
             raise ValueError(f"unknown switch ID(s): {', '.join(unknown)}")
@@ -379,6 +405,7 @@ class SimulationConfig(BaseModel):
     optimization_iterations: int = Field(default=10, gt=0)
     optimization_horizon_steps: int = Field(default=3, gt=0)
     optimization_objective_mode: Literal["economic", "multi_objective"] = "economic"
+    optimization_ac_network_constraints: bool = False
     optimization_objective_scales: tuple[float, float, float, float] = (1000.0, 100.0, 100.0, 100.0)
     optimization_objective_weights: tuple[float, float, float, float] = (0.4, 0.3, 0.2, 0.1)
     grid_import_limit_kw: float = Field(default=10000.0, ge=0)
@@ -403,6 +430,12 @@ class SimulationConfig(BaseModel):
             raise ValueError("voltage limits must satisfy 0 < min_voltage_pu < max_voltage_pu")
         if self.environment != "ieee33" and self.switching.enabled:
             raise ValueError("network switching is supported only for the ieee33 environment")
+        if self.switching.optimize_network and self.environment != "ieee33":
+            raise ValueError("network switching optimization is supported only for ieee33")
+        if self.optimization_ac_network_constraints and (
+            self.environment != "ieee33" or self.ems != "optimization"
+        ):
+            raise ValueError("optimization_ac_network_constraints requires ieee33 optimization EMS")
         if self.environment != "ieee33" and (self.grid.faults or self.grid.events):
             raise ValueError("grid events and faults are currently supported only for ieee33")
         if self.environment != "ieee33" and not self.grid.available_at_start:
@@ -410,6 +443,14 @@ class SimulationConfig(BaseModel):
         if self.grid.events and len({event.time for event in self.grid.events}) != len(self.grid.events):
             raise ValueError("only one grid mode event may occur at each configured time")
         timestep = self.timestep_minutes
+        for label, profile in (
+            *((f"load {load.id}", load.active_power_profile_kw) for load in self.loads),
+            *((f"load {load.id} availability", load.availability_profile) for load in self.loads),
+            ("PV generation", self.pv.generation_profile_kw if self.pv else ()),
+            ("wind generation", self.wind.generation_profile_kw if self.wind else ()),
+        ):
+            if profile and len(profile) not in (1, self.time_steps):
+                raise ValueError(f"{label} profile must have length 1 or match the simulation time steps")
         start = int(self.grid.start_time[:2]) * 60 + int(self.grid.start_time[3:])
         for event_time in (
             *(event.time for event in self.grid.events),

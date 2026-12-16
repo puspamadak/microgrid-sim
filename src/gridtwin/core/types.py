@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from math import isfinite, isnan
+from typing import Callable
 
 from gridtwin.components.battery import (
     BatteryDispatchPolicy,
@@ -22,6 +23,7 @@ from gridtwin.core.operating import (
     ReconnectionCheck,
 )
 from gridtwin.ems.base import EMSNetworkMeasurements
+from gridtwin.ems.coordinated_dispatch import CoordinatedDispatchRequest
 from gridtwin.ems.load_priority import DemandResponseResult
 
 
@@ -76,6 +78,9 @@ class MicrogridInput:
     max_grid_export_ramp_kw_per_hour: float | None = None
     reconnection_limits: ReconnectionLimits = ReconnectionLimits()
     network_measurements: tuple[EMSNetworkMeasurements, ...] = ()
+    network_candidate_evaluator: Callable[
+        [int, CoordinatedDispatchRequest, float | None], tuple[float, ...]
+    ] | None = None
 
     def __post_init__(self) -> None:
         if not self.load_kw or len(self.load_kw) != len(self.renewable_generation_kw):

@@ -9,11 +9,57 @@ from typing import Any
 from gridtwin.ems.base import EMSContext, EMSDecision
 from gridtwin.ems.coordinated_dispatch import CoordinatedDispatchRequest, LoadDispatchSetpoint
 from gridtwin.ems.optimizer_controller import (
+    EMSNetworkMetrics,
     EMSOptimizationInputs,
     EMSOptimizationProblem,
     ParetoEMSOptimizationProblem,
 )
 from gridtwin.optimization.problem import CandidateSolution, OptimizationProblem, OptimizationResult
+
+
+def _evaluate_network_candidate(context: EMSContext, dispatch: object) -> EMSNetworkMetrics:
+    """Evaluate the executed first-step setpoints through the supplied AC model."""
+    evaluator = context.network_constraint_evaluator
+    if evaluator is None:
+        return EMSNetworkMetrics(0.0, 0.0)
+    from gridtwin.ems.optimizer_controller import EMSDispatch
+
+    if not isinstance(dispatch, EMSDispatch):
+        raise TypeError("network candidate must be a decoded EMSDispatch")
+    loads = []
+    for index, load in enumerate(context.loads):
+        shed = dispatch.load_shed_by_priority_kw[index][0]
+        served_fraction = (
+            1.0 if load.demand_active_kw <= 1e-12
+            else max(0.0, min(1.0, (load.demand_active_kw - shed) / load.demand_active_kw))
+        )
+        loads.append(LoadDispatchSetpoint(
+            load.load_id, load.demand_active_kw, load.demand_reactive_kvar, served_fraction
+        ))
+    request = CoordinatedDispatchRequest(
+        pv_active_kw=dispatch.pv_used_kw[0],
+        pv_available_kw=context.pv_available_kw,
+        pv_reactive_kvar=context.pv_available_reactive_kvar,
+        wind_active_kw=dispatch.wind_used_kw[0],
+        wind_available_kw=context.wind_available_kw,
+        wind_reactive_kvar=context.wind_available_reactive_kvar,
+        battery_active_kw=dispatch.battery_power_kw[0],
+        battery_reactive_kvar=(
+            dispatch.battery_reactive_kvar[0]
+            if dispatch.battery_reactive_kvar else context.battery_requested_reactive_kvar
+        ),
+        battery_available_discharge_kw=max(0.0, dispatch.battery_power_kw[0]),
+        battery_available_charge_kw=max(0.0, -dispatch.battery_power_kw[0]),
+        grid_import_kw=dispatch.grid_import_kw[0],
+        grid_export_kw=dispatch.grid_export_kw[0],
+        grid_import_limit_kw=context.grid_import_limit_kw if context.grid_available else 0.0,
+        grid_export_limit_kw=context.grid_export_limit_kw if context.grid_available else 0.0,
+        statcom_reactive_kvar=sum(
+            profile[0] for profile in dispatch.statcom_q_kvar
+        ),
+        loads=tuple(loads),
+    )
+    return EMSNetworkMetrics(0.0, 0.0, evaluator(request))
 
 
 @dataclass(frozen=True)
@@ -145,6 +191,11 @@ class OptimizationEMSController:
                 if context.previous_dispatch is not None
                 else 0.0
             ),
+            network_constraint_evaluator=(
+                (lambda candidate: _evaluate_network_candidate(context, candidate).inequality_constraints)
+                if context.network_constraint_evaluator is not None
+                else None
+            ),
         )
 
     @staticmethod
@@ -192,7 +243,21 @@ class OptimizationEMSController:
         self.records.append(
             OptimizationStepRecord(
                 step, result, selected, feasibility_rate, self.algorithm,
-                tuple(item.name for item in base.constraints),
+                (
+                    tuple(item.name for item in base.constraints)
+                    + (
+                        (
+                            "ac_power_flow_convergence",
+                            "ac_topology_valid",
+                            "ac_undervoltage_pu",
+                            "ac_overvoltage_pu",
+                            "ac_thermal_overload_fraction",
+                            "ac_grid_exchange_overload_fraction",
+                        )
+                        if context.network_constraint_evaluator is not None
+                        else ()
+                    )
+                ),
                 repaired_count,
             )
         )
@@ -271,6 +336,8 @@ class OptimizationEMSController:
                 if len(item.selected_candidate.evaluation.objectives) == 4
                 else ["economic_cost"]
             ),
+            "constraint_names": list(item.constraint_names),
+            "constraint_values": list(item.selected_candidate.evaluation.inequality_constraints),
             "constraint_violations": [
                 {"constraint": name, "excess": value}
                 for name, value in zip(item.constraint_names, item.selected_candidate.evaluation.inequality_constraints)

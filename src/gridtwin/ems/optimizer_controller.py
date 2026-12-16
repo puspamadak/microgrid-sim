@@ -49,6 +49,7 @@ class EMSOptimizationInputs:
     load_specs: tuple[PriorityLoadSpec, ...] = ()
     statcoms: tuple[STATCOMSpec, ...] = ()
     initial_battery_power_kw: float = 0.0
+    network_constraint_evaluator: Callable[["EMSDispatch"], tuple[float, ...]] | None = None
 
     def __post_init__(self) -> None:
         horizon = len(self.pv_available_kw)
@@ -175,6 +176,7 @@ class EMSOptimizationProblem:
     def __init__(self, inputs: EMSOptimizationInputs) -> None:
         self.inputs = inputs
         self._indices: list[dict[str, int | tuple[int, ...]]] = []
+        self._network_constraint_cache: dict[tuple[float, ...], tuple[float, ...]] = {}
         variables: list[DecisionVariable] = []
         for timestep in range(inputs.horizon_steps):
             indices: dict[str, int | tuple[int, ...]] = {}
@@ -271,7 +273,21 @@ class EMSOptimizationProblem:
         return self._problem.bounds
 
     def evaluate(self, decision: Sequence[float]) -> Evaluation:
-        return self._problem.evaluate(decision)
+        base = self._problem.evaluate(decision)
+        evaluator = self.inputs.network_constraint_evaluator
+        if evaluator is None:
+            return base
+        key = tuple(float(value) for value in decision)
+        constraints = self._network_constraint_cache.get(key)
+        if constraints is None:
+            constraints = tuple(evaluator(self.decode(decision)))
+            if any(not isfinite(value) for value in constraints):
+                raise ValueError("AC network evaluator returned a non-finite constraint")
+            self._network_constraint_cache[key] = constraints
+        return Evaluation(
+            base.objectives,
+            (*base.inequality_constraints, *constraints),
+        )
 
     def repair(self, decision: Sequence[float]) -> tuple[float, ...]:
         """Project a bounded candidate onto energy, SOC and grid-direction feasibility.
@@ -637,8 +653,8 @@ class EMSOptimizationProblem:
     def decode(self, decision: Sequence[float]) -> EMSDispatch:
         """Return a physical schedule and SOC trajectory for an in-bounds vector."""
 
-        candidate = evaluate_candidate(self, decision)
-        vector = candidate.decision
+        vector = tuple(float(value) for value in decision)
+        self._problem.evaluate(vector)
         inputs = self.inputs
         pv_used = tuple(self._value(vector, t, "pv_used") for t in range(inputs.horizon_steps))
         wind_used = tuple(self._value(vector, t, "wind_used") for t in range(inputs.horizon_steps))

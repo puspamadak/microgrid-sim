@@ -1,0 +1,17 @@
+environment: ieee33
+duration_hours: 1
+timestep_minutes: 60
+random_seed: 21
+load_base_kw: 3715
+load_model: constant
+min_voltage_pu: 0.8
+max_voltage_pu: 1.05
+max_line_loading_pct: 100
+switching:
+  enabled: true
+  optimize_network: true
+  permitted_topology: meshed
+  switching_policy: reject_invalid
+  operation_cost: 0.1
+  candidate_switch_ids: [tie_33, tie_34, tie_35, tie_36, tie_37]
+output_directory: results

@@ -89,6 +89,19 @@ def test_unavoidable_infeasibility_is_returned_in_trace_and_record() -> None:
     assert record["constraint_violations"]
 
 
+def test_ac_network_evaluator_constraints_enter_the_common_ems_problem() -> None:
+    context = replace(
+        ems_context(),
+        network_constraint_evaluator=lambda request: (0.125, 0.0),
+    )
+    inputs = OptimizationEMSController._problem(context, 1)
+    problem = EMSOptimizationProblem(inputs)
+    evaluation = problem.evaluate(problem.bounds[0])
+
+    assert evaluation.inequality_constraints[-2:] == (0.125, 0.0)
+    assert not evaluation.feasible
+
+
 def test_optimization_controller_integrates_with_physical_simulation() -> None:
     controller = OptimizationEMSController(
         algorithm="pso", random_seed=3, population_size=4, iterations=1, horizon_steps=2,
