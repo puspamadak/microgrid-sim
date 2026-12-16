@@ -179,6 +179,7 @@ def _plot_optimizer_convergence(suite_directory: Path, output: Path) -> Path:
     manifest = _read_json(suite_directory / "run_manifest.json")
     figure, axis = plt.subplots(figsize=(9, 5))
     plotted = False
+    labeled_scenarios: set[str] = set()
     for item in manifest:
         if item.get("controller") != "optimization" or item.get("status") not in {
             "completed", "infeasible", "assessment_incomplete"
@@ -196,17 +197,23 @@ def _plot_optimizer_convergence(suite_directory: Path, output: Path) -> Path:
                 if point.get("best_objectives")
             ]
             if points:
+                scenario = item["scenario"]
                 axis.plot(
                     [point[0] for point in points],
                     [point[1] for point in points],
                     alpha=0.55,
-                    label=f"{item['scenario']} seed {item['random_seed']}",
+                    label=(
+                        scenario
+                        if scenario not in labeled_scenarios
+                        else "_nolegend_"
+                    ),
                 )
+                labeled_scenarios.add(scenario)
                 plotted = True
     if plotted:
         axis.set_xlabel("Optimizer generation")
         axis.set_ylabel("Best objective value (configured objective units)")
-        axis.legend(fontsize=7, ncol=2)
+        axis.legend(fontsize=7, ncol=3)
     else:
         axis.text(0.5, 0.5, "No optimizer convergence history available",
                   ha="center", va="center", transform=axis.transAxes)
