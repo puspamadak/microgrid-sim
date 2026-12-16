@@ -193,6 +193,16 @@ def test_inverter_apparent_power_pf_and_priority_modes() -> None:
     assert wind_op.active_power_kw**2 + wind_op.reactive_power_kvar**2 <= 100.0**2 + 1e-9
 
 
+def test_zero_active_reactive_permission_does_not_disable_nonzero_power_factor_limit() -> None:
+    inverter = InverterSpec(
+        apparent_power_kva=100.0,
+        min_power_factor=1.0,
+        allow_reactive_at_zero_active_power=True,
+    )
+    assert inverter.reactive_bounds_kvar(60.0) == (0.0, 0.0)
+    assert inverter.reactive_bounds_kvar(0.0) == pytest.approx((-100.0, 100.0))
+
+
 def test_statcom_validation_limits_and_ems_setpoint_control() -> None:
     with pytest.raises(ValidationError):
         STATCOMSpec(bus=18, rated_reactive_power_kvar=100.0, q_setpoint_kvar=120.0)

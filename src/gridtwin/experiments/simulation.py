@@ -31,6 +31,7 @@ from gridtwin.network.ieee33 import (
     SwitchingConfig,
     SwitchingEvent,
 )
+from gridtwin.network.base import NetworkLoadProfile
 from gridtwin.network.topology import SwitchingOperationError
 from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
 from gridtwin.core.types import MicrogridInput, SimulationResult
@@ -92,19 +93,81 @@ def _write_csv(path: Path, rows: list[dict[str, Any]], fieldnames: tuple[str, ..
         writer.writerows(rows)
 
 
-def _power_flow(
+def _demand_response_reduction_kw(
+    simulation: SimulationResult, load_id: str, step: int
+) -> float:
+    if step >= len(simulation.demand_response_by_step):
+        return 0.0
+    return sum(
+        result.actual_reduction_kw
+        for result in simulation.demand_response_by_step[step]
+        if result.load_id == load_id
+    )
+
+
+def map_dispatch_to_network_input(
     config: SimulationConfig,
     profiles: dict[str, tuple[float, ...]],
     simulation: SimulationResult,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    flow_rows: list[dict[str, Any]] = []
-    bus_rows: list[dict[str, Any]] = []
-    line_rows: list[dict[str, Any]] = []
-    log_lines = []
-    if config.environment != "ieee33":
-        return flow_rows, bus_rows, line_rows, log_lines
+) -> NetworkInput:
+    """Map the accepted, DR-adjusted served P/Q load at each configured bus.
 
-    simulator = PandapowerIEEE33Simulator()
+    Positive DER and grid P/Q are injections into the network. The IEEE-33 AC
+    slack supplies any remaining active/reactive demand and pandapower's line
+    losses; all profile powers at this boundary are kW/kvar.
+    """
+    loads = []
+    steps = config.time_steps
+    for load_index, load in enumerate(config.loads):
+        active_profile = profiles["load_profiles_kw"][load_index]
+        active_kw: list[float] = []
+        reactive_kvar: list[float] = []
+        for step in range(steps):
+            requested_after_dr = max(
+                0.0,
+                active_profile[step]
+                - _demand_response_reduction_kw(simulation, load.id, step),
+            )
+            fraction = (
+                simulation.load_served_fraction[step][load_index]
+                if step < len(simulation.load_served_fraction)
+                and load_index < len(simulation.load_served_fraction[step])
+                else 1.0
+            )
+            served_kw = requested_after_dr * fraction
+            active_kw.append(served_kw)
+            reactive_kvar.append(
+                load.nominal_reactive_power_kvar * served_kw / load.active_power_kw
+            )
+        loads.append(
+            NetworkLoadProfile(
+                load_id=load.id,
+                bus=load.bus,
+                active_power_kw=tuple(active_kw),
+                reactive_power_kvar=tuple(reactive_kvar),
+            )
+        )
+    return NetworkInput(
+        load_profiles=tuple(loads),
+        replace_benchmark_loads=bool(loads),
+        requested_grid_import_kw=simulation.grid_import_kw,
+        requested_grid_export_kw=simulation.grid_export_kw,
+        grid_import_limit_kw=config.grid_import_limit_kw,
+        grid_export_limit_kw=config.grid_export_limit_kw,
+    )
+
+
+def map_dispatch_to_ieee33(
+    config: SimulationConfig,
+    profiles: dict[str, tuple[float, ...]],
+    simulation: SimulationResult,
+) -> tuple[NetworkInput, IEEE33Config]:
+    """Map one authoritative simulation result into all IEEE-33 AC inputs.
+
+    The returned network input carries served per-load P/Q and grid exchange
+    limits. ``IEEE33Config`` carries realized DER, battery, STATCOM, topology,
+    and grid-availability profiles.
+    """
     base_load = config.load_base_kw or 3715.0
     timestep_hours = config.timestep_minutes / 60
     switching = SwitchingConfig(
@@ -115,13 +178,21 @@ def _power_flow(
         switching_policy=config.switching.switching_policy,
         operation_cost=config.switching.operation_cost,
         start_time=config.switching.start_time,
-        events=tuple(SwitchingEvent(**event.model_dump()) for event in config.switching.events),
+        events=tuple(
+            SwitchingEvent(**event.model_dump())
+            for event in config.switching.events
+        ),
     )
-    step_config = IEEE33Config(
+    load_scale = (
+        tuple(1.0 for _ in range(config.time_steps))
+        if config.loads
+        else _served_load_scale(profiles, simulation, base_load)
+    )
+    network_config = IEEE33Config(
         min_voltage_pu=config.min_voltage_pu,
         max_voltage_pu=config.max_voltage_pu,
         max_line_loading_pct=config.max_line_loading_pct,
-        load_scale=tuple(value / base_load for value in profiles["load_kw"]),
+        load_scale=load_scale,
         pv=(
             (
                 PVConfig(
@@ -139,8 +210,7 @@ def _power_flow(
                     rated_power_kw=config.pv.capacity_kw,
                 ),
             )
-            if config.pv
-            else ()
+            if config.pv else ()
         ),
         wind=(
             (
@@ -159,8 +229,7 @@ def _power_flow(
                     rated_power_kw=config.wind.capacity_kw,
                 ),
             )
-            if config.wind
-            else ()
+            if config.wind else ()
         ),
         batteries=(
             (
@@ -182,14 +251,14 @@ def _power_flow(
                     state_of_charge_profile=tuple(simulation.battery_soc),
                 ),
             )
-            if config.battery
-            else ()
+            if config.battery else ()
         ),
         statcoms=tuple(
             STATCOMConfig(
                 bus=item.bus,
-                q_injection_kvar=tuple(simulation.statcom_reactive_kvar[idx])
-                if idx < len(simulation.statcom_reactive_kvar) and simulation.statcom_reactive_kvar[idx]
+                q_injection_kvar=tuple(simulation.statcom_reactive_kvar[index])
+                if index < len(simulation.statcom_reactive_kvar)
+                and simulation.statcom_reactive_kvar[index]
                 else (item.q_setpoint_kvar,),
                 rated_reactive_power_kvar=item.rated_reactive_power_kvar,
                 min_reactive_power_kvar=item.min_reactive_power_kvar,
@@ -200,7 +269,7 @@ def _power_flow(
                 volt_var_curve=item.volt_var_curve(),
                 id=item.id,
             )
-            for idx, item in enumerate(config.statcoms)
+            for index, item in enumerate(config.statcoms)
         ),
         timestep_hours=timestep_hours,
         algorithm=config.power_flow_algorithm,
@@ -210,39 +279,317 @@ def _power_flow(
         grid_available=simulation.grid_available or (True,),
         fault_events=_fault_events(config),
     )
+    return (
+        map_dispatch_to_network_input(config, profiles, simulation),
+        network_config,
+    )
+
+
+def _served_load_scale(
+    profiles: dict[str, tuple[float, ...]],
+    simulation: SimulationResult,
+    base_load_kw: float,
+) -> tuple[float, ...]:
+    return tuple(
+        max(0.0, demand - simulation.unserved_load_kw[step]) / base_load_kw
+        for step, demand in enumerate(profiles["load_kw"])
+    )
+
+
+def _apply_ac_interventions(
+    config: SimulationConfig,
+    profiles: dict[str, tuple[float, ...]],
+    simulation: SimulationResult,
+    snapshots: tuple[Any, ...],
+) -> tuple[SimulationResult, bool]:
+    """Apply one explicit AC-driven renewable curtailment or weighted shed step."""
+    unserved = list(simulation.unserved_load_kw)
+    pv = list(simulation.pv_generation_kw)
+    wind = list(simulation.wind_generation_kw)
+    pv_curtailed = list(simulation.pv_curtailed_kw)
+    wind_curtailed = list(simulation.wind_curtailed_kw)
+    shedding = [list(row) for row in simulation.load_shedding_kw]
+    served = [list(row) for row in simulation.load_served_fraction]
+    changed = False
+
+    for step, snapshot in enumerate(snapshots):
+        kinds = {item.kind for item in snapshot.constraint_violations}
+        if not kinds:
+            continue
+        if "overvoltage" in kinds or "grid_export_limit" in kinds:
+            export_excess = max(
+                (
+                    item.excess for item in snapshot.constraint_violations
+                    if item.kind == "grid_export_limit"
+                ),
+                default=0.0,
+            )
+            for output, curtailed in (
+                (wind, wind_curtailed),
+                (pv, pv_curtailed),
+            ):
+                if output[step] <= 1e-9:
+                    continue
+                reduction = (
+                    min(output[step], export_excess)
+                    if export_excess > 0
+                    else output[step] * 0.05
+                )
+                if reduction <= 1e-9:
+                    continue
+                output[step] -= reduction
+                curtailed[step] += reduction
+                changed = True
+                break
+            continue
+
+        shed_relevant = any(
+            item.kind in {
+                "undervoltage",
+                "thermal_overload",
+                "grid_import_limit",
+                "grid_forming_reactive_limit",
+                "grid_forming_apparent_power",
+            }
+            or (
+                item.kind == "grid_forming_source_limit"
+                and item.measured > item.limit
+            )
+            for item in snapshot.constraint_violations
+        )
+        if not shed_relevant:
+            continue
+        if config.loads:
+            if not shedding:
+                shedding = [[0.0 for _ in config.loads] for _ in range(config.time_steps)]
+            if not served:
+                served = [[1.0 for _ in config.loads] for _ in range(config.time_steps)]
+            for load_index in sorted(
+                range(len(config.loads)),
+                key=lambda index: (
+                    config.loads[index].priority_weight,
+                    config.loads[index].id,
+                ),
+            ):
+                load = config.loads[load_index]
+                fraction = served[step][load_index]
+                if not load.interruptible or fraction <= load.min_served_fraction + 1e-9:
+                    continue
+                demand_after_dr = max(
+                    0.0,
+                    profiles["load_profiles_kw"][load_index][step]
+                    - _demand_response_reduction_kw(simulation, load.id, step),
+                )
+                reduction_fraction = min(0.05, fraction - load.min_served_fraction)
+                reduction_kw = demand_after_dr * reduction_fraction
+                if reduction_kw <= 1e-9:
+                    continue
+                served[step][load_index] -= reduction_fraction
+                shedding[step][load_index] += reduction_kw
+                unserved[step] += reduction_kw
+                changed = True
+                break
+        else:
+            served_kw = max(0.0, profiles["load_kw"][step] - unserved[step])
+            reduction_kw = served_kw * 0.05
+            if reduction_kw > 1e-9:
+                unserved[step] += reduction_kw
+                changed = True
+
+    if not changed:
+        return simulation, False
+    return (
+        replace(
+            simulation,
+            unserved_load_kw=tuple(unserved),
+            pv_generation_kw=tuple(pv),
+            wind_generation_kw=tuple(wind),
+            pv_curtailed_kw=tuple(pv_curtailed),
+            wind_curtailed_kw=tuple(wind_curtailed),
+            load_shedding_kw=tuple(tuple(row) for row in shedding),
+            load_served_fraction=tuple(tuple(row) for row in served),
+        ),
+        True,
+    )
+
+
+def _synchronize_simulation_from_network(
+    config: SimulationConfig,
+    profiles: dict[str, tuple[float, ...]],
+    simulation: SimulationResult,
+    snapshots: tuple[Any, ...],
+) -> SimulationResult:
+    """Persist realized AC slack/DER dispatch and network-served load in the result."""
+    imports = list(simulation.grid_import_kw)
+    exports = list(simulation.grid_export_kw)
+    unserved = list(simulation.unserved_load_kw)
+    served_load = list(simulation.served_load_kw)
+    pv = list(simulation.pv_generation_kw)
+    wind = list(simulation.wind_generation_kw)
+    battery = list(simulation.battery_power_kw)
+    pv_q = list(simulation.pv_reactive_kvar)
+    wind_q = list(simulation.wind_reactive_kvar)
+    battery_q = list(simulation.battery_reactive_kvar)
+    statcom_q = [list(row) for row in simulation.statcom_reactive_kvar]
+    shedding = [list(row) for row in simulation.load_shedding_kw]
+    balance = list(simulation.power_balance_error_kw)
+
+    for step, snapshot in enumerate(snapshots):
+        if step >= config.time_steps:
+            break
+        grid_p_kw = snapshot.grid_active_exchange_kw
+        imports[step] = max(0.0, grid_p_kw)
+        exports[step] = max(0.0, -grid_p_kw)
+        dispatch_by_kind: dict[str, list[Any]] = {}
+        for result in snapshot.reactive_dispatch:
+            dispatch_by_kind.setdefault(result.device_kind, []).append(result)
+        for kind, profile in (
+            ("pv", pv), ("wind", wind), ("battery", battery),
+        ):
+            actual = dispatch_by_kind.get(kind, ())
+            if actual:
+                profile[step] = sum(item.active_power_kw for item in actual)
+        for kind, profile in (
+            ("pv", pv_q), ("wind", wind_q), ("battery", battery_q),
+        ):
+            actual = dispatch_by_kind.get(kind, ())
+            if actual:
+                profile[step] = sum(item.applied_reactive_kvar for item in actual)
+        if config.statcoms:
+            if not statcom_q:
+                statcom_q = [[0.0] * config.time_steps for _ in config.statcoms]
+            by_id = {
+                item.device_id: item.applied_reactive_kvar
+                for item in snapshot.reactive_dispatch
+                if item.device_kind == "statcom"
+            }
+            for index, item in enumerate(config.statcoms):
+                if item.id in by_id:
+                    statcom_q[index][step] = by_id[item.id]
+
+        if config.loads:
+            mapped = map_dispatch_to_network_input(config, profiles, simulation)
+            actual_served = sum(
+                item.active_power_kw[step] for item in mapped.load_profiles
+            )
+            requested_after_dr = sum(
+                max(
+                    0.0,
+                    profiles["load_profiles_kw"][index][step]
+                    - _demand_response_reduction_kw(simulation, load.id, step),
+                )
+                for index, load in enumerate(config.loads)
+            )
+            unserved[step] = max(0.0, requested_after_dr - actual_served)
+            served_load[step] = actual_served
+            if not shedding:
+                shedding = [[0.0] * len(config.loads) for _ in range(config.time_steps)]
+            for index, load in enumerate(config.loads):
+                requested = max(
+                    0.0,
+                    profiles["load_profiles_kw"][index][step]
+                    - _demand_response_reduction_kw(simulation, load.id, step),
+                )
+                shedding[step][index] = max(
+                    0.0, requested - mapped.load_profiles[index].active_power_kw[step]
+                )
+        else:
+            served_load[step] = max(0.0, profiles["load_kw"][step] - unserved[step])
+
+        balance[step] = (
+            pv[step]
+            + wind[step]
+            + battery[step]
+            + grid_p_kw
+            - served_load[step]
+            - snapshot.total_active_losses_kw
+        )
+
+    return replace(
+        simulation,
+        grid_import_kw=tuple(imports),
+        grid_export_kw=tuple(exports),
+        unserved_load_kw=tuple(unserved),
+        served_load_kw=tuple(served_load),
+        pv_generation_kw=tuple(pv),
+        wind_generation_kw=tuple(wind),
+        battery_power_kw=tuple(battery),
+        pv_reactive_kvar=tuple(pv_q),
+        wind_reactive_kvar=tuple(wind_q),
+        battery_reactive_kvar=tuple(battery_q),
+        statcom_reactive_kvar=tuple(tuple(row) for row in statcom_q),
+        load_shedding_kw=tuple(tuple(row) for row in shedding),
+        power_balance_error_kw=tuple(balance),
+    )
+
+
+def _power_flow(
+    config: SimulationConfig,
+    profiles: dict[str, tuple[float, ...]],
+    simulation: SimulationResult,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[str],
+    SimulationResult,
+]:
+    flow_rows: list[dict[str, Any]] = []
+    bus_rows: list[dict[str, Any]] = []
+    line_rows: list[dict[str, Any]] = []
+    log_lines = []
+    if config.environment != "ieee33":
+        return flow_rows, bus_rows, line_rows, log_lines, simulation
+
+    simulator = PandapowerIEEE33Simulator()
+    base_load = config.load_base_kw or 3715.0
+    timestep_hours = config.timestep_minutes / 60
+    network_input, step_config = map_dispatch_to_ieee33(
+        config, profiles, simulation
+    )
     failure: PowerFlowConvergenceError | SwitchingOperationError | OperatingModeError | None = None
-    network_result = None
     try:
-        network_result = simulator.simulate(NetworkInput(), step_config)
+        network_result = simulator.simulate(network_input, step_config)
     except (PowerFlowConvergenceError, SwitchingOperationError, OperatingModeError) as error:
         failure = error
         snapshots = error.snapshots
     else:
         snapshots = network_result.snapshots
 
-    # Automatically revalidate voltage/thermal violations with progressively
-    # lower aggregate load. This is a steady-state redispatch intervention,
-    # not a claim of dynamic frequency or transient stability.
-    coordinated_load_scale = tuple(value / base_load for value in profiles["load_kw"])
+    # AC interventions change the authoritative load or generation dispatch,
+    # then rerun the same network with those updated per-interval profiles.
     for _ in range(20):
-        if not any(
-            violation.kind in {
-                "undervoltage", "overvoltage", "thermal_overload", "grid_forming_source_limit"
-            }
-            for snapshot in snapshots for violation in snapshot.constraint_violations
-        ):
+        if failure is not None:
             break
-        coordinated_load_scale = tuple(max(0.0, value * 0.95) for value in coordinated_load_scale)
-        adjusted_config = replace(step_config, load_scale=coordinated_load_scale)
+        adjusted_simulation, changed = _apply_ac_interventions(
+            config, profiles, simulation, snapshots
+        )
+        if not changed:
+            break
+        simulation = adjusted_simulation
+        network_input, adjusted_config = map_dispatch_to_ieee33(
+            config, profiles, simulation
+        )
         try:
-            adjusted_network_result = simulator.simulate(NetworkInput(), adjusted_config)
-        except (PowerFlowConvergenceError, SwitchingOperationError) as error:
+            adjusted_network_result = simulator.simulate(network_input, adjusted_config)
+        except (
+            PowerFlowConvergenceError,
+            SwitchingOperationError,
+            OperatingModeError,
+        ) as error:
             failure = error
             snapshots = error.snapshots
             break
         snapshots = adjusted_network_result.snapshots
-        if network_result is not None:
-            network_result = adjusted_network_result
+
+    coordinated_load_scale = (
+        (1.0,)
+        if config.loads
+        else _served_load_scale(profiles, simulation, base_load)
+    )
+    simulation = _synchronize_simulation_from_network(
+        config, profiles, simulation, snapshots
+    )
 
     for step, snapshot in enumerate(snapshots):
         time_hours = step * timestep_hours
@@ -264,6 +611,10 @@ def _power_flow(
                 "constraint_feasible": snapshot.feasible,
                 "active_losses_kw": snapshot.total_active_losses_kw,
                 "reactive_losses_kvar": snapshot.total_reactive_losses_kvar,
+                "grid_active_exchange_kw": snapshot.grid_active_exchange_kw,
+                "grid_reactive_exchange_kvar": snapshot.grid_reactive_exchange_kvar,
+                "requested_grid_import_kw": snapshot.requested_grid_import_kw,
+                "requested_grid_export_kw": snapshot.requested_grid_export_kw,
                 "maximum_line_loading_percent": max(
                     (line.loading_percent for line in snapshot.lines if line.loading_percent is not None),
                     default=None,
@@ -304,6 +655,8 @@ def _power_flow(
                 "voltage_pu": bus.voltage_pu,
                 "voltage_angle_degree": bus.voltage_angle_degree,
                 "in_service": bus.in_service,
+                "active_load_kw": bus.active_load_kw,
+                "reactive_load_kvar": bus.reactive_load_kvar,
             }
             for bus in snapshot.buses
         )
@@ -336,21 +689,38 @@ def _power_flow(
                 "reactive_losses_kvar": None,
                 "maximum_line_loading_percent": None,
                 "constraint_violations": "[]",
-                "topology_valid": False if isinstance(failure, SwitchingOperationError) else None,
-                "topology_errors": json.dumps(failure.errors) if isinstance(failure, SwitchingOperationError) else "[]",
-                "connected_buses": "[]",
-                "isolated_buses": "[]",
-                "island_count": None,
-                "radial": None,
+                "topology_valid": (
+                    False
+                    if isinstance(failure, SwitchingOperationError)
+                    or getattr(failure, "topology_errors", ())
+                    else None
+                ),
+                "topology_errors": json.dumps(
+                    failure.errors
+                    if isinstance(failure, SwitchingOperationError)
+                    else getattr(failure, "topology_errors", ())
+                ),
+                "connected_buses": json.dumps(
+                    getattr(failure, "topology_connected_buses", ())
+                ),
+                "isolated_buses": json.dumps(
+                    getattr(failure, "topology_isolated_buses", ())
+                ),
+                "island_count": getattr(failure, "topology_island_count", None),
+                "radial": getattr(failure, "topology_radial", None),
                 "switch_states": "{}",
                 "switching_cost": 0.0,
                 "reactive_dispatch": "[]",
+                "grid_active_exchange_kw": None,
+                "grid_reactive_exchange_kvar": None,
+                "requested_grid_import_kw": None,
+                "requested_grid_export_kw": None,
                 "failure_reason": str(failure),
             }
         )
         flow_rows.sort(key=lambda row: row["step"])
         log_lines.append(f"step={step} power_flow=failed reason={failure}")
-    return flow_rows, bus_rows, line_rows, log_lines
+    return flow_rows, bus_rows, line_rows, log_lines, simulation
 
 
 def run_simulation(
@@ -519,7 +889,9 @@ def run_simulation(
         with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
             stream.write(f"simulation=failed error={error}\n")
         raise
-    flow_rows, bus_rows, line_rows, flow_log = _power_flow(config, profiles, simulation)
+    flow_rows, bus_rows, line_rows, flow_log, simulation = _power_flow(
+        config, profiles, simulation
+    )
     optimization_records = (
         controller.records_as_dicts()
         if isinstance(controller, OptimizationEMSController)
@@ -537,6 +909,11 @@ def run_simulation(
             "operating_mode": simulation.operating_mode[step].value,
             "grid_available": simulation.grid_available[step],
             "load_kw": simulation.load_kw[step],
+            "served_load_kw": (
+                simulation.served_load_kw[step]
+                if step < len(simulation.served_load_kw)
+                else simulation.load_kw[step] - simulation.unserved_load_kw[step]
+            ),
             "pv_generation_kw": simulation.pv_generation_kw[step],
             "wind_generation_kw": simulation.wind_generation_kw[step],
             "battery_power_kw": simulation.battery_power_kw[step],
@@ -643,6 +1020,7 @@ def run_simulation(
         time_rows,
         (
             "step", "time_hours", "operating_mode", "grid_available", "load_kw",
+            "served_load_kw",
             "pv_generation_kw", "wind_generation_kw",
             "battery_power_kw", "battery_soc", "grid_import_kw", "grid_export_kw",
             "grid_import_cost", "grid_export_revenue", "fault_events",
@@ -657,7 +1035,9 @@ def run_simulation(
     )
     flow_fields = (
         "step", "time_hours", "converged", "constraint_feasible", "active_losses_kw",
-        "reactive_losses_kvar", "maximum_line_loading_percent", "constraint_violations",
+        "reactive_losses_kvar", "grid_active_exchange_kw", "grid_reactive_exchange_kvar",
+        "requested_grid_import_kw", "requested_grid_export_kw",
+        "maximum_line_loading_percent", "constraint_violations",
         "topology_valid", "topology_errors", "switch_states", "switching_cost",
         "connected_buses", "isolated_buses", "island_count", "radial",
         "reactive_dispatch", "coordinated_load_scale", "failure_reason",
@@ -666,7 +1046,10 @@ def run_simulation(
     _write_csv(
         run_directory / "bus_voltages.csv",
         bus_rows,
-        ("step", "time_hours", "bus", "voltage_pu", "voltage_angle_degree", "in_service"),
+        (
+            "step", "time_hours", "bus", "voltage_pu", "voltage_angle_degree",
+            "in_service", "active_load_kw", "reactive_load_kvar",
+        ),
     )
     _write_csv(
         run_directory / "line_loadings.csv",

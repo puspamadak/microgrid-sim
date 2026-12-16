@@ -61,13 +61,13 @@ class InverterSpec(BaseModel):
         q_upper = q_s_max
         q_lower = -q_s_max
 
-        if self.min_power_factor < 1.0:
-            if p_abs > 0.0 or not self.allow_reactive_at_zero_active_power:
+        if p_abs > 0.0 or not self.allow_reactive_at_zero_active_power:
+            if self.min_power_factor < 1.0:
                 q_pf_limit = p_abs * tan(acos(self.min_power_factor))
                 q_upper = min(q_upper, q_pf_limit)
                 q_lower = max(q_lower, -q_pf_limit)
-        elif not self.allow_reactive_at_zero_active_power:
-            return 0.0, 0.0
+            else:
+                return 0.0, 0.0
 
         if self.max_reactive_power_kvar is not None:
             q_upper = min(q_upper, self.max_reactive_power_kvar)

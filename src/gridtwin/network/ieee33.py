@@ -17,6 +17,7 @@ from gridtwin.network.base import (
     DistributionNetworkSimulator,
     LineResult,
     NetworkInput,
+    NetworkLoadProfile,
     NetworkResult,
     PowerFlowConvergenceError,
     PowerFlowSnapshot,

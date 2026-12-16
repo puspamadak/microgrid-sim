@@ -85,9 +85,24 @@ class OperatingConstraintViolation:
 class OperatingModeError(RuntimeError):
     """A requested grid transition cannot be made safely with configured resources."""
 
-    def __init__(self, step: int, message: str, snapshots: tuple = ()) -> None:
+    def __init__(
+        self,
+        step: int,
+        message: str,
+        snapshots: tuple = (),
+        topology_errors: tuple[str, ...] = (),
+        topology_connected_buses: tuple[int, ...] = (),
+        topology_isolated_buses: tuple[int, ...] = (),
+        topology_island_count: int | None = None,
+        topology_radial: bool | None = None,
+    ) -> None:
         self.step = step
         self.snapshots = snapshots
+        self.topology_errors = topology_errors
+        self.topology_connected_buses = topology_connected_buses
+        self.topology_isolated_buses = topology_isolated_buses
+        self.topology_island_count = topology_island_count
+        self.topology_radial = topology_radial
         super().__init__(f"operating-mode transition failed at step {step}: {message}")
 
 

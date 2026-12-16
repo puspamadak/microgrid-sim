@@ -59,6 +59,7 @@ class CoordinatedDispatchRequest:
     active_network_loss_kw: float = 0.0
     reactive_network_loss_kvar: float = 0.0
     check_reactive_balance: bool = True
+    grid_reactive_available: bool = False
 
     def __post_init__(self) -> None:
         active_values = (
@@ -217,7 +218,14 @@ class CoordinatedDispatchPipeline:
                                 ),
                             )
                         )
-            adjusted.append(replace(load, demand_active_kw=actual))
+            reactive_scale = actual / nominal if nominal > 0 else 0.0
+            adjusted.append(
+                replace(
+                    load,
+                    demand_active_kw=actual,
+                    demand_reactive_kvar=load.demand_reactive_kvar * reactive_scale,
+                )
+            )
             self.demand_response_results.extend(step_results)
         return tuple(adjusted)
 
@@ -237,8 +245,10 @@ class CoordinatedDispatchPipeline:
             timestep_hours=timestep_hours,
         )
         scheduled_request = replace(request, loads=scheduled_loads)
+        scheduled_request = self._balance_grid_reactive(scheduled_request)
         accepted = self._apply_supply_limits(scheduled_request)
         accepted, shortages = self._apply_shedding(accepted)
+        accepted = self._balance_grid_reactive(accepted)
 
         violations = list(shortages)
         reactive_residual = self.reactive_balance_residual_kvar(accepted)
@@ -261,6 +271,7 @@ class CoordinatedDispatchPipeline:
                 break
             before = tuple(load.served_fraction for load in adjusted.loads)
             adjusted = self._shed_for_network(adjusted)
+            adjusted = self._balance_grid_reactive(adjusted)
             after = tuple(load.served_fraction for load in adjusted.loads)
             if before == after:
                 break
@@ -333,6 +344,21 @@ class CoordinatedDispatchPipeline:
             feasible=feasible,
             demand_response=tuple(self.demand_response_results),
         )
+
+    def _balance_grid_reactive(
+        self, request: CoordinatedDispatchRequest
+    ) -> CoordinatedDispatchRequest:
+        """Use the connected utility as the unconstrained reactive reference."""
+        if not request.grid_reactive_available:
+            return request
+        required_grid_q = (
+            self.reactive_demand_kvar(request)
+            - request.pv_reactive_kvar
+            - request.wind_reactive_kvar
+            - request.battery_reactive_kvar
+            - request.statcom_reactive_kvar
+        )
+        return replace(request, grid_reactive_kvar=required_grid_q)
 
     def _apply_supply_limits(
         self,

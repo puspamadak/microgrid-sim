@@ -14,11 +14,42 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class NetworkLoadProfile:
+    """One configured load's served P/Q profile at a 1-based network bus."""
+
+    load_id: str
+    bus: int
+    active_power_kw: tuple[float, ...]
+    reactive_power_kvar: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        if not self.load_id:
+            raise ValueError("network load id must not be empty")
+        _validate_bus(self.bus)
+        if not self.active_power_kw or len(self.active_power_kw) != len(self.reactive_power_kvar):
+            raise ValueError("network load P/Q profiles must have equal, nonzero length")
+        if any(not isfinite(value) or value < 0 for value in self.active_power_kw):
+            raise ValueError("network load active power must be finite and nonnegative kW")
+        if any(not isfinite(value) for value in self.reactive_power_kvar):
+            raise ValueError("network load reactive power must be finite kvar")
+
+
+@dataclass(frozen=True)
 class NetworkInput:
-    """Optional constant additions to benchmark loads and active DER injections."""
+    """Explicit served-load profiles and optional additions to benchmark inputs.
+
+    Grid exchange is measured at the AC slack; limits use kW and do not prescribe
+    the slack setpoint because network losses are solved by the AC power flow.
+    """
 
     bus_load_kw: tuple[tuple[int, float], ...] = ()
     der_generation_kw: tuple[tuple[int, float], ...] = ()
+    load_profiles: tuple[NetworkLoadProfile, ...] = ()
+    replace_benchmark_loads: bool = False
+    requested_grid_import_kw: tuple[float, ...] = ()
+    requested_grid_export_kw: tuple[float, ...] = ()
+    grid_import_limit_kw: float = float("inf")
+    grid_export_limit_kw: float = float("inf")
 
     def __post_init__(self) -> None:
         for entries, label in ((self.bus_load_kw, "load"), (self.der_generation_kw, "DER")):
@@ -29,6 +60,35 @@ class NetworkInput:
                 _validate_bus(bus)
             if any(power_kw < 0 or not isfinite(power_kw) for _, power_kw in entries):
                 raise ValueError(f"{label} powers must be finite and nonnegative kW")
+        load_ids = [item.load_id for item in self.load_profiles]
+        if len(load_ids) != len(set(load_ids)):
+            raise ValueError("network load profile ids must be unique")
+        lengths = {len(item.active_power_kw) for item in self.load_profiles}
+        for label, profile in (
+            ("requested_grid_import_kw", self.requested_grid_import_kw),
+            ("requested_grid_export_kw", self.requested_grid_export_kw),
+        ):
+            if any(not isfinite(value) or value < 0 for value in profile):
+                raise ValueError(f"{label} must contain finite nonnegative kW values")
+        profile_lengths = lengths | {
+            len(profile)
+            for profile in (
+                self.requested_grid_import_kw,
+                self.requested_grid_export_kw,
+            )
+            if profile
+        }
+        horizon = max(profile_lengths, default=1)
+        if any(length not in (1, horizon) for length in profile_lengths):
+            raise ValueError(
+                "network load and grid dispatch profiles must have length 1 or match the longest profile"
+            )
+        for label, limit in (
+            ("grid_import_limit_kw", self.grid_import_limit_kw),
+            ("grid_export_limit_kw", self.grid_export_limit_kw),
+        ):
+            if limit < 0 or limit != limit:
+                raise ValueError(f"{label} must be nonnegative and not NaN")
 
 
 @dataclass(frozen=True)
@@ -37,6 +97,8 @@ class BusResult:
     voltage_pu: float
     voltage_angle_degree: float
     in_service: bool = True
+    active_load_kw: float = 0.0
+    reactive_load_kvar: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -76,6 +138,10 @@ class PowerFlowSnapshot:
     switch_states: tuple[tuple[str, bool], ...] = ()
     switching_cost: float = 0.0
     reactive_dispatch: tuple[ReactiveDispatchResult, ...] = ()
+    grid_active_exchange_kw: float = 0.0
+    grid_reactive_exchange_kvar: float = 0.0
+    requested_grid_import_kw: float | None = None
+    requested_grid_export_kw: float | None = None
 
     @property
     def feasible(self) -> bool:

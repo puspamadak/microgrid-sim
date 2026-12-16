@@ -81,6 +81,7 @@ class TimeSeriesMicrogridSimulator:
         imports = []
         exports = []
         unserved = []
+        served_load_values = []
         used_pv = []
         used_wind = []
         pv_curtailed = []
@@ -238,6 +239,9 @@ class TimeSeriesMicrogridSimulator:
             schedule = inputs.scheduled_dispatch
             step_shed_by_load: tuple[float, ...] = ()
             step_served_fraction: tuple[float, ...] = ()
+            load_setpoints: tuple[LoadDispatchSetpoint, ...] = ()
+            requested_grid_import = 0.0
+            requested_grid_export = 0.0
             pv_req_q = (
                 schedule.pv_reactive_kvar[step]
                 if schedule and schedule.pv_reactive_kvar
@@ -420,6 +424,8 @@ class TimeSeriesMicrogridSimulator:
                     if wind_q_res.clipped:
                         reactive_interventions.append(wind_q_res)
 
+                pv_used_kw = pv_kw
+                wind_used_kw = wind_kw
                 net_load_kw = load_kw - pv_kw - wind_kw - battery_kw
                 grid_import_kw = min(max(0.0, net_load_kw), step_grid_import_limit)
                 residual_kw = max(0.0, net_load_kw - grid_import_kw)
@@ -440,63 +446,29 @@ class TimeSeriesMicrogridSimulator:
                     requested_grid_import = (
                         controller_dispatch.grid_import_kw
                         if controller_dispatch is not None
-                        else min(
-                            max(0.0, load_kw - pv_kw - wind_kw - battery_kw),
-                            step_grid_import_limit,
-                        )
+                        else grid_import_kw
                     )
-                    dispatch = coordinated_pipeline.execute(
-                        CoordinatedDispatchRequest(
-                            pv_active_kw=pv_kw,
-                            pv_available_kw=pv_kw,
-                            wind_active_kw=wind_kw,
-                            wind_available_kw=wind_kw,
-                            battery_active_kw=battery_kw,
-                            battery_available_discharge_kw=max(0.0, battery_kw),
-                            battery_available_charge_kw=max(0.0, -battery_kw),
-                            grid_import_kw=requested_grid_import,
-                            grid_import_limit_kw=step_grid_import_limit,
-                            active_network_loss_kw=0.0,
-                            loads=load_setpoints,
-                            check_reactive_balance=reactive_check_enabled,
-                        ),
-                        timestep_hours=inputs.timestep_hours,
-                        time_hours=step * inputs.timestep_hours,
+                    requested_grid_export = (
+                        controller_dispatch.grid_export_kw
+                        if controller_dispatch is not None
+                        else 0.0
                     )
-                    step_demand_response = dispatch.demand_response
-                    if controller_dispatch is not None:
-                        previous_controller_dispatch = replace(
-                            controller_dispatch,
-                            loads=dispatch.adjusted.loads,
-                        )
-                    step_shed_by_load = tuple(
-                        load.demand_active_kw
-                        * (1.0 - load.served_fraction)
-                        for load in dispatch.adjusted.loads
-                    )
-                    step_served_fraction = tuple(
-                        load.served_fraction for load in dispatch.adjusted.loads
-                    )
-                    effective_load_kw = sum(
-                        load.demand_active_kw * load.served_fraction
-                        for load in dispatch.adjusted.loads
-                    )
-                    shed_kw = sum(step_shed_by_load)
                 else:
                     shed_kw = residual_kw
                     effective_load_kw = max(0.0, load_kw - shed_kw)
-                net_load_kw = effective_load_kw - pv_kw - wind_kw - battery_kw
-                grid_import_kw = min(max(0.0, net_load_kw), step_grid_import_limit)
-                unserved_kw = shed_kw + max(0.0, net_load_kw - grid_import_kw)
-                grid_export_kw = min(max(0.0, -net_load_kw), step_grid_export_limit)
-                curtailment_kw = max(0.0, -net_load_kw - grid_export_kw)
-                renewable_kw = pv_kw + wind_kw
-                pv_curtailment_step = curtailment_kw * pv_kw / renewable_kw if renewable_kw else 0.0
-                wind_curtailment_step = curtailment_kw - pv_curtailment_step
-                pv_used_kw = pv_kw - pv_curtailment_step
-                wind_used_kw = wind_kw - wind_curtailment_step
-                pv_curtailment_kw = max(0.0, pv_raw_kw - pv_used_kw)
-                wind_curtailment_kw = max(0.0, wind_raw_kw - wind_used_kw)
+                if not inputs.load_specs:
+                    net_load_kw = effective_load_kw - pv_kw - wind_kw - battery_kw
+                    grid_import_kw = min(max(0.0, net_load_kw), step_grid_import_limit)
+                    unserved_kw = shed_kw + max(0.0, net_load_kw - grid_import_kw)
+                    grid_export_kw = min(max(0.0, -net_load_kw), step_grid_export_limit)
+                    curtailment_kw = max(0.0, -net_load_kw - grid_export_kw)
+                    renewable_kw = pv_kw + wind_kw
+                    pv_curtailment_step = curtailment_kw * pv_kw / renewable_kw if renewable_kw else 0.0
+                    wind_curtailment_step = curtailment_kw - pv_curtailment_step
+                    pv_used_kw = pv_kw - pv_curtailment_step
+                    wind_used_kw = wind_kw - wind_curtailment_step
+                    pv_curtailment_kw = max(0.0, pv_raw_kw - pv_used_kw)
+                    wind_curtailment_kw = max(0.0, wind_raw_kw - wind_used_kw)
             else:
                 pv_used_kw = min(schedule.pv_generation_kw[step], pv_step_available)
                 wind_used_kw = min(schedule.wind_generation_kw[step], wind_step_available)
@@ -551,36 +523,8 @@ class TimeSeriesMicrogridSimulator:
                             inputs.load_profiles_kw,
                         )
                     )
-                    dispatch = coordinated_pipeline.execute(
-                        CoordinatedDispatchRequest(
-                            pv_active_kw=pv_used_kw,
-                            pv_available_kw=pv_step_available,
-                            wind_active_kw=wind_used_kw,
-                            wind_available_kw=wind_step_available,
-                            battery_active_kw=battery_kw,
-                            battery_available_discharge_kw=max(0.0, battery_kw),
-                            battery_available_charge_kw=max(0.0, -battery_kw),
-                            grid_import_kw=grid_import_kw,
-                            grid_import_limit_kw=step_grid_import_limit,
-                            loads=load_setpoints,
-                            check_reactive_balance=reactive_check_enabled,
-                        ),
-                        timestep_hours=inputs.timestep_hours,
-                        time_hours=step * inputs.timestep_hours,
-                    )
-                    step_demand_response = dispatch.demand_response
-                    step_shed_by_load = tuple(
-                        load.demand_active_kw
-                        * (1.0 - load.served_fraction)
-                        for load in dispatch.adjusted.loads
-                    )
-                    step_served_fraction = tuple(
-                        load.served_fraction for load in dispatch.adjusted.loads
-                    )
-                    shed_kw = sum(step_shed_by_load)
-                    unserved_kw = shed_kw + max(
-                        0.0, -dispatch.active_power_balance_residual_kw
-                    )
+                    requested_grid_import = grid_import_kw
+                    requested_grid_export = grid_export_kw
                 else:
                     unserved_kw = schedule.unserved_load_kw[step] + max(
                         0.0,
@@ -624,6 +568,73 @@ class TimeSeriesMicrogridSimulator:
                     if res.clipped:
                         reactive_interventions.append(res)
 
+            if coordinated_pipeline is not None and load_setpoints:
+                dispatch = coordinated_pipeline.execute(
+                    CoordinatedDispatchRequest(
+                        pv_active_kw=pv_used_kw,
+                        pv_reactive_kvar=pv_q,
+                        pv_available_kw=pv_step_available,
+                        wind_active_kw=wind_used_kw,
+                        wind_reactive_kvar=wind_q,
+                        wind_available_kw=wind_step_available,
+                        battery_active_kw=battery_kw,
+                        battery_reactive_kvar=batt_q,
+                        battery_available_discharge_kw=max(0.0, battery_kw),
+                        battery_available_charge_kw=max(0.0, -battery_kw),
+                        grid_import_kw=requested_grid_import,
+                        grid_export_kw=requested_grid_export,
+                        grid_import_limit_kw=step_grid_import_limit,
+                        grid_export_limit_kw=step_grid_export_limit,
+                        statcom_reactive_kvar=sum(
+                            result.applied_reactive_kvar for result in statcom_results
+                        ) if statcom_devices else 0.0,
+                        loads=load_setpoints,
+                        check_reactive_balance=reactive_check_enabled,
+                        grid_reactive_available=grid_connected,
+                    ),
+                    timestep_hours=inputs.timestep_hours,
+                    time_hours=step * inputs.timestep_hours,
+                )
+                step_demand_response = dispatch.demand_response
+                if controller_dispatch is not None:
+                    previous_controller_dispatch = replace(
+                        controller_dispatch,
+                        loads=dispatch.adjusted.loads,
+                    )
+                step_shed_by_load = tuple(
+                    load.demand_active_kw * (1.0 - load.served_fraction)
+                    for load in dispatch.adjusted.loads
+                )
+                step_served_fraction = tuple(
+                    load.served_fraction for load in dispatch.adjusted.loads
+                )
+                shed_kw = sum(step_shed_by_load)
+                if schedule is None:
+                    effective_load_kw = sum(
+                        load.demand_active_kw * load.served_fraction
+                        for load in dispatch.adjusted.loads
+                    )
+                    net_load_kw = effective_load_kw - pv_used_kw - wind_used_kw - battery_kw
+                    grid_import_kw = min(max(0.0, net_load_kw), step_grid_import_limit)
+                    unserved_kw = shed_kw + max(0.0, net_load_kw - grid_import_kw)
+                    grid_export_kw = min(max(0.0, -net_load_kw), step_grid_export_limit)
+                    curtailment_kw = max(0.0, -net_load_kw - grid_export_kw)
+                    renewable_kw = pv_used_kw + wind_used_kw
+                    pv_curtailment_step = curtailment_kw * pv_used_kw / renewable_kw if renewable_kw else 0.0
+                    wind_curtailment_step = curtailment_kw - pv_curtailment_step
+                    pv_used_kw -= pv_curtailment_step
+                    wind_used_kw -= wind_curtailment_step
+                    pv_curtailment_kw = max(0.0, pv_raw_kw - pv_used_kw)
+                    wind_curtailment_kw = max(0.0, wind_raw_kw - wind_used_kw)
+                else:
+                    unserved_kw = shed_kw + max(
+                        0.0, -dispatch.active_power_balance_residual_kw
+                    )
+                effective_load_kw = sum(
+                    load.demand_active_kw * load.served_fraction
+                    for load in dispatch.adjusted.loads
+                )
+
             balance_load_kw = (
                 sum(profile[step] for profile in inputs.load_profiles_kw)
                 if inputs.load_specs
@@ -642,6 +653,11 @@ class TimeSeriesMicrogridSimulator:
             imports.append(grid_import_kw)
             exports.append(grid_export_kw)
             unserved.append(unserved_kw)
+            served_load_values.append(
+                effective_load_kw
+                if inputs.load_specs
+                else max(0.0, load_kw - unserved_kw)
+            )
             used_pv.append(pv_used_kw)
             used_wind.append(wind_used_kw)
             pv_curtailed.append(pv_curtailment_kw)
@@ -680,6 +696,7 @@ class TimeSeriesMicrogridSimulator:
             grid_export_kw=tuple(exports),
             unserved_load_kw=tuple(unserved),
             load_kw=inputs.load_kw,
+            served_load_kw=tuple(served_load_values),
             pv_generation_kw=tuple(used_pv),
             wind_generation_kw=tuple(used_wind),
             battery_power_kw=tuple(battery_power),

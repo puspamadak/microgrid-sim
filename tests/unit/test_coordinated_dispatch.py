@@ -81,6 +81,24 @@ def test_adequate_supply_is_feasible() -> None:
     assert abs(result.active_power_balance_residual_kw) < 1e-9
 
 
+def test_connected_grid_balances_reactive_demand_after_der_and_statcom() -> None:
+    result = pipeline().execute(
+        CoordinatedDispatchRequest(
+            pv_active_kw=650,
+            pv_reactive_kvar=15,
+            pv_available_kw=650,
+            statcom_reactive_kvar=40,
+            grid_reactive_available=True,
+            loads=loads(),
+        ),
+        timestep_hours=1.0,
+    )
+    assert result.feasible
+    assert result.adjusted.grid_reactive_kvar == pytest.approx(160.0)
+    assert result.reactive_power_balance_residual_kvar == pytest.approx(0.0)
+    assert all(load.served_fraction == 1.0 for load in result.adjusted.loads)
+
+
 def test_moderate_shortage_sheds_lowest_priority_partially() -> None:
     request = CoordinatedDispatchRequest(
         pv_active_kw=500,
@@ -244,6 +262,7 @@ def test_scheduled_demand_response_is_executed_separately_from_shedding() -> Non
     request = CoordinatedDispatchRequest(
         pv_active_kw=180,
         pv_available_kw=180,
+        statcom_reactive_kvar=60,
         loads=(LoadDispatchSetpoint("industrial", 300, 100),),
     )
 
@@ -254,5 +273,8 @@ def test_scheduled_demand_response_is_executed_separately_from_shedding() -> Non
     )
 
     assert result.adjusted.loads[0].demand_active_kw == 180
+    assert result.adjusted.loads[0].demand_reactive_kvar == 60
     assert result.demand_response
     assert result.demand_response[0].actual_reduction_kw == 120
+    assert result.adjusted.loads[0].served_fraction == 1.0
+    assert result.feasible

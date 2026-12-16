@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from math import isfinite
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from gridtwin.components.reactive import InverterReactiveDevice
+from gridtwin.components.inverter import InverterSpec
+from gridtwin.components.reactive import InverterReactiveDevice, ReactiveDispatchResult
 from gridtwin.network.base import (
     BusResult,
     ConstraintViolation,
@@ -34,6 +35,158 @@ if TYPE_CHECKING:
     from gridtwin.network.ieee33 import IEEE33Config
 
 
+def _assign_island_references(
+    network: Any,
+    active_formers: list[int],
+    *,
+    step: int,
+    snapshots: tuple[PowerFlowSnapshot, ...],
+    topology_validation: Any,
+) -> None:
+    """Assign one utility or grid-forming reference to each energized component."""
+    active_buses = {
+        int(index) for index, row in network.bus.iterrows() if bool(row.in_service)
+    }
+    adjacency = {bus: set() for bus in active_buses}
+    for _, line in network.line.iterrows():
+        from_bus, to_bus = int(line.from_bus), int(line.to_bus)
+        if bool(line.in_service) and from_bus in active_buses and to_bus in active_buses:
+            adjacency[from_bus].add(to_bus)
+            adjacency[to_bus].add(from_bus)
+    components: list[set[int]] = []
+    seen: set[int] = set()
+    for bus in sorted(active_buses):
+        if bus in seen:
+            continue
+        component: set[int] = set()
+        stack = [bus]
+        seen.add(bus)
+        while stack:
+            current = stack.pop()
+            component.add(current)
+            for neighbor in adjacency[current] - seen:
+                seen.add(neighbor)
+                stack.append(neighbor)
+        components.append(component)
+
+    grid_buses = {
+        int(row.bus) for _, row in network.ext_grid.iterrows()
+        if bool(row.in_service) and int(row.bus) in active_buses
+    }
+    for component in components:
+        has_load = any(
+            bool(row.in_service)
+            and int(row.bus) in component
+            and (abs(float(row.p_mw)) > 1e-12 or abs(float(row.q_mvar)) > 1e-12)
+            for _, row in network.load.iterrows()
+        )
+        has_injection = any(
+            bool(row.in_service) and int(row.bus) in component
+            and abs(float(row.p_mw)) > 1e-12
+            for table in (network.sgen, network.storage)
+            for _, row in table.iterrows()
+        )
+        if component & grid_buses or not (has_load or has_injection):
+            continue
+        candidates = [
+            index for index in active_formers
+            if int(network.gen.at[index, "bus"]) in component
+        ]
+        if not candidates:
+            buses = ", ".join(str(bus + 1) for bus in sorted(component))
+            raise OperatingModeError(
+                step,
+                f"no available grid-forming reference source for energized electrical island (buses {buses})",
+                snapshots,
+                topology_errors=(
+                    *topology_validation.errors,
+                    f"energized islands have no grid-forming reference source (buses {buses})",
+                ),
+                topology_connected_buses=topology_validation.connected_buses,
+                topology_isolated_buses=topology_validation.isolated_buses,
+                topology_island_count=topology_validation.island_count,
+                topology_radial=topology_validation.radial,
+            )
+        network.gen.at[candidates[0], "slack"] = True
+
+
+def _enforce_grid_forming_reactive_limits(
+    pp: Any,
+    convergence_error: type[Exception],
+    network: Any,
+    elements: list[dict[str, object]],
+    *,
+    algorithm: str,
+    max_iterations: int,
+    tolerance_mva: float,
+    step: int,
+    snapshots: tuple[PowerFlowSnapshot, ...],
+) -> None:
+    """Update Q bounds against realized slack P and re-solve when they change."""
+    for _ in range(4):
+        changed = False
+        for element in elements:
+            index = int(element["index"])
+            if not bool(network.gen.at[index, "in_service"]):
+                continue
+            inverter = element["inverter"]
+            if not isinstance(inverter, InverterSpec):
+                continue
+            active_kw = float(network.res_gen.at[index, "p_mw"]) * 1000.0
+            q_min, q_max = inverter.reactive_bounds_kvar(active_kw)
+            if (
+                abs(float(network.gen.at[index, "min_q_mvar"]) * 1000.0 - q_min) > 1e-6
+                or abs(float(network.gen.at[index, "max_q_mvar"]) * 1000.0 - q_max) > 1e-6
+            ):
+                network.gen.at[index, "min_q_mvar"] = q_min / 1000.0
+                network.gen.at[index, "max_q_mvar"] = q_max / 1000.0
+                changed = True
+        if not changed:
+            return
+        try:
+            pp.runpp(
+                network,
+                algorithm=algorithm,
+                max_iteration=max_iterations,
+                tolerance_mva=tolerance_mva,
+                calculate_voltage_angles=True,
+                enforce_q_lims=True,
+                init="results",
+            )
+        except convergence_error as error:
+            raise PowerFlowConvergenceError(step, str(error), snapshots) from error
+
+
+def _grid_forming_reactive_result(
+    network: Any,
+    element: dict[str, object],
+    step: int,
+) -> ReactiveDispatchResult:
+    """Report realized grid-forming P/Q through the common DER result record."""
+    index = int(element["index"])
+    active_kw = float(network.res_gen.at[index, "p_mw"]) * 1000.0
+    reactive_kvar = float(network.res_gen.at[index, "q_mvar"]) * 1000.0
+    requested_kw = _profile_value(element["profile"], step)
+    inverter = element["inverter"]
+    q_min, q_max = (
+        inverter.reactive_bounds_kvar(active_kw)
+        if isinstance(inverter, InverterSpec) else (0.0, 0.0)
+    )
+    return ReactiveDispatchResult(
+        device_id=str(element["id"]),
+        device_kind=element["kind"],
+        bus=int(element["bus"]),
+        active_power_kw=active_kw,
+        curtailed_active_kw=max(0.0, abs(requested_kw) - abs(active_kw)),
+        requested_reactive_kvar=reactive_kvar,
+        applied_reactive_kvar=reactive_kvar,
+        q_min_kvar=q_min,
+        q_max_kvar=q_max,
+        clipped=abs(requested_kw - active_kw) > 1e-6,
+        reason="grid-forming AC slack dispatch",
+    )
+
+
 class PandapowerIEEE33Simulator:
     """Run AC power flow against fresh copies of pandapower's standard case33bw."""
 
@@ -41,6 +194,21 @@ class PandapowerIEEE33Simulator:
         import pandapower as pp
         import pandapower.networks as pn
         from pandapower.powerflow import LoadflowNotConverged
+
+        if any(
+            len(profile.active_power_kw) not in (1, config.time_steps)
+            for profile in inputs.load_profiles
+        ):
+            raise ValueError("network load profiles must have length 1 or match the power-flow horizon")
+        if any(
+            len(profile) not in (1, config.time_steps)
+            for profile in (
+                inputs.requested_grid_import_kw,
+                inputs.requested_grid_export_kw,
+            )
+            if profile
+        ):
+            raise ValueError("requested grid dispatch must have length 1 or match the power-flow horizon")
 
         network = pn.case33bw()
         for line, rating_ka in config.line_ratings_ka:
@@ -74,11 +242,29 @@ class PandapowerIEEE33Simulator:
                 event_steps.setdefault(round(step_value), []).append(SwitchAction(event.switch_id, event.action))
         original_load_p_mw = network.load.p_mw.copy()
         original_load_q_mvar = network.load.q_mvar.copy()
+        if inputs.replace_benchmark_loads:
+            network.load.loc[:, "p_mw"] = 0.0
+            network.load.loc[:, "q_mvar"] = 0.0
         input_loads = []
         for bus, load_kw in inputs.bus_load_kw:
             input_loads.append(
                 pp.create_load(network, bus=bus - 1, p_mw=load_kw / 1000, q_mvar=0.0)
             )
+        profiled_loads = tuple(
+            (
+                int(
+                    pp.create_load(
+                        network,
+                        bus=profile.bus - 1,
+                        p_mw=profile.active_power_kw[0] / 1000,
+                        q_mvar=profile.reactive_power_kvar[0] / 1000,
+                        name=profile.load_id,
+                    )
+                ),
+                profile,
+            )
+            for profile in inputs.load_profiles
+        )
         for bus, power_kw in inputs.der_generation_kw:
             pp.create_sgen(network, bus=bus - 1, p_mw=power_kw / 1000, q_mvar=0.0)
         pv_elements = tuple(
@@ -157,47 +343,71 @@ class PandapowerIEEE33Simulator:
         grid_forming_elements: list[dict[str, object]] = []
         for asset in config.pv:
             if asset.grid_forming:
-                maximum = asset.rated_power_kw or max(asset.generation_kw)
+                inverter_limit = asset.inverter.apparent_power_kva if asset.inverter else float("inf")
+                maximum = min(asset.rated_power_kw or max(asset.generation_kw), inverter_limit)
                 if maximum > 0:
+                    initial_power = min(asset.generation_kw[0], maximum)
+                    q_min, q_max = (
+                        asset.inverter.reactive_bounds_kvar(initial_power)
+                        if asset.inverter else (0.0, 0.0)
+                    )
                     gen_index = pp.create_gen(
-                        network, bus=asset.bus - 1, p_mw=asset.generation_kw[0] / 1000,
+                        network, bus=asset.bus - 1, p_mw=initial_power / 1000,
                         vm_pu=1.0, slack=False, min_p_mw=0.0, max_p_mw=maximum / 1000,
+                        min_q_mvar=q_min / 1000, max_q_mvar=q_max / 1000,
                     )
                     grid_forming_elements.append(
                         {"kind": "pv", "index": int(gen_index), "profile": asset.generation_kw,
-                         "max_kw": maximum, "min_kw": 0.0, "bus": asset.bus}
+                         "max_kw": maximum, "min_kw": 0.0, "bus": asset.bus,
+                         "id": asset.id, "inverter": asset.inverter}
                     )
         for asset in config.wind:
             if asset.grid_forming:
-                maximum = asset.rated_power_kw or max(asset.generation_kw)
+                inverter_limit = asset.inverter.apparent_power_kva if asset.inverter else float("inf")
+                maximum = min(asset.rated_power_kw or max(asset.generation_kw), inverter_limit)
                 if maximum > 0:
+                    initial_power = min(asset.generation_kw[0], maximum)
+                    q_min, q_max = (
+                        asset.inverter.reactive_bounds_kvar(initial_power)
+                        if asset.inverter else (0.0, 0.0)
+                    )
                     gen_index = pp.create_gen(
-                        network, bus=asset.bus - 1, p_mw=asset.generation_kw[0] / 1000,
+                        network, bus=asset.bus - 1, p_mw=initial_power / 1000,
                         vm_pu=1.0, slack=False, min_p_mw=0.0, max_p_mw=maximum / 1000,
+                        min_q_mvar=q_min / 1000, max_q_mvar=q_max / 1000,
                     )
                     grid_forming_elements.append(
                         {"kind": "wind", "index": int(gen_index), "profile": asset.generation_kw,
-                         "max_kw": maximum, "min_kw": 0.0, "bus": asset.bus}
+                         "max_kw": maximum, "min_kw": 0.0, "bus": asset.bus,
+                         "id": asset.id, "inverter": asset.inverter}
                     )
         for asset in config.batteries:
             if asset.grid_forming:
-                max_discharge = asset.max_discharge_power_kw or max(
+                inverter_limit = asset.inverter.apparent_power_kva if asset.inverter else float("inf")
+                max_discharge = min(asset.max_discharge_power_kw or max(
                     1.0, max((value for value in asset.injection_kw if value > 0), default=0.0)
-                )
-                max_charge = asset.max_charge_power_kw or max(
+                ), inverter_limit)
+                max_charge = min(asset.max_charge_power_kw or max(
                     1.0, max((-value for value in asset.injection_kw if value < 0), default=0.0)
+                ), inverter_limit)
+                initial_power = min(max(asset.injection_kw[0], -max_charge), max_discharge)
+                q_min, q_max = (
+                    asset.inverter.reactive_bounds_kvar(initial_power)
+                    if asset.inverter else (0.0, 0.0)
                 )
                 gen_index = pp.create_gen(
-                    network, bus=asset.bus - 1, p_mw=asset.injection_kw[0] / 1000,
+                    network, bus=asset.bus - 1, p_mw=initial_power / 1000,
                     vm_pu=1.0, slack=False, min_p_mw=-max_charge / 1000,
-                    max_p_mw=max_discharge / 1000,
+                    max_p_mw=max_discharge / 1000, min_q_mvar=q_min / 1000,
+                    max_q_mvar=q_max / 1000,
                 )
                 grid_forming_elements.append(
                     {"kind": "battery", "index": int(gen_index), "profile": asset.injection_kw,
                      "max_kw": max_discharge, "min_kw": -max_charge,
                      "bus": asset.bus, "min_soc": asset.min_soc,
                      "initial_soc": asset.initial_soc,
-                     "soc_profile": asset.state_of_charge_profile}
+                     "soc_profile": asset.state_of_charge_profile,
+                     "id": asset.id, "inverter": asset.inverter}
                 )
         statcom_specs = tuple(asset.to_spec() for asset in config.statcoms)
         validate_statcom_buses(statcom_specs)
@@ -259,8 +469,17 @@ class PandapowerIEEE33Simulator:
                         and power_kw > 0
                     )
                 network.gen.at[index, "in_service"] = available
-                network.gen.at[index, "p_mw"] = power_kw / 1000
+                bounded_power_kw = min(
+                    float(element["max_kw"]),
+                    max(float(element["min_kw"]), power_kw),
+                )
+                network.gen.at[index, "p_mw"] = bounded_power_kw / 1000
                 network.gen.at[index, "slack"] = False
+                inverter = element["inverter"]
+                if inverter is not None:
+                    q_min, q_max = inverter.reactive_bounds_kvar(bounded_power_kw)
+                    network.gen.at[index, "min_q_mvar"] = q_min / 1000
+                    network.gen.at[index, "max_q_mvar"] = q_max / 1000
                 if available:
                     active_formers.append(index)
             for element in inverter_elements:
@@ -276,22 +495,25 @@ class PandapowerIEEE33Simulator:
                 step_cost += result.operation_cost
             for branch_index, branch in enumerate(controller.branches):
                 network.line.at[branch_index, "in_service"] = branch.operational
-            grid_connected = bool(_profile_value(config.grid_available, step))
-            if not grid_connected:
-                if not active_formers:
-                    raise OperatingModeError(
-                        step,
-                        "utility grid is disconnected and no available grid-forming generator can establish the island",
-                        tuple(snapshots),
-                    )
-                network.gen.at[active_formers[0], "slack"] = True
-            else:
-                network.gen.loc[:, "slack"] = False
             scale = _profile_value(config.load_scale, step)
-            network.load.loc[original_load_p_mw.index, "p_mw"] = original_load_p_mw * scale
-            network.load.loc[original_load_q_mvar.index, "q_mvar"] = original_load_q_mvar * scale
+            if not inputs.replace_benchmark_loads:
+                network.load.loc[original_load_p_mw.index, "p_mw"] = original_load_p_mw * scale
+                network.load.loc[original_load_q_mvar.index, "q_mvar"] = original_load_q_mvar * scale
             for index, (_, load_kw) in zip(input_loads, inputs.bus_load_kw):
                 network.load.at[index, "p_mw"] = load_kw / 1000 * scale
+            for index, profile in profiled_loads:
+                p_kw = _profile_value(profile.active_power_kw, step)
+                q_kvar = _profile_value(profile.reactive_power_kvar, step)
+                network.load.at[index, "p_mw"] = p_kw / 1000
+                network.load.at[index, "q_mvar"] = q_kvar / 1000
+
+            _assign_island_references(
+                network,
+                active_formers,
+                step=step,
+                snapshots=tuple(snapshots),
+                topology_validation=controller.validate(),
+            )
 
             reactive_dispatch, previous_statcom_q = solve_step_with_reactive_control(
                 pp,
@@ -307,6 +529,17 @@ class PandapowerIEEE33Simulator:
                 previous_statcom_q=previous_statcom_q,
                 snapshots=tuple(snapshots),
             )
+            _enforce_grid_forming_reactive_limits(
+                pp,
+                LoadflowNotConverged,
+                network,
+                grid_forming_elements,
+                algorithm=config.algorithm,
+                max_iterations=config.max_iterations,
+                tolerance_mva=config.tolerance_mva,
+                step=step,
+                snapshots=tuple(snapshots),
+            )
 
             buses = tuple(
                 BusResult(
@@ -314,6 +547,16 @@ class PandapowerIEEE33Simulator:
                     voltage_pu=(float(row.vm_pu) if isfinite(float(row.vm_pu)) else 0.0),
                     voltage_angle_degree=(float(row.va_degree) if isfinite(float(row.va_degree)) else 0.0),
                     in_service=bool(network.bus.at[index, "in_service"]),
+                    active_load_kw=float(
+                        network.res_load.loc[
+                            network.load.bus == index, "p_mw"
+                        ].sum()
+                    ) * 1000.0,
+                    reactive_load_kvar=float(
+                        network.res_load.loc[
+                            network.load.bus == index, "q_mvar"
+                        ].sum()
+                    ) * 1000.0,
                 )
                 for index, row in network.res_bus.iterrows()
             )
@@ -332,6 +575,32 @@ class PandapowerIEEE33Simulator:
                 for index, row in network.res_line.iterrows()
             )
             violations = []
+            grid_p_kw = (
+                float(network.res_ext_grid.p_mw.sum()) * 1000.0
+                if len(network.res_ext_grid) and bool(network.ext_grid.in_service.any())
+                else 0.0
+            )
+            grid_q_kvar = (
+                float(network.res_ext_grid.q_mvar.sum()) * 1000.0
+                if len(network.res_ext_grid) and bool(network.ext_grid.in_service.any())
+                else 0.0
+            )
+            if grid_p_kw > inputs.grid_import_limit_kw + 1e-6:
+                violations.append(
+                    ConstraintViolation(
+                        "grid_import_limit", 1, grid_p_kw,
+                        inputs.grid_import_limit_kw,
+                        grid_p_kw - inputs.grid_import_limit_kw,
+                    )
+                )
+            if grid_p_kw < -inputs.grid_export_limit_kw - 1e-6:
+                violations.append(
+                    ConstraintViolation(
+                        "grid_export_limit", 1, -grid_p_kw,
+                        inputs.grid_export_limit_kw,
+                        -grid_p_kw - inputs.grid_export_limit_kw,
+                    )
+                )
             for bus in buses:
                 if not bus.in_service:
                     violations.append(
@@ -366,6 +635,7 @@ class PandapowerIEEE33Simulator:
                 if not bool(network.gen.at[index, "in_service"]):
                     continue
                 actual_kw = float(network.res_gen.at[index, "p_mw"]) * 1000
+                actual_q_kvar = float(network.res_gen.at[index, "q_mvar"]) * 1000
                 maximum_kw = float(element["max_kw"])
                 minimum_kw = float(element["min_kw"])
                 if actual_kw > maximum_kw + 1e-6:
@@ -382,6 +652,30 @@ class PandapowerIEEE33Simulator:
                             minimum_kw, minimum_kw - actual_kw,
                         )
                     )
+                inverter = element["inverter"]
+                q_min, q_max = (
+                    inverter.reactive_bounds_kvar(actual_kw)
+                    if inverter is not None else (0.0, 0.0)
+                )
+                if actual_q_kvar < q_min - 1e-6 or actual_q_kvar > q_max + 1e-6:
+                    limit = q_min if actual_q_kvar < q_min else q_max
+                    violations.append(
+                        ConstraintViolation(
+                            "grid_forming_reactive_limit", index + 1, actual_q_kvar,
+                            limit, abs(actual_q_kvar - limit),
+                        )
+                    )
+                if inverter is not None:
+                    apparent = (actual_kw * actual_kw + actual_q_kvar * actual_q_kvar) ** 0.5
+                    if apparent > inverter.apparent_power_kva + 1e-6:
+                        violations.append(
+                            ConstraintViolation(
+                                "grid_forming_apparent_power", index + 1, apparent,
+                                inverter.apparent_power_kva,
+                                apparent - inverter.apparent_power_kva,
+                            )
+                        )
+                reactive_dispatch += (_grid_forming_reactive_result(network, element, step),)
             topology_validation = controller.validate()
             snapshots.append(
                 PowerFlowSnapshot(
@@ -403,6 +697,16 @@ class PandapowerIEEE33Simulator:
                     ),
                     switching_cost=step_cost,
                     reactive_dispatch=reactive_dispatch,
+                    grid_active_exchange_kw=grid_p_kw,
+                    grid_reactive_exchange_kvar=grid_q_kvar,
+                    requested_grid_import_kw=(
+                        _profile_value(inputs.requested_grid_import_kw, step)
+                        if inputs.requested_grid_import_kw else None
+                    ),
+                    requested_grid_export_kw=(
+                        _profile_value(inputs.requested_grid_export_kw, step)
+                        if inputs.requested_grid_export_kw else None
+                    ),
                 )
             )
 

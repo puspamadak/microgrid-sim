@@ -215,3 +215,4 @@ class SimulationResult:
     operating_constraint_violations: tuple[OperatingConstraintViolation, ...] = ()
     reconnection_checks: tuple[ReconnectionCheck, ...] = ()
     ems_decision_trace: tuple[tuple[int, tuple[str, ...]], ...] = ()
+    served_load_kw: tuple[float, ...] = ()

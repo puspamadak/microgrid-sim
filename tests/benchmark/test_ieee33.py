@@ -192,7 +192,7 @@ def test_branch_fault_can_be_isolated_and_restored_through_tie() -> None:
 
 
 def test_branch_fault_without_restoration_is_reported_as_invalid() -> None:
-    try:
+    with pytest.raises(OperatingModeError, match="energized electrical island"):
         result = PandapowerIEEE33Simulator().simulate(
             NetworkInput(),
             IEEE33Config(
@@ -200,9 +200,6 @@ def test_branch_fault_without_restoration_is_reported_as_invalid() -> None:
                 fault_events=(FaultEvent(0, "branch_outage", "line_05"),),
             ),
         )
-    except PowerFlowConvergenceError:
-        return
-    assert not result.snapshots[0].topology_valid
 
 
 def test_bus_fault_is_recorded_in_network_constraints() -> None:
