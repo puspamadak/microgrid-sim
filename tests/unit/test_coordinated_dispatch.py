@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 
 from gridtwin.components.load import DemandResponseScheduleSpec, PriorityLoadSpec
 from gridtwin.ems.load_priority import DemandResponseResult
@@ -320,3 +321,249 @@ def test_maximum_interruption_duration_is_reported_across_steps() -> None:
     )
     assert violation.measured == pytest.approx(1.0)
     assert violation.limit == pytest.approx(0.5)
+
+
+def test_expired_fully_shed_load_restores_when_supply_returns() -> None:
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=18,
+        active_power_kw=100.0,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        max_interruption_duration_hours=0.5,
+    )
+    manager = CoordinatedDispatchPipeline((load,))
+    interrupted = manager.execute(
+        CoordinatedDispatchRequest(
+            loads=(LoadDispatchSetpoint("clinic", 100.0, 0.0),),
+        ),
+        timestep_hours=0.5,
+    )
+    restored = manager.execute(
+        CoordinatedDispatchRequest(
+            pv_active_kw=100.0,
+            pv_available_kw=100.0,
+            loads=(
+                LoadDispatchSetpoint(
+                    "clinic",
+                    100.0,
+                    0.0,
+                    interrupted.adjusted.loads[0].served_fraction,
+                ),
+            ),
+        ),
+        timestep_hours=0.5,
+    )
+
+    assert interrupted.adjusted.loads[0].served_fraction == 0.0
+    assert restored.adjusted.loads[0].served_fraction == 1.0
+    assert restored.active_power_balance_residual_kw == pytest.approx(0.0)
+
+
+def test_interruption_restoration_uses_continuous_duration_and_exact_boundary() -> None:
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=18,
+        active_power_kw=100.0,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        max_interruption_duration_hours=0.5,
+    )
+    manager = CoordinatedDispatchPipeline((load,))
+    first = manager.execute(
+        CoordinatedDispatchRequest(
+            loads=(LoadDispatchSetpoint("clinic", 100.0, 0.0),),
+        ),
+        timestep_hours=0.25,
+    )
+    before_boundary = manager.execute(
+        CoordinatedDispatchRequest(
+            pv_active_kw=100.0,
+            pv_available_kw=100.0,
+            loads=(LoadDispatchSetpoint("clinic", 100.0, 0.0, 0.0),),
+        ),
+        timestep_hours=0.25,
+    )
+
+    assert first.adjusted.loads[0].served_fraction == 0.0
+    assert before_boundary.adjusted.loads[0].served_fraction == 0.0
+    assert dict(manager.interruption_duration_hours_by_load)["clinic"] == pytest.approx(0.5)
+
+    at_boundary = manager.execute(
+        CoordinatedDispatchRequest(
+            pv_active_kw=100.0,
+            pv_available_kw=100.0,
+            loads=(LoadDispatchSetpoint("clinic", 100.0, 0.0, 0.0),),
+        ),
+        timestep_hours=0.25,
+    )
+    assert at_boundary.adjusted.loads[0].served_fraction == 1.0
+    assert manager.interruption_duration_hours_by_load == ()
+
+
+def test_unset_maximum_interruption_has_no_forced_restoration_limit() -> None:
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=18,
+        active_power_kw=100.0,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+    )
+    manager = CoordinatedDispatchPipeline((load,))
+    manager.execute(
+        CoordinatedDispatchRequest(
+            loads=(LoadDispatchSetpoint("clinic", 100.0, 0.0),),
+        ),
+        timestep_hours=1.0,
+    )
+    available = manager.execute(
+        CoordinatedDispatchRequest(
+            pv_active_kw=100.0,
+            pv_available_kw=100.0,
+            loads=(LoadDispatchSetpoint("clinic", 100.0, 0.0, 0.0),),
+        ),
+        timestep_hours=1.0,
+    )
+
+    assert available.adjusted.loads[0].served_fraction == 0.0
+    assert not any(
+        item.kind == "maximum_interruption_duration"
+        for item in available.constraint_violations
+    )
+
+
+def test_zero_maximum_interruption_duration_remains_invalid() -> None:
+    with pytest.raises(ValidationError):
+        PriorityLoadSpec(
+            id="clinic",
+            bus=18,
+            active_power_kw=100.0,
+            priority_weight=100.0,
+            max_interruption_duration_hours=0.0,
+        )
+
+
+def test_expired_partially_shed_load_restores_to_full_service() -> None:
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=18,
+        active_power_kw=100.0,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        max_interruption_duration_hours=0.5,
+    )
+    manager = CoordinatedDispatchPipeline((load,))
+    interrupted = manager.execute(
+        CoordinatedDispatchRequest(
+            pv_active_kw=50.0,
+            pv_available_kw=50.0,
+            loads=(LoadDispatchSetpoint("clinic", 100.0, 0.0),),
+        ),
+        timestep_hours=0.5,
+    )
+    restored = manager.execute(
+        CoordinatedDispatchRequest(
+            pv_active_kw=100.0,
+            pv_available_kw=100.0,
+            loads=(
+                LoadDispatchSetpoint(
+                    "clinic",
+                    100.0,
+                    0.0,
+                    interrupted.adjusted.loads[0].served_fraction,
+                ),
+            ),
+        ),
+        timestep_hours=0.5,
+    )
+
+    assert interrupted.adjusted.loads[0].served_fraction == pytest.approx(0.5)
+    assert restored.adjusted.loads[0].served_fraction == 1.0
+    assert restored.active_power_balance_residual_kw == pytest.approx(0.0)
+
+
+def test_expired_load_gets_maximum_feasible_restoration_under_shortage() -> None:
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=18,
+        active_power_kw=100.0,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        max_interruption_duration_hours=0.5,
+    )
+    manager = CoordinatedDispatchPipeline((load,))
+    interrupted = manager.execute(
+        CoordinatedDispatchRequest(
+            loads=(LoadDispatchSetpoint("clinic", 100.0, 0.0),),
+        ),
+        timestep_hours=0.5,
+    )
+    restored = manager.execute(
+        CoordinatedDispatchRequest(
+            pv_active_kw=40.0,
+            pv_available_kw=40.0,
+            loads=(
+                LoadDispatchSetpoint(
+                    "clinic",
+                    100.0,
+                    0.0,
+                    interrupted.adjusted.loads[0].served_fraction,
+                ),
+            ),
+        ),
+        timestep_hours=0.5,
+    )
+    violations = [
+        item for item in restored.constraint_violations
+        if item.kind == "maximum_interruption_duration"
+    ]
+
+    assert restored.adjusted.loads[0].served_fraction == pytest.approx(0.4)
+    assert restored.active_power_balance_residual_kw == pytest.approx(0.0)
+    assert violations
+
+
+def test_expired_load_is_shed_only_as_needed_for_network_feasibility() -> None:
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=18,
+        active_power_kw=100.0,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        max_interruption_duration_hours=0.5,
+    )
+
+    def network_validator(request):
+        served_kw = sum(
+            item.demand_active_kw * item.served_fraction for item in request.loads
+        )
+        if served_kw > 60.0 + 1e-9:
+            return (DispatchConstraintViolation("voltage", "bus-18", served_kw, 60.0, served_kw - 60.0),)
+        return ()
+
+    manager = CoordinatedDispatchPipeline((load,), network_validator=network_validator)
+    interrupted = manager.execute(
+        CoordinatedDispatchRequest(
+            loads=(LoadDispatchSetpoint("clinic", 100.0, 0.0),),
+        ),
+        timestep_hours=0.5,
+    )
+    restored = manager.execute(
+        CoordinatedDispatchRequest(
+            pv_active_kw=100.0,
+            pv_available_kw=100.0,
+            loads=(
+                LoadDispatchSetpoint(
+                    "clinic",
+                    100.0,
+                    0.0,
+                    interrupted.adjusted.loads[0].served_fraction,
+                ),
+            ),
+        ),
+        timestep_hours=0.5,
+    )
+
+    assert restored.adjusted.loads[0].served_fraction == pytest.approx(0.6)
+    assert restored.active_power_balance_residual_kw == pytest.approx(0.0)
+    assert any(item.kind == "maximum_interruption_duration" for item in restored.constraint_violations)

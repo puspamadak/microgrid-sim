@@ -182,6 +182,25 @@ class OptimizationEMSController:
             import_limit = finite_import_bound
         if not isfinite(export_limit):
             export_limit = finite_export_bound
+        load_specs_by_id = {spec.id: spec for spec in context.load_specs}
+        ordered_specs = tuple(
+            load_specs_by_id[load.load_id]
+            for load in loads
+            if load.load_id in load_specs_by_id
+        )
+        elapsed_by_id = dict(context.interruption_duration_hours_by_load)
+        first_step_minimums = tuple(
+            (
+                spec.max_served_fraction
+                if (
+                    spec.max_interruption_duration_hours is not None
+                    and elapsed_by_id.get(spec.id, 0.0) + 1e-9
+                    >= spec.max_interruption_duration_hours
+                )
+                else spec.min_served_fraction
+            )
+            for spec in ordered_specs
+        )
         return EMSOptimizationInputs(
             load_by_priority_kw=profiles,
             pv_available_kw=(context.pv_available_kw,) * horizon_steps,
@@ -195,9 +214,12 @@ class OptimizationEMSController:
             grid_export_limit_kw=export_limit if context.grid_available else 0.0,
             islanded=not context.grid_available,
             load_priority_weights=tuple(
-                spec.priority_weight for spec in context.load_specs
-            ) if context.load_specs else (),
-            load_specs=context.load_specs,
+                spec.priority_weight for spec in ordered_specs
+            ) if ordered_specs else (),
+            load_first_step_min_served_fractions=(
+                first_step_minimums if ordered_specs else ()
+            ),
+            load_specs=ordered_specs,
             statcoms=context.statcoms,
             conventional_generator=context.conventional_generator,
             generator_available_kw=(

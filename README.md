@@ -155,6 +155,7 @@ loads:
     priority_weight: 5
     min_served_fraction: 0.0
     interruptible: true
+    max_interruption_duration_hours: 2.0
 ```
 
 The rule-based EMS sheds lower numerical weights first and supports partial shedding within
@@ -162,7 +163,11 @@ the configured minimum and maximum served fractions. Non-interruptible loads can
 Simulation results include per-load shed power and served fractions in `timeseries.csv`. The
 optimizer uses the same weighted continuous shedding variables and exposes weighted unserved
 energy in kWh. Demand-response shifting is tracked separately; shifted energy must be recovered
-or explicitly cancelled.
+or explicitly cancelled. A maximum interruption duration applies to continuous time below the
+load's `max_served_fraction` and resets when that fraction is restored. At the limit, both EMS
+controllers request restoration through the shared coordinator; any remaining supply or network
+infeasibility is reported rather than hidden. An unset duration disables this constraint; zero
+is invalid.
 
 ## Coordinated Dispatch
 

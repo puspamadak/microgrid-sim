@@ -173,6 +173,11 @@ class CoordinatedDispatchPipeline:
         self.demand_response_results: list[DemandResponseResult] = []
         self._demand_response_totals: dict[str, tuple[float, float, float]] = {}
 
+    @property
+    def interruption_duration_hours_by_load(self) -> tuple[tuple[str, float], ...]:
+        """Return continuous interruption durations tracked by this coordinator."""
+        return tuple(sorted(self._interrupted_hours.items()))
+
     def apply_scheduled_demand_response(
         self,
         loads: tuple[LoadDispatchSetpoint, ...],
@@ -266,8 +271,13 @@ class CoordinatedDispatchPipeline:
             timestep_hours=timestep_hours,
         )
         scheduled_request = replace(request, loads=scheduled_loads)
+        scheduled_request, restoration_requested = self._restore_expired_loads(
+            scheduled_request
+        )
         scheduled_request = self._balance_grid_reactive(scheduled_request)
         accepted = self._apply_supply_limits(scheduled_request)
+        if restoration_requested:
+            accepted = self._rebalance_active(accepted)
         accepted, shortages = self._apply_shedding(accepted, timestep_hours)
         accepted = self._balance_grid_reactive(accepted)
 
@@ -334,7 +344,8 @@ class CoordinatedDispatchPipeline:
                 (item for item in self.load_specs if item.id == load.load_id),
                 None,
             )
-            if load.served_fraction < 1.0 - 1e-9:
+            required_fraction = spec.max_served_fraction if spec is not None else 1.0
+            if load.served_fraction < required_fraction - 1e-9:
                 interrupted_hours = (
                     self._interrupted_hours.get(load.load_id, 0.0)
                     + timestep_hours
@@ -342,6 +353,7 @@ class CoordinatedDispatchPipeline:
                 if (
                     spec is not None
                     and spec.max_interruption_duration_hours is not None
+                    and load.served_fraction < spec.max_served_fraction - 1e-9
                     and interrupted_hours
                     > spec.max_interruption_duration_hours + 1e-9
                 ):
@@ -393,6 +405,31 @@ class CoordinatedDispatchPipeline:
             feasible=feasible,
             demand_response=tuple(self.demand_response_results),
         )
+
+    def _restore_expired_loads(
+        self,
+        request: CoordinatedDispatchRequest,
+    ) -> tuple[CoordinatedDispatchRequest, bool]:
+        """Request required service for expired continuous interruptions."""
+        specs = {spec.id: spec for spec in self.load_specs}
+        loads: list[LoadDispatchSetpoint] = []
+        restoration_requested = False
+        for load in request.loads:
+            spec = specs.get(load.load_id)
+            if (
+                spec is None
+                or spec.max_interruption_duration_hours is None
+                or load.served_fraction >= spec.max_served_fraction - 1e-9
+                or self._interrupted_hours.get(load.load_id, 0.0) + 1e-9
+                < spec.max_interruption_duration_hours
+            ):
+                loads.append(load)
+                continue
+            loads.append(
+                replace(load, served_fraction=spec.max_served_fraction)
+            )
+            restoration_requested = True
+        return replace(request, loads=tuple(loads)), restoration_requested
 
     def _balance_grid_reactive(
         self, request: CoordinatedDispatchRequest
@@ -494,11 +531,9 @@ class CoordinatedDispatchPipeline:
                         if (
                             specs_by_id[load.load_id].max_interruption_duration_hours
                             is not None
-                            and load.served_fraction < 1.0 - 1e-9
                             and self._interrupted_hours.get(load.load_id, 0.0)
-                            + timestep_hours
-                            > specs_by_id[load.load_id].max_interruption_duration_hours
                             + 1e-9
+                            >= specs_by_id[load.load_id].max_interruption_duration_hours
                         )
                         else (
                             min(1.0, specs_by_id[load.load_id].min_served_fraction / load.served_fraction)
@@ -538,6 +573,58 @@ class CoordinatedDispatchPipeline:
             )
             for load, recommendation in zip(request.loads, recommendations)
         )
+        first_remaining = max(
+            0.0,
+            demand
+            + sink
+            - supply
+            - sum(
+                source.demand_active_kw
+                * (source.served_fraction - result.served_fraction)
+                for source, result in zip(request.loads, loads)
+            ),
+        )
+        if first_remaining > 1e-9:
+            expired_specs: list[PriorityLoadSpec] = []
+            expired_demand: list[float] = []
+            for load, served_load in zip(request.loads, loads):
+                spec = specs_by_id[load.load_id]
+                expired = (
+                    spec.max_interruption_duration_hours is not None
+                    and load.served_fraction
+                    >= spec.max_served_fraction - 1e-9
+                    and self._interrupted_hours.get(load.load_id, 0.0)
+                    + 1e-9
+                    >= spec.max_interruption_duration_hours
+                )
+                expired_specs.append(
+                    spec.model_copy(
+                        update={
+                            "min_served_fraction": (
+                                min(1.0, spec.min_served_fraction / load.served_fraction)
+                                if expired and load.served_fraction > 0
+                                else 1.0
+                            ),
+                            "max_served_fraction": 1.0,
+                            "interruptible": expired and spec.interruptible,
+                        }
+                    )
+                )
+                expired_demand.append(
+                    load.demand_active_kw * served_load.served_fraction
+                )
+            fallback = LoadPriorityManager().recommend_shedding(
+                expired_specs,
+                tuple(expired_demand),
+                first_remaining,
+            )
+            loads = tuple(
+                replace(
+                    load,
+                    served_fraction=load.served_fraction * recommendation.served_fraction,
+                )
+                for load, recommendation in zip(loads, fallback)
+            )
         adjusted = replace(request, loads=loads)
         remaining = max(
             0.0,
@@ -545,8 +632,9 @@ class CoordinatedDispatchPipeline:
             + sink
             - supply
             - sum(
-                load.demand_active_kw * (1.0 - load.served_fraction)
-                for load in loads
+                source.demand_active_kw
+                * (source.served_fraction - result.served_fraction)
+                for source, result in zip(request.loads, loads)
             ),
         )
         violations = ()
@@ -571,6 +659,18 @@ class CoordinatedDispatchPipeline:
         ordered = sorted(
             range(len(request.loads)),
             key=lambda index: (
+                1
+                if (
+                    specs_by_id.get(request.loads[index].load_id) is not None
+                    and specs_by_id[request.loads[index].load_id].max_interruption_duration_hours
+                    is not None
+                    and self._interrupted_hours.get(
+                        request.loads[index].load_id, 0.0
+                    )
+                    + 1e-9
+                    >= specs_by_id[request.loads[index].load_id].max_interruption_duration_hours
+                )
+                else 0,
                 specs_by_id[request.loads[index].load_id].priority_weight
                 if request.loads[index].load_id in specs_by_id
                 else 0.0,
@@ -581,14 +681,6 @@ class CoordinatedDispatchPipeline:
         for index in ordered:
             spec = specs_by_id.get(loads[index].load_id)
             if spec is None or not spec.interruptible:
-                continue
-            if (
-                spec.max_interruption_duration_hours is not None
-                and loads[index].served_fraction < 1.0 - 1e-9
-                and self._interrupted_hours.get(loads[index].load_id, 0.0)
-                + timestep_hours
-                > spec.max_interruption_duration_hours + 1e-9
-            ):
                 continue
             load = loads[index]
             target = max(spec.min_served_fraction, load.served_fraction - 0.05)
@@ -697,7 +789,7 @@ class CoordinatedDispatchPipeline:
             self._recovery_remaining_hours[load_id] = remaining
         previous = dict(available_served_fractions)
         for spec in self.load_specs:
-            if previous.get(spec.id, 1.0) < 1.0 - 1e-9:
+            if previous.get(spec.id, 1.0) < spec.max_served_fraction - 1e-9:
                 self._interrupted_hours[spec.id] = (
                     self._interrupted_hours.get(spec.id, 0.0) + elapsed_hours
                 )

@@ -109,7 +109,11 @@ def household_load_profile(
 
 
 class PriorityLoadSpec(BaseModel):
-    """A controllable electrical load with a numerical shedding priority."""
+    """A controllable load with shedding priority and continuous interruption limits.
+
+    Interruption duration resets once ``max_served_fraction`` is restored;
+    ``None`` disables the maximum-duration constraint.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 

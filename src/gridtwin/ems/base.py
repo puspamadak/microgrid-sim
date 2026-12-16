@@ -75,6 +75,7 @@ class EMSContext:
     conventional_generator: ConventionalGeneratorSpec | None = None
     generator_available_kw: float = 0.0
     carbon_price_per_kg: float = 0.0
+    interruption_duration_hours_by_load: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
         if self.time_hours < 0 or not isfinite(self.time_hours):
@@ -115,11 +116,19 @@ class EMSContext:
             raise ValueError("voltage support limits must be positive and ordered")
         if not 0 < self.restoration_fraction_per_step <= 1:
             raise ValueError("restoration_fraction_per_step must be in (0, 1]")
+        duration_ids = [load_id for load_id, _ in self.interruption_duration_hours_by_load]
+        if len(duration_ids) != len(set(duration_ids)) or any(
+            not load_id or not isfinite(duration) or duration < 0
+            for load_id, duration in self.interruption_duration_hours_by_load
+        ):
+            raise ValueError("interruption durations require unique ids and finite nonnegative hours")
         if self.load_specs:
             spec_ids = [spec.id for spec in self.load_specs]
             dispatch_ids = [load.load_id for load in self.loads]
             if len(spec_ids) != len(set(spec_ids)) or set(spec_ids) != set(dispatch_ids):
                 raise ValueError("load_specs must match the dispatch load ids uniquely")
+            if not set(duration_ids).issubset(spec_ids):
+                raise ValueError("interruption durations must reference configured loads")
 
 
 @dataclass(frozen=True)

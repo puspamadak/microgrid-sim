@@ -46,6 +46,7 @@ class EMSOptimizationInputs:
     load_priority_weights: tuple[float, ...] = ()
     load_min_served_fractions: tuple[float, ...] = ()
     load_max_served_fractions: tuple[float, ...] = ()
+    load_first_step_min_served_fractions: tuple[float, ...] = ()
     load_interruptible: tuple[bool, ...] = ()
     load_specs: tuple[PriorityLoadSpec, ...] = ()
     statcoms: tuple[STATCOMSpec, ...] = ()
@@ -112,6 +113,11 @@ class EMSOptimizationInputs:
             ("load_priority_weights", self.load_priority_weights, float),
             ("load_min_served_fractions", self.load_min_served_fractions, float),
             ("load_max_served_fractions", self.load_max_served_fractions, float),
+            (
+                "load_first_step_min_served_fractions",
+                self.load_first_step_min_served_fractions,
+                float,
+            ),
             ("load_interruptible", self.load_interruptible, bool),
         ):
             if values and len(values) != priority_count:
@@ -145,6 +151,11 @@ class EMSOptimizationInputs:
             not 0 <= value <= 1 for value in self.load_max_served_fractions
         ):
             raise ValueError("load_max_served_fractions must be between 0 and 1")
+        if self.load_first_step_min_served_fractions and any(
+            not 0 <= value <= 1
+            for value in self.load_first_step_min_served_fractions
+        ):
+            raise ValueError("load_first_step_min_served_fractions must be between 0 and 1")
 
     @property
     def horizon_steps(self) -> int:
@@ -223,7 +234,13 @@ class EMSOptimizationProblem:
             for priority, profile in enumerate(inputs.load_by_priority_kw):
                 if inputs.load_specs:
                     spec = inputs.load_specs[priority]
-                    minimum = spec.min_served_fraction
+                    minimum = max(
+                        spec.min_served_fraction,
+                        inputs.load_first_step_min_served_fractions[priority]
+                        if timestep == 0
+                        and inputs.load_first_step_min_served_fractions
+                        else 0.0,
+                    )
                     maximum = spec.max_served_fraction
                     interruptible = spec.interruptible
                 else:
@@ -393,21 +410,16 @@ class EMSOptimizationProblem:
             )
             vector[p_index] = min(p_max, max(p_min, vector[p_index]))
             power = vector[p_index]
-            previous_battery_power = power
             soc = inputs.battery.energy_after_self_discharge_kwh(
                 soc * inputs.battery.capacity_kwh,
                 inputs.timestep_hours,
             ) / inputs.battery.capacity_kwh
-            if power >= 0:
-                soc -= power * inputs.timestep_hours / (
-                    inputs.battery.discharge_efficiency * inputs.battery.capacity_kwh
-                )
-            else:
-                soc += -power * inputs.timestep_hours * inputs.battery.charge_efficiency / inputs.battery.capacity_kwh
+            soc_after_self_discharge = soc
             if inputs.battery.inverter is not None:
                 q_index = int(self._indices[t]["battery_q"])
                 q_min, q_max = inputs.battery.inverter.reactive_bounds_kvar(power)
                 vector[q_index] = min(q_max, max(q_min, vector[q_index]))
+            generator_upper = 0.0
             if inputs.conventional_generator is not None:
                 index = int(self._indices[t]["conventional_generator"])
                 available = (
@@ -432,6 +444,7 @@ class EMSOptimizationProblem:
                         lower,
                         previous - generator.ramp_down_kw_per_hour * inputs.timestep_hours,
                     )
+                generator_upper = upper
                 vector[index] = min(upper, max(lower, vector[index]))
             for statcom_index, statcom in enumerate(inputs.statcoms):
                 q_index = self._indices[t]["statcom_q"][statcom_index]  # type: ignore[index]
@@ -477,6 +490,66 @@ class EMSOptimizationProblem:
             vector[grid_import_index] = 0.0
             vector[grid_export_index] = 0.0
             if net_demand >= 0:
+                restoration_floor = (
+                    t == 0
+                    and bool(inputs.load_first_step_min_served_fractions)
+                    and any(
+                        inputs.load_first_step_min_served_fractions[index]
+                        > (
+                            inputs.load_specs[index].min_served_fraction
+                            if inputs.load_specs
+                            else 0.0
+                        )
+                        for index in range(
+                            len(inputs.load_first_step_min_served_fractions)
+                        )
+                    )
+                )
+                if restoration_floor:
+                    for name in ("pv_used", "wind_used"):
+                        index = int(self._indices[t][name])
+                        addition = min(
+                            self.variables[index].upper_bound - vector[index],
+                            net_demand,
+                        )
+                        vector[index] += addition
+                        net_demand -= addition
+                        if net_demand <= inputs.balance_tolerance_kw:
+                            break
+                    if (
+                        net_demand > inputs.balance_tolerance_kw
+                        and inputs.conventional_generator is not None
+                    ):
+                        generator_index = int(
+                            self._indices[t]["conventional_generator"]
+                        )
+                        increase = min(
+                            max(0.0, generator_upper - vector[generator_index]),
+                            net_demand,
+                        )
+                        vector[generator_index] += increase
+                        net_demand -= increase
+                    battery_index = int(self._indices[t]["battery_power"])
+                    if net_demand > inputs.balance_tolerance_kw and vector[battery_index] < 0:
+                        charge_reduction = min(
+                            -vector[battery_index],
+                            net_demand,
+                        )
+                        vector[battery_index] += charge_reduction
+                        net_demand -= charge_reduction
+                    if net_demand > inputs.balance_tolerance_kw:
+                        discharge = min(
+                            max(0.0, p_max - vector[battery_index]),
+                            net_demand,
+                        )
+                        vector[battery_index] += discharge
+                        net_demand -= discharge
+                    if inputs.battery.inverter is not None:
+                        q_index = int(self._indices[t]["battery_q"])
+                        q_min, q_max = inputs.battery.inverter.reactive_bounds_kvar(
+                            vector[battery_index]
+                        )
+                        vector[q_index] = min(q_max, max(q_min, vector[q_index]))
                 import_limit = 0.0 if inputs.islanded else inputs.grid_import_limit_kw
                 vector[grid_import_index] = min(net_demand, import_limit)
                 shortage = net_demand - vector[grid_import_index]
@@ -508,6 +581,21 @@ class EMSOptimizationProblem:
                     curtailed = min(vector[index], surplus)
                     vector[index] -= curtailed
                     surplus -= curtailed
+            final_power = vector[p_index]
+            if final_power >= 0:
+                soc = soc_after_self_discharge - (
+                    final_power
+                    * inputs.timestep_hours
+                    / (inputs.battery.discharge_efficiency * inputs.battery.capacity_kwh)
+                )
+            else:
+                soc = soc_after_self_discharge + (
+                    -final_power
+                    * inputs.timestep_hours
+                    * inputs.battery.charge_efficiency
+                    / inputs.battery.capacity_kwh
+                )
+            previous_battery_power = final_power
 
         return tuple(vector)
 

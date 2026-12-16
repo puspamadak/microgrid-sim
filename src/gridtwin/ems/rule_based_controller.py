@@ -70,7 +70,6 @@ class RuleBasedEMS(EMSController):
 
     def __init__(self, config: RuleBasedEMSConfig = RuleBasedEMSConfig()) -> None:
         self.config = config
-        self._interrupted_hours: dict[str, float] = {}
 
     def dispatch(self, context: EMSContext) -> EMSDecision:
         rules: list[str] = ["safety: renewable and storage capability bounds"]
@@ -319,15 +318,7 @@ class RuleBasedEMS(EMSController):
         )
         loads = list(context.loads)
         load_specs = {spec.id: spec for spec in context.load_specs}
-        for load in loads:
-            fraction = previous.get(load.load_id, load.served_fraction)
-            if fraction < 1.0 - 1e-9:
-                self._interrupted_hours[load.load_id] = (
-                    self._interrupted_hours.get(load.load_id, 0.0)
-                    + context.timestep_hours
-                )
-            else:
-                self._interrupted_hours.pop(load.load_id, None)
+        interrupted_hours = dict(context.interruption_duration_hours_by_load)
         for index in sorted(
             range(len(loads)),
             key=lambda item: (
@@ -336,7 +327,7 @@ class RuleBasedEMS(EMSController):
                     load_specs.get(loads[item].load_id) is not None
                     and load_specs[loads[item].load_id].max_interruption_duration_hours
                     is not None
-                    and self._interrupted_hours.get(loads[item].load_id, 0.0)
+                    and interrupted_hours.get(loads[item].load_id, 0.0)
                     >= load_specs[loads[item].load_id].max_interruption_duration_hours
                 )
                 else 1,
@@ -350,19 +341,27 @@ class RuleBasedEMS(EMSController):
         ):
             load = loads[index]
             fraction = previous.get(load.load_id, load.served_fraction)
-            if fraction >= 1.0 - 1e-9:
+            spec = load_specs.get(load.load_id)
+            required_fraction = spec.max_served_fraction if spec is not None else 1.0
+            if fraction >= required_fraction - 1e-9:
                 continue
-            spec = next(
-                (item for item in context.load_specs if item.id == load.load_id),
-                None,
-            )
             if spec is not None and spec.recovery_delay_hours is not None:
-                elapsed = self._interrupted_hours.get(load.load_id, 0.0)
+                elapsed = interrupted_hours.get(load.load_id, 0.0)
                 if elapsed < spec.recovery_delay_hours:
                     continue
-            next_fraction = min(
-                1.0,
-                fraction + self.config.restoration_fraction_per_step,
+            expired = (
+                spec is not None
+                and spec.max_interruption_duration_hours is not None
+                and interrupted_hours.get(load.load_id, 0.0)
+                >= spec.max_interruption_duration_hours
+            )
+            next_fraction = (
+                required_fraction
+                if expired
+                else min(
+                    required_fraction,
+                    fraction + self.config.restoration_fraction_per_step,
+                )
             )
             loads[index] = LoadDispatchSetpoint(
                 load.load_id,

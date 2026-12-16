@@ -151,6 +151,7 @@ def test_ac_shedding_updates_dispatch_energy_and_network_input() -> None:
         reactive_power_kvar=50.0,
         priority_weight=100.0,
         min_served_fraction=0.0,
+        max_interruption_duration_hours=0.5,
     )
     config = _config(loads=(load,))
     profiles = {"load_kw": (100.0,), "load_profiles_kw": ((100.0,),)}
@@ -207,6 +208,10 @@ def test_ac_shedding_updates_dispatch_energy_and_network_input() -> None:
     assert final.served_load_kw == pytest.approx((95.0,))
     assert final.grid_import_kw == pytest.approx((95.0,))
     assert final.power_balance_error_kw == pytest.approx((0.0,))
+    assert any(
+        item.kind == "maximum_interruption_duration"
+        for item in final.operating_constraint_violations
+    )
 
 
 def test_islanded_statcom_q_is_included_before_load_shedding() -> None:

@@ -208,6 +208,7 @@ def test_rule_ems_restoration_waits_for_configured_delay() -> None:
         timestep_hours=0.5,
         load_specs=(spec,),
         previous_dispatch=previous,
+        interruption_duration_hours_by_load=(("flexible", 0.5),),
     )
     first = controller.dispatch(first_context)
     assert first.dispatch.loads[0].served_fraction == pytest.approx(0.2)
@@ -217,6 +218,7 @@ def test_rule_ems_restoration_waits_for_configured_delay() -> None:
         time_hours=0.5,
         loads=first.dispatch.loads,
         previous_dispatch=first.dispatch,
+        interruption_duration_hours_by_load=(("flexible", 1.0),),
     )
     second = controller.dispatch(second_context)
     assert second.dispatch.loads[0].served_fraction == pytest.approx(0.45)
@@ -253,6 +255,7 @@ def test_rule_ems_prioritizes_load_reaching_maximum_interruption() -> None:
         timestep_hours=0.5,
         load_specs=specs,
         previous_dispatch=previous,
+        interruption_duration_hours_by_load=(("urgent", 0.5),),
     )
 
     decision = RuleBasedEMS(
@@ -262,7 +265,7 @@ def test_rule_ems_prioritizes_load_reaching_maximum_interruption() -> None:
         load.load_id: load.served_fraction for load in decision.dispatch.loads
     }
 
-    assert fractions["urgent"] == pytest.approx(0.45)
+    assert fractions["urgent"] == pytest.approx(1.0)
     assert fractions["standard"] == pytest.approx(0.2)
 
 
@@ -314,6 +317,34 @@ def test_controller_integrates_with_full_simulation_and_records_trace() -> None:
     assert result.power_balance_error_kw == pytest.approx((0,))
     assert result.ems_decision_trace
     assert result.ems_decision_trace[0][0] == 0
+
+
+def test_rule_controller_restores_load_at_interruption_limit_in_simulation() -> None:
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=5,
+        active_power_kw=100.0,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        max_interruption_duration_hours=0.5,
+    )
+    result = TimeSeriesMicrogridSimulator(
+        ems_controller=RuleBasedEMS()
+    ).simulate(
+        MicrogridInput(
+            load_kw=(100.0, 100.0),
+            renewable_generation_kw=(0.0, 100.0),
+            pv_generation_kw=(0.0, 100.0),
+            timestep_hours=0.5,
+            grid_import_limit_kw=0.0,
+            load_specs=(load,),
+            load_profiles_kw=((100.0, 100.0),),
+        )
+    )
+
+    assert result.load_served_fraction[0][0] == 0.0
+    assert result.load_served_fraction[1][0] == 1.0
+    assert result.unserved_load_kw[1] == pytest.approx(0.0)
 
 
 def test_islanded_simulation_with_controller_disables_grid() -> None:

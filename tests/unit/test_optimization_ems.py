@@ -69,6 +69,70 @@ def test_optimizer_ems_uses_persistence_horizon_and_receding_solves() -> None:
     assert len(controller.records_as_dicts()) == 2
 
 
+def test_optimizer_enforces_expired_interruption_floor() -> None:
+    base = ems_context()
+    spec = base.load_specs[0].model_copy(update={
+        "min_served_fraction": 0.0,
+        "max_interruption_duration_hours": 0.5,
+    })
+    expired = replace(
+        base,
+        loads=(LoadDispatchSetpoint("load", 4.0, 0.0, 0.0),),
+        load_specs=(spec,),
+        pv_available_kw=4.0,
+        grid_import_limit_kw=0.0,
+        interruption_duration_hours_by_load=(("load", 0.5),),
+    )
+    inputs = OptimizationEMSController._problem(expired, 1)
+    problem = EMSOptimizationProblem(inputs)
+    shed_index = next(
+        index for index, variable in enumerate(problem.variables)
+        if variable.name == "load_shed_priority_0[0]"
+    )
+    assert problem.variables[shed_index].upper_bound == 0.0
+
+    controller = OptimizationEMSController(
+        algorithm="pso",
+        random_seed=29,
+        population_size=4,
+        iterations=1,
+        horizon_steps=1,
+    )
+    decision = controller.dispatch(expired)
+    assert decision.dispatch.loads[0].served_fraction == pytest.approx(1.0)
+
+
+def test_optimizer_reports_infeasibility_when_expired_load_cannot_be_restored() -> None:
+    base = ems_context()
+    spec = base.load_specs[0].model_copy(update={
+        "active_power_kw": 1000.0,
+        "min_served_fraction": 0.0,
+        "max_interruption_duration_hours": 0.5,
+    })
+    expired = replace(
+        base,
+        operating_mode=OperatingMode.ISLANDED,
+        grid_available=False,
+        grid_import_limit_kw=0.0,
+        grid_export_limit_kw=0.0,
+        loads=(LoadDispatchSetpoint("load", 1000.0, 0.0, 0.0),),
+        load_specs=(spec,),
+        pv_available_kw=0.0,
+        interruption_duration_hours_by_load=(("load", 0.5),),
+    )
+    controller = OptimizationEMSController(
+        algorithm="pso",
+        random_seed=31,
+        population_size=4,
+        iterations=1,
+        horizon_steps=1,
+    )
+
+    decision = controller.dispatch(expired)
+
+    assert any(item.startswith("infeasible_candidate:") for item in decision.rules_applied)
+
+
 def test_unavoidable_infeasibility_is_returned_in_trace_and_record() -> None:
     current = ems_context()
     island = replace(
@@ -113,6 +177,41 @@ def test_optimization_controller_integrates_with_physical_simulation() -> None:
     ))
     assert len(result.battery_power_kw) == 2
     assert len(controller.records) == 2
+
+
+def test_optimization_controller_restores_expired_load_in_simulation() -> None:
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=5,
+        active_power_kw=100.0,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        max_interruption_duration_hours=0.5,
+    )
+    controller = OptimizationEMSController(
+        algorithm="pso",
+        random_seed=37,
+        population_size=4,
+        iterations=1,
+        horizon_steps=1,
+    )
+    result = TimeSeriesMicrogridSimulator(ems_controller=controller).simulate(
+        MicrogridInput(
+            load_kw=(100.0, 100.0),
+            renewable_generation_kw=(0.0, 100.0),
+            pv_generation_kw=(0.0, 100.0),
+            timestep_hours=0.5,
+            battery=battery(),
+            initial_soc=0.1,
+            grid_import_limit_kw=0.0,
+            load_specs=(load,),
+            load_profiles_kw=((100.0, 100.0),),
+        )
+    )
+
+    assert result.load_served_fraction[0][0] < 1.0
+    assert result.load_served_fraction[1][0] == pytest.approx(1.0)
+    assert result.unserved_load_kw[1] == pytest.approx(0.0)
 
 
 def test_nsga2_requires_multiobjective_and_scales_are_validated() -> None:

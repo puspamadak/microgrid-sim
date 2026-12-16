@@ -45,7 +45,12 @@ from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
 from gridtwin.core.types import MicrogridInput, SimulationResult
 from gridtwin.simulation.profiles import synthetic_profiles
 from gridtwin.reporting.report import RESULT_SCHEMA_VERSION, build_simulation_summary
-from gridtwin.core.operating import FaultEvent, GridModeEvent, OperatingModeError
+from gridtwin.core.operating import (
+    FaultEvent,
+    GridModeEvent,
+    OperatingConstraintViolation,
+    OperatingModeError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -957,6 +962,39 @@ def _synchronize_simulation_from_network(
             - snapshot.total_active_losses_kw
         )
 
+    operating_violations = list(simulation.operating_constraint_violations)
+    if (
+        config.loads
+        and len(simulation.load_served_fraction) == config.time_steps
+        and all(len(row) == len(config.loads) for row in simulation.load_served_fraction)
+    ):
+        operating_violations = [
+            item
+            for item in operating_violations
+            if item.kind != "maximum_interruption_duration"
+        ]
+        timestep_hours = config.timestep_minutes / 60.0
+        for load_index, load in enumerate(config.loads):
+            maximum = load.max_interruption_duration_hours
+            if maximum is None:
+                continue
+            interrupted_hours = 0.0
+            for step, row in enumerate(simulation.load_served_fraction):
+                if row[load_index] >= load.max_served_fraction - 1e-9:
+                    interrupted_hours = 0.0
+                    continue
+                interrupted_hours += timestep_hours
+                if interrupted_hours > maximum + 1e-9:
+                    operating_violations.append(
+                        OperatingConstraintViolation(
+                            step,
+                            "maximum_interruption_duration",
+                            interrupted_hours,
+                            maximum,
+                            interrupted_hours - maximum,
+                        )
+                    )
+
     return replace(
         simulation,
         grid_import_kw=tuple(imports),
@@ -972,6 +1010,7 @@ def _synchronize_simulation_from_network(
         statcom_reactive_kvar=tuple(tuple(row) for row in statcom_q),
         load_shedding_kw=tuple(tuple(row) for row in shedding),
         power_balance_error_kw=tuple(balance),
+        operating_constraint_violations=tuple(operating_violations),
     )
 
 

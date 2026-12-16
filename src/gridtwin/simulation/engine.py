@@ -608,6 +608,11 @@ class TimeSeriesMicrogridSimulator:
                     ) if inputs.network_candidate_evaluator is not None else None,
                     conventional_generator=inputs.conventional_generator,
                     generator_available_kw=generator_available_kw,
+                    interruption_duration_hours_by_load=(
+                        coordinated_pipeline.interruption_duration_hours_by_load
+                        if coordinated_pipeline is not None
+                        else ()
+                    ),
                 )
                 decision = self.ems_controller.dispatch(context)
                 controller_dispatch = decision.dispatch
@@ -958,6 +963,16 @@ class TimeSeriesMicrogridSimulator:
                     ),
                     timestep_hours=inputs.timestep_hours,
                     time_hours=step * inputs.timestep_hours,
+                )
+                operating_violations.extend(
+                    OperatingConstraintViolation(
+                        step,
+                        violation.kind,
+                        violation.measured,
+                        violation.limit,
+                        violation.excess,
+                    )
+                    for violation in dispatch.constraint_violations
                 )
                 step_demand_response = dispatch.demand_response
                 if controller_dispatch is not None:
