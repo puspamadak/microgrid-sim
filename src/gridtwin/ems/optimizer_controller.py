@@ -394,8 +394,10 @@ class EMSOptimizationProblem:
             vector[p_index] = min(p_max, max(p_min, vector[p_index]))
             power = vector[p_index]
             previous_battery_power = power
-            retention = (1.0 - inputs.battery.self_discharge_rate_per_hour) ** inputs.timestep_hours
-            soc *= retention
+            soc = inputs.battery.energy_after_self_discharge_kwh(
+                soc * inputs.battery.capacity_kwh,
+                inputs.timestep_hours,
+            ) / inputs.battery.capacity_kwh
             if power >= 0:
                 soc -= power * inputs.timestep_hours / (
                     inputs.battery.discharge_efficiency * inputs.battery.capacity_kwh
@@ -528,10 +530,12 @@ class EMSOptimizationProblem:
     def _soc_trajectory(self, decision: tuple[float, ...]) -> tuple[float, ...]:
         inputs = self.inputs
         soc = inputs.initial_soc
-        retention = (1.0 - inputs.battery.self_discharge_rate_per_hour) ** inputs.timestep_hours
         trajectory: list[float] = []
         for timestep in range(inputs.horizon_steps):
-            soc *= retention
+            soc = inputs.battery.energy_after_self_discharge_kwh(
+                soc * inputs.battery.capacity_kwh,
+                inputs.timestep_hours,
+            ) / inputs.battery.capacity_kwh
             power = self._value(decision, timestep, "battery_power")
             if power >= 0:
                 soc -= power * inputs.timestep_hours / (

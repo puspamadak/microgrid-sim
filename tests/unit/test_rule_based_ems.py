@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from gridtwin.components.battery import BatterySpec
@@ -184,6 +186,84 @@ def test_restoration_is_incremental_and_preserves_priority_order() -> None:
 
     assert decision.dispatch.loads[0].served_fraction == 1
     assert decision.dispatch.loads[1].served_fraction == pytest.approx(0.45)
+
+
+def test_rule_ems_restoration_waits_for_configured_delay() -> None:
+    spec = PriorityLoadSpec(
+        id="flexible",
+        bus=5,
+        active_power_kw=100.0,
+        priority_weight=1.0,
+        min_served_fraction=0.0,
+        recovery_delay_hours=1.0,
+    )
+    previous = CoordinatedDispatchRequest(
+        loads=(LoadDispatchSetpoint("flexible", 100.0, 30.0, 0.2),)
+    )
+    controller = RuleBasedEMS(
+        RuleBasedEMSConfig(restoration_fraction_per_step=0.25)
+    )
+    first_context = replace(
+        context(loads=previous.loads),
+        timestep_hours=0.5,
+        load_specs=(spec,),
+        previous_dispatch=previous,
+    )
+    first = controller.dispatch(first_context)
+    assert first.dispatch.loads[0].served_fraction == pytest.approx(0.2)
+
+    second_context = replace(
+        first_context,
+        time_hours=0.5,
+        loads=first.dispatch.loads,
+        previous_dispatch=first.dispatch,
+    )
+    second = controller.dispatch(second_context)
+    assert second.dispatch.loads[0].served_fraction == pytest.approx(0.45)
+
+
+def test_rule_ems_prioritizes_load_reaching_maximum_interruption() -> None:
+    specs = (
+        PriorityLoadSpec(
+            id="standard",
+            bus=5,
+            active_power_kw=100.0,
+            priority_weight=100.0,
+            min_served_fraction=0.0,
+        ),
+        PriorityLoadSpec(
+            id="urgent",
+            bus=6,
+            active_power_kw=100.0,
+            priority_weight=1.0,
+            min_served_fraction=0.0,
+            recovery_delay_hours=0.5,
+            max_interruption_duration_hours=0.5,
+        ),
+    )
+    previous = CoordinatedDispatchRequest(
+        loads=(
+            LoadDispatchSetpoint("standard", 100.0, 0.0, 0.2),
+            LoadDispatchSetpoint("urgent", 100.0, 0.0, 0.2),
+        )
+    )
+    base = replace(
+        context(loads=()),
+        loads=previous.loads,
+        timestep_hours=0.5,
+        load_specs=specs,
+        previous_dispatch=previous,
+    )
+
+    decision = RuleBasedEMS(
+        RuleBasedEMSConfig(restoration_fraction_per_step=0.25)
+    ).dispatch(base)
+    fractions = {
+        load.load_id: load.served_fraction for load in decision.dispatch.loads
+    }
+
+    assert fractions["urgent"] == pytest.approx(0.45)
+    assert fractions["standard"] == pytest.approx(0.2)
 
 
 def test_network_measurements_trigger_load_and_voltage_support_response() -> None:

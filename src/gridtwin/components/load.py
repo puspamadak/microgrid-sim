@@ -20,7 +20,13 @@ HouseholdLoadModel = Literal[
 
 
 class DemandResponseScheduleSpec(BaseModel):
-    """A time-bounded demand-response action in simulation hours."""
+    """A time-bounded demand-response action in simulation hours.
+
+    Shifted energy becomes eligible for recovery after
+    ``shifted_recovery_delay_hours``. A cancelled shifting schedule marks all
+    still-deferred energy as unrecoverable rather than inventing a fixed
+    cancellation quantity.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
@@ -143,6 +149,14 @@ class PriorityLoadSpec(BaseModel):
             raise ValueError("non-interruptible loads must have min_served_fraction equal to 1.0")
         if not self.interruptible and self.max_served_fraction != 1.0:
             raise ValueError("non-interruptible loads must have max_served_fraction equal to 1.0")
+        if (
+            self.max_interruption_duration_hours is not None
+            and self.recovery_delay_hours is not None
+            and self.max_interruption_duration_hours < self.recovery_delay_hours
+        ):
+            raise ValueError(
+                "max_interruption_duration_hours must be at least recovery_delay_hours"
+            )
         return self
 
     @property

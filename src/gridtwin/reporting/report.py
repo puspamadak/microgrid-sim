@@ -131,6 +131,7 @@ def build_simulation_summary(
                     "actual_reduction_energy_kwh": 0.0,
                     "deferred_energy_kwh": 0.0,
                     "recovered_energy_kwh": 0.0,
+                    "cancelled_energy_kwh": 0.0,
                     "unrecovered_energy_kwh": 0.0,
                     "compensation_cost": 0.0,
                 },
@@ -139,6 +140,7 @@ def build_simulation_summary(
             totals["actual_reduction_energy_kwh"] += item.actual_reduction_kw * timestep_hours
             totals["deferred_energy_kwh"] += item.deferred_energy_kwh
             totals["recovered_energy_kwh"] += item.recovered_energy_kwh
+            totals["cancelled_energy_kwh"] += item.cancelled_energy_kwh
             totals["unrecovered_energy_kwh"] = item.unrecovered_energy_kwh
             totals["compensation_cost"] += item.compensation_cost
 
@@ -151,7 +153,10 @@ def build_simulation_summary(
         for index, item in enumerate(config.statcoms)
         if index < len(simulation.statcom_reactive_kvar)
     }
-    unserved_energy = fsum(item["unserved_energy_kwh"] for item in load_metrics.values())
+    explicitly_allocated_unserved_energy = fsum(
+        item["unserved_energy_kwh"] for item in load_metrics.values()
+    )
+    unserved_energy = fsum(simulation.unserved_load_kw) * timestep_hours
     renewable_used = (
         fsum(simulation.pv_generation_kw) + fsum(simulation.wind_generation_kw)
     ) * timestep_hours
@@ -202,6 +207,15 @@ def build_simulation_summary(
         "timestep_hours": timestep_hours,
         "energy_kwh": {
             "load_demand": sum(simulation.load_kw) * timestep_hours,
+            "served_load": (
+                fsum(simulation.served_load_kw) * timestep_hours
+                if simulation.served_load_kw
+                else max(
+                    0.0,
+                    sum(simulation.load_kw) - sum(simulation.unserved_load_kw),
+                )
+                * timestep_hours
+            ),
             "pv_generation_used": sum(simulation.pv_generation_kw) * timestep_hours,
             "wind_generation_used": sum(simulation.wind_generation_kw) * timestep_hours,
             "conventional_generation": conventional_generation_kwh,
@@ -216,6 +230,11 @@ def build_simulation_summary(
             )
             * timestep_hours,
             "unserved": sum(simulation.unserved_load_kw) * timestep_hours,
+            "involuntary_unserved": sum(simulation.unserved_load_kw) * timestep_hours,
+            "demand_response_reduction": fsum(
+                item["actual_reduction_energy_kwh"]
+                for item in demand_response_by_load.values()
+            ),
             "renewable_generation_available": renewable_used + renewable_curtailed,
             "renewable_utilization": (
                 renewable_used / (renewable_used + renewable_curtailed)
@@ -226,6 +245,9 @@ def build_simulation_summary(
         },
         "load_priority": {
             "total_unserved_energy_kwh": unserved_energy,
+            "unallocated_unserved_energy_kwh": max(
+                0.0, unserved_energy - explicitly_allocated_unserved_energy
+            ),
             "weighted_unserved_energy_kwh": fsum(
                 item["weighted_unserved_energy_kwh"] for item in load_metrics.values()
             ),
@@ -246,6 +268,9 @@ def build_simulation_summary(
             ),
             "total_recovered_energy_kwh": fsum(
                 item["recovered_energy_kwh"] for item in demand_response_by_load.values()
+            ),
+            "total_cancelled_energy_kwh": fsum(
+                item["cancelled_energy_kwh"] for item in demand_response_by_load.values()
             ),
             "total_unrecovered_energy_kwh": fsum(
                 item["unrecovered_energy_kwh"] for item in demand_response_by_load.values()

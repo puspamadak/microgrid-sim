@@ -169,3 +169,81 @@ def test_scheduled_recovery_restores_deferred_energy_within_power_limit() -> Non
     assert recovered_demand == pytest.approx(11)
     assert recovered.recovered_energy_kwh == pytest.approx(0.5)
     assert recovered.unrecovered_energy_kwh == pytest.approx(0)
+
+
+def test_scheduled_shift_recovery_respects_each_batch_delay() -> None:
+    manager = DemandResponseManager()
+    shifting = DemandResponseScheduleSpec(
+        action="load_shifting",
+        start_hour=0,
+        end_hour=1,
+        reduction_fraction=0.5,
+        shifted_recovery_delay_hours=1.0,
+    )
+    manager.execute_schedule(
+        "industrial", 10.0, shifting, time_hours=0.0, timestep_hours=0.5
+    )
+    manager.execute_schedule(
+        "industrial", 10.0, shifting, time_hours=0.5, timestep_hours=0.5
+    )
+    recovery = DemandResponseScheduleSpec(
+        action="recovery",
+        start_hour=1.0,
+        end_hour=2.0,
+        active_power_limit_kw=5.0,
+    )
+
+    demand_at_one, first = manager.execute_schedule(
+        "industrial", 10.0, recovery, time_hours=1.0, timestep_hours=0.5
+    )
+    demand_at_one_half, second = manager.execute_schedule(
+        "industrial", 10.0, recovery, time_hours=1.5, timestep_hours=0.5
+    )
+
+    assert demand_at_one == pytest.approx(15.0)
+    assert first.recovered_energy_kwh == pytest.approx(2.5)
+    assert demand_at_one_half == pytest.approx(15.0)
+    assert second.recovered_energy_kwh == pytest.approx(5.0)
+    assert second.unrecovered_energy_kwh == pytest.approx(0.0)
+
+
+def test_scheduled_shift_cancellation_accounts_for_actual_deferred_energy() -> None:
+    manager = DemandResponseManager()
+    shift = DemandResponseScheduleSpec(
+        action="load_shifting",
+        start_hour=0,
+        end_hour=3,
+        reduction_fraction=0.25,
+    )
+    for time in (0.0, 1.0):
+        manager.execute_schedule(
+            "industrial", 10.0, shift, time_hours=time, timestep_hours=1.0
+        )
+    cancelled_schedule = shift.model_copy(update={"cancelled": True})
+
+    _, cancelled = manager.execute_schedule(
+        "industrial", 10.0, cancelled_schedule, time_hours=2.0, timestep_hours=1.0
+    )
+
+    assert cancelled.deferred_energy_kwh == pytest.approx(7.5)
+    assert cancelled.cancelled_energy_kwh == pytest.approx(7.5)
+    assert cancelled.unrecovered_energy_kwh == pytest.approx(0.0)
+
+
+def test_partial_shift_cancellation_and_recovery_cannot_exceed_deferred_energy() -> None:
+    manager = DemandResponseManager()
+    manager.apply_shift(
+        DemandResponseAction(
+            load_id="industrial",
+            action="load_shifting",
+            deferred_energy_kwh=5.0,
+        )
+    )
+    cancelled = manager.cancel_shift("industrial", 2.0)
+    recovered = manager.recover_shift("industrial", 1.0)
+
+    assert cancelled.cancelled_energy_kwh == pytest.approx(2.0)
+    assert recovered.recovered_energy_kwh == pytest.approx(1.0)
+    assert recovered.unreported_energy_kwh == pytest.approx(2.0)
+    with pytest.raises(ValueError, match="exceeds deferred energy"):
+        manager.cancel_shift("industrial", 3.0)

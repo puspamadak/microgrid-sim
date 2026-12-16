@@ -132,6 +132,47 @@ def test_frequency_load_shedding_reduces_imbalance_and_is_measured() -> None:
     assert result.steps[-1].frequency_deviation_hz > -0.1
 
 
+@pytest.mark.parametrize(
+    ("trigger_frequency_hz", "expected_duration_seconds"),
+    ((50.1, 2.0), (49.9995, 1.0), (49.9985, 0.0)),
+)
+def test_frequency_shedding_energy_uses_actual_sampled_duration(
+    trigger_frequency_hz: float,
+    expected_duration_seconds: float,
+) -> None:
+    result = ReducedOrderFrequencySimulator().simulate(case(
+        duration_seconds=2.0,
+        timestep_seconds=1.0,
+        initial_generation_kw=99.0,
+        initial_load_kw=100.0,
+        damping_kw_per_hz=0.0,
+        resources=(sync_resource(synchronous_inertia_kw_s_per_hz=1000.0),),
+        load_shedding_stages=(
+            FrequencyLoadSheddingStage(trigger_frequency_hz, 50.0),
+        ),
+    ))
+
+    assert result.load_shed_energy_kwh == pytest.approx(
+        50.0 * expected_duration_seconds / 3600.0
+    )
+
+
+def test_initial_imbalance_starts_secondary_response_delay_timer() -> None:
+    result = ReducedOrderFrequencySimulator().simulate(case(
+        duration_seconds=1.0,
+        timestep_seconds=0.1,
+        initial_generation_kw=50.0,
+        initial_load_kw=100.0,
+        secondary_delay_s=0.1,
+        secondary_gain_kw_per_hz_s=100.0,
+        secondary_limit_kw=100.0,
+        secondary_ramp_kw_per_s=100.0,
+    ))
+
+    assert result.steps[0].secondary_response_kw == 0.0
+    assert result.steps[-1].secondary_response_kw > 0.0
+
+
 def test_generator_outage_and_grid_disconnection_events() -> None:
     outage = DynamicEvent(0.2, "generator_outage", target_id="sg1")
     alternate_source = DynamicResource(

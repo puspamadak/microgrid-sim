@@ -309,7 +309,9 @@ class ReducedOrderFrequencySimulator:
             disturbance += inputs.initial_grid_import_kw
         grid_connected = inputs.initial_grid_connected
         response_since = [float("inf")] * len(resources)
-        secondary_since = float("inf")
+        secondary_since = (
+            inputs.secondary_delay_s if abs(disturbance) > 1e-12 else float("inf")
+        )
         load_shed_kw = 0.0
         shed_stages = sorted(
             inputs.load_shedding_stages,
@@ -515,9 +517,11 @@ class ReducedOrderFrequencySimulator:
             ):
                 settle_time = item.time_seconds - last_disturbance_time
                 break
+        # Shedding is a discrete setpoint held over the interval following
+        # each sample, so use left-endpoint (zero-order-hold) integration.
         shed_energy = sum(
-            (left.load_shed_kw + right.load_shed_kw) * 0.5 * inputs.timestep_seconds / 3600
-            for left, right in zip(step_results, step_results[1:])
+            left.load_shed_kw * inputs.timestep_seconds / 3600
+            for left in step_results[:-1]
         )
         return DynamicSimulationResult(
             steps=tuple(step_results),

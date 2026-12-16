@@ -53,8 +53,9 @@ class BatterySpec(BaseModel):
     - Negative power (``P_t < 0``): charging from the microgrid/network.
 
     Energy update over interval ``delta_t`` (hours), with optional fractional
-    hourly self-discharge rate ``r_sd in [0, 1)``:
-    - After self-discharge: ``E_sd = E_t * (1 - r_sd) ** delta_t``
+    hourly self-discharge rate ``r_sd in [0, 1)``. The minimum-SOC reserve is
+    protected from self-discharge:
+    - After self-discharge: ``E_sd = E_min + (E_t - E_min) * (1 - r_sd) ** delta_t``
     - Discharging (``P_t >= 0``): ``E_{t+1} = E_sd - (P_t * delta_t) / eta_d``
     - Charging (``P_t < 0``): ``E_{t+1} = E_sd + eta_c * |P_t| * delta_t``
     """
@@ -93,6 +94,22 @@ class BatterySpec(BaseModel):
             raise ValueError("initial_soc must be within battery SOC limits")
         return float(candidate)
 
+    def energy_after_self_discharge_kwh(
+        self,
+        energy_kwh: float,
+        timestep_hours: float,
+    ) -> float:
+        """Return self-discharged energy without clamping an invalid optimizer state."""
+        if not isfinite(energy_kwh):
+            raise ValueError("energy_kwh must be finite")
+        if not isfinite(timestep_hours) or timestep_hours <= 0:
+            raise ValueError("timestep_hours must be finite and positive")
+        retention = (1.0 - self.self_discharge_rate_per_hour) ** timestep_hours
+        minimum_energy_kwh = self.min_soc * self.capacity_kwh
+        if energy_kwh < minimum_energy_kwh:
+            return energy_kwh * retention
+        return minimum_energy_kwh + (energy_kwh - minimum_energy_kwh) * retention
+
     def feasible_power_bounds_kw(
         self,
         *,
@@ -108,8 +125,9 @@ class BatterySpec(BaseModel):
             raise ValueError("timestep_hours must be finite and positive")
 
         energy_kwh = soc * self.capacity_kwh
-        retention = (1.0 - self.self_discharge_rate_per_hour) ** timestep_hours
-        energy_after_sd_kwh = energy_kwh * retention
+        energy_after_sd_kwh = self.energy_after_self_discharge_kwh(
+            energy_kwh, timestep_hours
+        )
         min_energy_kwh = self.min_soc * self.capacity_kwh
         max_energy_kwh = self.max_soc * self.capacity_kwh
 
@@ -165,8 +183,9 @@ def step_battery(
         raise ValueError("battery dispatch policy must be 'clip' or 'reject'")
 
     energy_before_kwh = soc * spec.capacity_kwh
-    retention = (1.0 - spec.self_discharge_rate_per_hour) ** timestep_hours
-    energy_after_sd_kwh = energy_before_kwh * retention
+    energy_after_sd_kwh = spec.energy_after_self_discharge_kwh(
+        energy_before_kwh, timestep_hours
+    )
     self_discharge_loss_kwh = energy_before_kwh - energy_after_sd_kwh
     min_energy_kwh = spec.min_soc * spec.capacity_kwh
     max_energy_kwh = spec.max_soc * spec.capacity_kwh
@@ -219,23 +238,22 @@ def step_battery(
     else:
         energy_after_kwh = energy_after_sd_kwh + spec.charge_efficiency * abs(applied_power_kw) * timestep_hours
 
-    # Guard against tiny floating-point overshoot at exact SOC boundaries
+    # Guard only floating-point roundoff; physical self-discharge never crosses
+    # the protected minimum-SOC reserve.
     if energy_after_kwh < min_energy_kwh and energy_after_kwh >= min_energy_kwh - 1e-9:
         energy_after_kwh = min_energy_kwh
     elif energy_after_kwh > max_energy_kwh and energy_after_kwh <= max_energy_kwh + 1e-9:
         energy_after_kwh = max_energy_kwh
     elif energy_after_kwh < min_energy_kwh or energy_after_kwh > max_energy_kwh:
-        # Self-discharge at min_soc can push energy slightly below min_soc when idle
-        if policy == "reject" and not (
-            abs(applied_power_kw) <= tolerance and energy_after_kwh >= min_energy_kwh - self_discharge_loss_kwh - 1e-9
-        ):
+        if policy == "reject":
             raise BatteryDispatchError(
                 f"step {step}: resulting energy {energy_after_kwh:.4f} kWh violates SOC bounds "
                 f"[{min_energy_kwh:.4f}, {max_energy_kwh:.4f}] kWh"
             )
-        energy_after_kwh = min(max_energy_kwh, max(min_energy_kwh, energy_after_kwh))
-        if not reason_text:
-            reason_text = "clamped SOC after self-discharge"
+        raise BatteryDispatchError(
+            f"step {step}: clipped dispatch produced energy {energy_after_kwh:.4f} kWh "
+            f"outside SOC bounds [{min_energy_kwh:.4f}, {max_energy_kwh:.4f}] kWh"
+        )
 
     soc_after = energy_after_kwh / spec.capacity_kwh
     if abs(applied_power_kw - requested_power_kw) > tolerance or reason_text:

@@ -12,7 +12,12 @@ def balance_error_kw(
     load_kw: float,
     conventional_generation_kw: float = 0.0,
 ) -> float:
-    """Return supply minus demand; a balanced step has zero error."""
+    """Return physical supply minus served demand; unserved demand is not supply.
+
+    ``load_kw`` is the demand actually served after demand response and
+    involuntary shedding. ``unserved_load_kw`` is retained for call
+    compatibility and reporting, but does not enter the physical balance.
+    """
 
     return (
         pv_generation_kw
@@ -20,7 +25,6 @@ def balance_error_kw(
         + conventional_generation_kw
         + battery_power_kw
         + grid_import_kw
-        + unserved_load_kw
         - grid_export_kw
         - load_kw
     )

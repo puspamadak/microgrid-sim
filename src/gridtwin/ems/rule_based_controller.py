@@ -312,19 +312,37 @@ class RuleBasedEMS(EMSController):
         )
 
     def _restore_one_load(self, context: EMSContext) -> tuple[LoadDispatchSetpoint, ...]:
-        if context.previous_dispatch is None:
-            return context.loads
-        previous = {load.load_id: load.served_fraction for load in context.previous_dispatch.loads}
+        previous = (
+            {load.load_id: load.served_fraction for load in context.previous_dispatch.loads}
+            if context.previous_dispatch is not None
+            else {}
+        )
         loads = list(context.loads)
+        load_specs = {spec.id: spec for spec in context.load_specs}
+        for load in loads:
+            fraction = previous.get(load.load_id, load.served_fraction)
+            if fraction < 1.0 - 1e-9:
+                self._interrupted_hours[load.load_id] = (
+                    self._interrupted_hours.get(load.load_id, 0.0)
+                    + context.timestep_hours
+                )
+            else:
+                self._interrupted_hours.pop(load.load_id, None)
         for index in sorted(
             range(len(loads)),
             key=lambda item: (
+                0
+                if (
+                    load_specs.get(loads[item].load_id) is not None
+                    and load_specs[loads[item].load_id].max_interruption_duration_hours
+                    is not None
+                    and self._interrupted_hours.get(loads[item].load_id, 0.0)
+                    >= load_specs[loads[item].load_id].max_interruption_duration_hours
+                )
+                else 1,
                 -next(
-                    (
-                        spec.priority_weight
-                        for spec in context.load_specs
-                        if spec.id == loads[item].load_id
-                    ),
+                    (spec.priority_weight for spec in context.load_specs
+                     if spec.id == loads[item].load_id),
                     0.0,
                 ),
                 loads[item].load_id,
@@ -333,21 +351,15 @@ class RuleBasedEMS(EMSController):
             load = loads[index]
             fraction = previous.get(load.load_id, load.served_fraction)
             if fraction >= 1.0 - 1e-9:
-                self._interrupted_hours.pop(load.load_id, None)
                 continue
             spec = next(
                 (item for item in context.load_specs if item.id == load.load_id),
                 None,
             )
             if spec is not None and spec.recovery_delay_hours is not None:
-                elapsed = self._interrupted_hours.get(load.load_id, 0.0) + context.timestep_hours
-                self._interrupted_hours[load.load_id] = elapsed
+                elapsed = self._interrupted_hours.get(load.load_id, 0.0)
                 if elapsed < spec.recovery_delay_hours:
                     continue
-            else:
-                self._interrupted_hours[load.load_id] = (
-                    self._interrupted_hours.get(load.load_id, 0.0) + context.timestep_hours
-                )
             next_fraction = min(
                 1.0,
                 fraction + self.config.restoration_fraction_per_step,

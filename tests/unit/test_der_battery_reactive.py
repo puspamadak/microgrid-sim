@@ -38,7 +38,7 @@ def test_battery_energy_conservation_and_efficiencies() -> None:
         degradation_cost_per_kwh=0.05,
     )
 
-    # Charging: P = -20 kW for 0.5 h -> E_after = E_before*(1-0.01)^0.5 + 0.90 * 20 * 0.5
+    # Self-discharge applies only above the protected 10 kWh minimum reserve.
     charge_out = step_battery(
         battery,
         soc=0.5,
@@ -46,7 +46,7 @@ def test_battery_energy_conservation_and_efficiencies() -> None:
         timestep_hours=0.5,
         step=0,
     )
-    expected_e_sd = 50.0 * ((1.0 - 0.01) ** 0.5)
+    expected_e_sd = 10.0 + (50.0 - 10.0) * ((1.0 - 0.01) ** 0.5)
     expected_e_charge = expected_e_sd + 0.90 * 20.0 * 0.5
     assert charge_out.applied_power_kw == pytest.approx(-20.0)
     assert charge_out.charge_power_kw == pytest.approx(20.0)
@@ -56,7 +56,7 @@ def test_battery_energy_conservation_and_efficiencies() -> None:
     assert charge_out.degradation_cost == pytest.approx(20.0 * 0.5 * 0.05)
     assert charge_out.intervention is None
 
-    # Discharging: P = +16 kW for 0.5 h -> E_after = E_before*(1-0.01)^0.5 - (16 * 0.5)/0.80
+    # Discharging uses the same reserve-protected self-discharge convention.
     discharge_out = step_battery(
         battery,
         soc=charge_out.soc_after,
@@ -65,7 +65,11 @@ def test_battery_energy_conservation_and_efficiencies() -> None:
         step=1,
         previous_power_kw=charge_out.applied_power_kw,
     )
-    expected_e_discharge = charge_out.energy_after_kwh * ((1.0 - 0.01) ** 0.5) - (16.0 * 0.5) / 0.80
+    expected_e_discharge = (
+        10.0
+        + (charge_out.energy_after_kwh - 10.0) * ((1.0 - 0.01) ** 0.5)
+        - (16.0 * 0.5) / 0.80
+    )
     assert discharge_out.applied_power_kw == pytest.approx(16.0)
     assert discharge_out.energy_after_kwh == pytest.approx(expected_e_discharge)
     # Exact energy conservation check: E_after - E_before = stored - removed - self_discharge
@@ -73,6 +77,111 @@ def test_battery_energy_conservation_and_efficiencies() -> None:
         discharge_out.energy_after_kwh - discharge_out.energy_before_kwh
         == pytest.approx(-(16.0 * 0.5) / 0.80 - discharge_out.self_discharge_loss_kwh)
     )
+
+
+def test_battery_self_discharge_protects_minimum_soc_under_both_policies() -> None:
+    battery = BatterySpec(
+        capacity_kwh=10.0,
+        max_charge_power_kw=5.0,
+        max_discharge_power_kw=5.0,
+        charge_efficiency=1.0,
+        discharge_efficiency=1.0,
+        min_soc=0.2,
+        max_soc=0.8,
+        self_discharge_rate_per_hour=0.1,
+    )
+    for policy in ("clip", "reject"):
+        at_minimum = step_battery(
+            battery,
+            soc=0.2,
+            requested_power_kw=0.0,
+            timestep_hours=1.0,
+            policy=policy,
+        )
+        assert at_minimum.energy_after_kwh == pytest.approx(2.0)
+        assert at_minimum.self_discharge_loss_kwh == pytest.approx(0.0)
+        assert at_minimum.intervention is None
+
+        near_minimum = step_battery(
+            battery,
+            soc=0.21,
+            requested_power_kw=0.0,
+            timestep_hours=1.0,
+            policy=policy,
+        )
+        assert near_minimum.energy_after_kwh == pytest.approx(2.09)
+        assert near_minimum.self_discharge_loss_kwh == pytest.approx(0.01)
+
+
+@pytest.mark.parametrize("policy", ("clip", "reject"))
+def test_battery_self_discharge_conserves_energy_with_charge_and_discharge(
+    policy: str,
+) -> None:
+    battery = BatterySpec(
+        capacity_kwh=10.0,
+        max_charge_power_kw=2.0,
+        max_discharge_power_kw=2.0,
+        charge_efficiency=0.9,
+        discharge_efficiency=0.8,
+        min_soc=0.2,
+        max_soc=0.8,
+        self_discharge_rate_per_hour=0.1,
+    )
+    charged = step_battery(
+        battery,
+        soc=0.21,
+        requested_power_kw=-1.0,
+        timestep_hours=1.0,
+        policy=policy,
+    )
+    assert charged.energy_after_kwh == pytest.approx(2.09 + 0.9)
+    assert charged.self_discharge_loss_kwh == pytest.approx(0.01)
+    assert charged.energy_after_kwh - charged.energy_before_kwh == pytest.approx(
+        0.9 - charged.self_discharge_loss_kwh
+    )
+
+    discharged = step_battery(
+        battery,
+        soc=charged.soc_after,
+        requested_power_kw=0.5,
+        timestep_hours=1.0,
+        policy=policy,
+    )
+    assert discharged.energy_after_kwh == pytest.approx(
+        2.0 + (charged.energy_after_kwh - 2.0) * 0.9 - 0.5 / 0.8
+    )
+    assert discharged.energy_before_kwh - discharged.energy_after_kwh == pytest.approx(
+        0.5 / 0.8 + discharged.self_discharge_loss_kwh
+    )
+
+
+def test_battery_self_discharge_is_consistent_across_consecutive_idle_steps() -> None:
+    battery = BatterySpec(
+        capacity_kwh=10.0,
+        max_charge_power_kw=2.0,
+        max_discharge_power_kw=2.0,
+        charge_efficiency=1.0,
+        discharge_efficiency=1.0,
+        min_soc=0.2,
+        max_soc=0.8,
+        self_discharge_rate_per_hour=0.1,
+    )
+    soc = 0.5
+    losses = 0.0
+    for step in range(3):
+        outcome = step_battery(
+            battery,
+            soc=soc,
+            requested_power_kw=0.0,
+            timestep_hours=1.0,
+            step=step,
+            policy="reject",
+        )
+        soc = outcome.soc_after
+        losses += outcome.self_discharge_loss_kwh
+    expected_energy = 2.0 + (5.0 - 2.0) * 0.9**3
+    assert soc * battery.capacity_kwh == pytest.approx(expected_energy)
+    assert losses == pytest.approx(5.0 - expected_energy)
 
 
 def test_battery_soc_ramp_and_dispatch_policies_clip_and_reject() -> None:

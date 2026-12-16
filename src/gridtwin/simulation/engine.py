@@ -362,6 +362,7 @@ class TimeSeriesMicrogridSimulator:
 
         for step, load_kw in enumerate(inputs.load_kw):
             step_demand_response = ()
+            effective_load_kw = load_kw
             current_faults = faults_by_step.get(step, ())
             for fault in current_faults:
                 if fault.kind == "generator_outage":
@@ -524,6 +525,7 @@ class TimeSeriesMicrogridSimulator:
             step_shed_by_load: tuple[float, ...] = ()
             step_served_fraction: tuple[float, ...] = ()
             load_setpoints: tuple[LoadDispatchSetpoint, ...] = ()
+            shed_kw = 0.0
             requested_grid_import = 0.0
             requested_grid_export = 0.0
             pv_req_q = (
@@ -889,6 +891,7 @@ class TimeSeriesMicrogridSimulator:
                         - conventional_generator_kw
                         - grid_import_kw + grid_export_kw,
                     )
+                    effective_load_kw = load_kw
                 pv_curtailment_kw = max(0.0, pv_available[step] - pv_used_kw)
                 wind_curtailment_kw = max(0.0, wind_available[step] - wind_used_kw)
 
@@ -1002,10 +1005,10 @@ class TimeSeriesMicrogridSimulator:
                     for load in dispatch.adjusted.loads
                 )
 
-            balance_load_kw = (
-                sum(profile[step] for profile in inputs.load_profiles_kw)
-                if inputs.load_specs
-                else load_kw
+            residual_unserved_kw = max(0.0, unserved_kw - shed_kw)
+            physical_served_load_kw = max(
+                0.0,
+                effective_load_kw - residual_unserved_kw,
             )
             balance_error = balance_error_kw(
                 pv_generation_kw=pv_used_kw,
@@ -1015,16 +1018,14 @@ class TimeSeriesMicrogridSimulator:
                 grid_import_kw=grid_import_kw,
                 unserved_load_kw=unserved_kw,
                 grid_export_kw=grid_export_kw,
-                load_kw=balance_load_kw,
+                load_kw=physical_served_load_kw,
             )
 
             imports.append(grid_import_kw)
             exports.append(grid_export_kw)
             unserved.append(unserved_kw)
             served_load_values.append(
-                effective_load_kw
-                if inputs.load_specs
-                else max(0.0, load_kw - unserved_kw)
+                physical_served_load_kw
             )
             used_pv.append(pv_used_kw)
             used_wind.append(wind_used_kw)

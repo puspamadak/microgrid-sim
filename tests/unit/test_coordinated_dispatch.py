@@ -278,3 +278,45 @@ def test_scheduled_demand_response_is_executed_separately_from_shedding() -> Non
     assert result.demand_response[0].actual_reduction_kw == 120
     assert result.adjusted.loads[0].served_fraction == 1.0
     assert result.feasible
+
+
+def test_maximum_interruption_duration_is_reported_across_steps() -> None:
+    critical = PriorityLoadSpec(
+        id="critical",
+        bus=18,
+        active_power_kw=100.0,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        interruptible=True,
+        recovery_delay_hours=0.25,
+        max_interruption_duration_hours=0.5,
+    )
+    manager = CoordinatedDispatchPipeline((critical,))
+    first = manager.execute(
+        CoordinatedDispatchRequest(
+            loads=(LoadDispatchSetpoint("critical", 100.0, 0.0),),
+        ),
+        timestep_hours=0.5,
+    )
+    second = manager.execute(
+        CoordinatedDispatchRequest(
+            loads=(
+                LoadDispatchSetpoint(
+                    "critical",
+                    100.0,
+                    0.0,
+                    first.adjusted.loads[0].served_fraction,
+                ),
+            ),
+        ),
+        timestep_hours=0.5,
+    )
+
+    assert first.adjusted.loads[0].served_fraction == 0.0
+    violation = next(
+        item
+        for item in second.constraint_violations
+        if item.kind == "maximum_interruption_duration"
+    )
+    assert violation.measured == pytest.approx(1.0)
+    assert violation.limit == pytest.approx(0.5)

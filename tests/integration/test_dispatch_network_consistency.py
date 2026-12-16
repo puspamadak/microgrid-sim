@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from gridtwin.components.inverter import InverterSpec
-from gridtwin.components.load import PriorityLoadSpec
+from gridtwin.components.load import DemandResponseScheduleSpec, PriorityLoadSpec
 from gridtwin.components.statcom import STATCOMSpec
 from gridtwin.core.config import SimulationConfig
 from gridtwin.core.operating import OperatingModeError
@@ -22,6 +22,7 @@ from gridtwin.network.ieee33 import IEEE33Config
 from gridtwin.network.power_flow import PandapowerIEEE33Simulator
 from gridtwin.core.operating import FaultEvent
 from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
+from gridtwin.reporting.report import build_simulation_summary
 
 
 def _config(*, duration_hours: float = 1.0, loads: tuple[PriorityLoadSpec, ...] = ()) -> SimulationConfig:
@@ -76,6 +77,49 @@ def test_dispatch_mapper_uses_bus_served_p_after_dr_and_scales_q() -> None:
             "clinic", 18, (40.0, 100.0), (30.0, 75.0)
         ),
     )
+
+
+def test_demand_response_reduction_is_separate_from_unserved_load_and_balance() -> None:
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=18,
+        active_power_kw=100.0,
+        priority_weight=100.0,
+        demand_response_actions=(
+            DemandResponseScheduleSpec(
+                action="temporary_limit",
+                start_hour=0.0,
+                end_hour=1.0,
+                active_power_limit_kw=80.0,
+            ),
+        ),
+    )
+    simulation = TimeSeriesMicrogridSimulator().simulate(
+        MicrogridInput(
+            load_kw=(100.0,),
+            renewable_generation_kw=(0.0,),
+            timestep_hours=1.0,
+            grid_import_limit_kw=80.0,
+            load_specs=(load,),
+            load_profiles_kw=((100.0,),),
+        )
+    )
+
+    assert simulation.grid_import_kw == pytest.approx((80.0,))
+    assert simulation.served_load_kw == pytest.approx((80.0,))
+    assert simulation.load_shedding_kw == ((0.0,),)
+    assert simulation.unserved_load_kw == pytest.approx((0.0,))
+    assert simulation.power_balance_error_kw == pytest.approx((0.0,))
+    assert simulation.demand_response_by_step[0][0].actual_reduction_kw == pytest.approx(20.0)
+
+    summary = build_simulation_summary(
+        _config(loads=(load,)),
+        simulation,
+        [],
+    )
+    assert summary["energy_kwh"]["served_load"] == pytest.approx(80.0)
+    assert summary["energy_kwh"]["involuntary_unserved"] == pytest.approx(0.0)
+    assert summary["energy_kwh"]["demand_response_reduction"] == pytest.approx(20.0)
 
 
 def test_ieee33_uses_configured_non_default_bus_load_and_slack_exchange() -> None:
