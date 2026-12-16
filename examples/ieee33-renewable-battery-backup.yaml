@@ -1,0 +1,81 @@
+environment: ieee33
+duration_hours: 6
+timestep_minutes: 60
+random_seed: 1701
+ems: rule-based
+rule_based_ems:
+  policy: renewable_first
+  battery_reserve_soc: 0.20
+  restoration_fraction_per_step: 0.25
+grid_import_limit_kw: 100
+grid_export_limit_kw: 100
+min_voltage_pu: 0.90
+max_voltage_pu: 1.10
+max_line_loading_pct: 100
+power_flow_algorithm: nr
+power_flow_max_iterations: 20
+power_flow_tolerance_mva: 0.00000001
+output_directory: results/renewable-battery-backup
+
+# Keep the utility tie available as a standby source so it can import residual
+# deficits and receive exports. Renewable generation and the battery are used
+# first; surplus charges the battery before the remainder is exported.
+grid:
+  available_at_start: true
+  start_time: "00:00"
+  import_price_per_kwh: 0.25
+  export_price_per_kwh: 0.05
+
+pv:
+  id: solar-1
+  bus: 18
+  capacity_kw: 80
+  generation_profile_kw: [0, 0, 20, 80, 80, 0]
+
+wind:
+  id: wind-1
+  bus: 25
+  capacity_kw: 50
+  generation_profile_kw: [0, 0, 15, 40, 50, 0]
+
+battery:
+  id: battery-1
+  bus: 30
+  capacity_kwh: 120
+  max_charge_power_kw: 60
+  max_discharge_power_kw: 60
+  charge_efficiency: 0.95
+  discharge_efficiency: 0.95
+  min_soc: 0.20
+  max_soc: 0.90
+  initial_soc: 0.70
+
+loads:
+  - id: hospital
+    bus: 18
+    active_power_kw: 10
+    reactive_power_kvar: 4.5
+    priority_weight: 100
+    min_served_fraction: 1.0
+    interruptible: false
+  - id: residential
+    bus: 22
+    active_power_kw: 8
+    reactive_power_kvar: 1.6
+    priority_weight: 30
+    min_served_fraction: 0.2
+    interruptible: true
+  - id: commercial
+    bus: 25
+    active_power_kw: 12
+    reactive_power_kvar: 4
+    priority_weight: 15
+    min_served_fraction: 0.2
+    interruptible: true
+  - id: flexible
+    bus: 30
+    active_power_kw: 5
+    reactive_power_kvar: 1.875
+    priority_weight: 5
+    min_served_fraction: 0.0
+    interruptible: true
