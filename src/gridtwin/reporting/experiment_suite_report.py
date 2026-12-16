@@ -285,8 +285,9 @@ Runs without explicit line ratings have no thermal-feasibility assessment; their
 percentages are not physical ratings.</li>
 <li>The network-constraints scenario uses explicit 0.15 kA screening limits as a study
 assumption. These are not verified conductor ampacities or a validated benchmark case.</li>
-<li>The curated suite uses unity-power-factor DER defaults and no STATCOM or inverter
-reactive dispatch. Load reactive demand follows configured power factors.</li>
+<li>DER use unity-power-factor defaults except the islanding scenario's grid-forming
+battery, which has a Volt-var inverter. No STATCOM is configured; load reactive demand
+follows configured power factors.</li>
 <li>The islanding case disables utility exchange in EMS dispatch but the IEEE-33 AC
 solver does not model islanded slack-bus reconfiguration; AC results during the outage
 are diagnostic only, not a validated islanded network solution.</li>
