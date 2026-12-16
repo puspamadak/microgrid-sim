@@ -55,7 +55,15 @@ class MicrogridInput:
     timestep_hours: float
     pv_generation_kw: tuple[float, ...] = ()
     wind_generation_kw: tuple[float, ...] = ()
+    pv_profiles_kw: tuple[tuple[float, ...], ...] = ()
+    wind_profiles_kw: tuple[tuple[float, ...], ...] = ()
+    pv_device_ids: tuple[str, ...] = ()
+    wind_device_ids: tuple[str, ...] = ()
     battery: BatterySpec | None = None
+    batteries: tuple[BatterySpec, ...] = ()
+    battery_ids: tuple[str, ...] = ()
+    conventional_generator: ConventionalGeneratorSpec | None = None
+    conventional_generator_available_kw: tuple[float, ...] = ()
     initial_soc: float = 0.5
     grid_import_limit_kw: float = float("inf")
     grid_export_limit_kw: float = float("inf")
@@ -76,6 +84,7 @@ class MicrogridInput:
     grid_forming_source_buses: tuple[tuple[str, int], ...] = ()
     grid_import_price_per_kwh: float = 0.2
     grid_export_price_per_kwh: float = 0.05
+    carbon_price_per_kg: float = 0.0
     max_grid_import_ramp_kw_per_hour: float | None = None
     max_grid_export_ramp_kw_per_hour: float | None = None
     reconnection_limits: ReconnectionLimits = ReconnectionLimits()
@@ -95,9 +104,54 @@ class MicrogridInput:
         for label, profile in (
             ("PV", self.pv_generation_kw),
             ("wind", self.wind_generation_kw),
+            ("conventional generator availability", self.conventional_generator_available_kw),
         ):
             if profile and len(profile) != steps:
                 raise ValueError(f"{label} profile must match the load profile length")
+        for label, profiles, ids, aggregate in (
+            ("PV", self.pv_profiles_kw, self.pv_device_ids, self.pv_generation_kw),
+            ("wind", self.wind_profiles_kw, self.wind_device_ids, self.wind_generation_kw),
+        ):
+            if not profiles:
+                continue
+            if any(len(profile) != steps for profile in profiles):
+                raise ValueError(f"{label} device profiles must match the simulation horizon")
+            if any(
+                not isfinite(value) or value < 0
+                for profile in profiles
+                for value in profile
+            ):
+                raise ValueError(f"{label} device profiles must be finite and nonnegative")
+            if ids and len(ids) != len(profiles):
+                raise ValueError(f"{label} device ids must match device profiles")
+            if ids and len(ids) != len(set(ids)):
+                raise ValueError(f"{label} device ids must be unique")
+            if aggregate and any(
+                abs(sum(profile[step] for profile in profiles) - aggregate[step]) > 1e-7
+                for step in range(steps)
+            ):
+                raise ValueError(
+                    f"{label} device profiles must sum to the aggregate generation profile"
+                )
+        if self.batteries:
+            if self.battery_ids and len(self.battery_ids) != len(self.batteries):
+                raise ValueError("battery ids must match batteries")
+            if self.battery_ids and len(self.battery_ids) != len(set(self.battery_ids)):
+                raise ValueError("battery ids must be unique")
+        if self.conventional_generator_available_kw:
+            if self.conventional_generator is None:
+                raise ValueError(
+                    "conventional generator availability requires a configured generator"
+                )
+            if any(
+                not isfinite(value)
+                or value < 0
+                or value > self.conventional_generator.capacity_kw + 1e-9
+                for value in self.conventional_generator_available_kw
+            ):
+                raise ValueError(
+                    "conventional generator availability must be within its capacity"
+                )
         values = self.load_kw + self.renewable_generation_kw + self.pv_generation_kw + self.wind_generation_kw
         if any(not isfinite(value) or value < 0 for value in values):
             raise ValueError("load and renewable generation must be finite and nonnegative")
@@ -132,17 +186,18 @@ class MicrogridInput:
             raise ValueError("grid and fault events must occur within the simulation horizon")
         if len({event.step for event in self.grid_mode_events}) != len(self.grid_mode_events):
             raise ValueError("only one grid mode event is allowed per time step")
-        valid_sources = {"pv", "wind", "battery"}
-        if len(set(self.grid_forming_sources)) != len(self.grid_forming_sources) or not set(
-            self.grid_forming_sources
-        ) <= valid_sources:
-            raise ValueError("grid_forming_sources must be unique values from pv, wind, and battery")
+        if (
+            len(set(self.grid_forming_sources)) != len(self.grid_forming_sources)
+            or any(not name.strip() for name in self.grid_forming_sources)
+        ):
+            raise ValueError("grid_forming_sources must have unique nonempty IDs")
         if any(name not in self.grid_forming_sources or not 1 <= bus <= 33
                for name, bus in self.grid_forming_source_buses):
             raise ValueError("grid-forming source buses must reference configured sources and IEEE-33 buses")
         for label, value in (
             ("grid_import_price_per_kwh", self.grid_import_price_per_kwh),
             ("grid_export_price_per_kwh", self.grid_export_price_per_kwh),
+            ("carbon_price_per_kg", self.carbon_price_per_kg),
         ):
             if not isfinite(value) or value < 0:
                 raise ValueError(f"{label} must be finite and nonnegative")
@@ -216,6 +271,14 @@ class SimulationResult:
     wind_generation_kw: tuple[float, ...] = ()
     battery_power_kw: tuple[float, ...] = ()
     battery_soc: tuple[float, ...] = ()
+    pv_generation_by_device: tuple[tuple[float, ...], ...] = ()
+    wind_generation_by_device: tuple[tuple[float, ...], ...] = ()
+    battery_power_by_device: tuple[tuple[float, ...], ...] = ()
+    battery_soc_by_device: tuple[tuple[float, ...], ...] = ()
+    battery_reactive_by_device: tuple[tuple[float, ...], ...] = ()
+    conventional_generation_kw: tuple[float, ...] = ()
+    conventional_generator_reactive_kvar: tuple[float, ...] = ()
+    conventional_generator_requested_kw: tuple[float, ...] = ()
     pv_curtailed_kw: tuple[float, ...] = ()
     wind_curtailed_kw: tuple[float, ...] = ()
     power_balance_error_kw: tuple[float, ...] = ()

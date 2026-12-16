@@ -52,52 +52,94 @@ def synthetic_profiles(config: SimulationConfig) -> dict[str, tuple[float, ...]]
         load_profiles = ()
         availability_profiles = ()
 
-    if config.pv:
+    pv_profiles: list[tuple[float, ...]] = []
+    for pv_config in config.pv_devices:
         pv_spec = SolarPVSpec(
-            capacity_kw=config.pv.capacity_kw,
-            latitude_deg=config.pv.latitude_deg,
-            day_of_year=config.pv.day_of_year,
-            panel_efficiency=config.pv.panel_efficiency,
+            capacity_kw=pv_config.capacity_kw,
+            latitude_deg=pv_config.latitude_deg,
+            day_of_year=pv_config.day_of_year,
+            panel_efficiency=pv_config.panel_efficiency,
         )
-        pv_model = config.pv.profile_model or "clear_sky"
-        if config.pv.generation_profile_kw:
-            pv = (
-                config.pv.generation_profile_kw
-                if len(config.pv.generation_profile_kw) == steps
-                else (config.pv.generation_profile_kw[0],) * steps
+        pv_model = pv_config.profile_model or "clear_sky"
+        if pv_config.generation_profile_kw:
+            profile = (
+                pv_config.generation_profile_kw
+                if len(pv_config.generation_profile_kw) == steps
+                else (pv_config.generation_profile_kw[0],) * steps
             )
         elif pv_model == "constant":
-            pv = tuple(pv_spec.capacity_kw for _ in hours)
+            profile = tuple(pv_spec.capacity_kw for _ in hours)
         else:
-            pv = solar_generation_profile(pv_spec, hours)
-    else:
-        pv = (0.0,) * steps
-
-    if config.wind:
-        wind_spec = WindSourceSpec(
-            capacity_kw=config.wind.capacity_kw,
-            mean_wind_speed_mps=config.wind.wind_speed_mean_mps,
-            cut_in_speed_mps=config.wind.cut_in_speed_mps,
-            rated_speed_mps=config.wind.rated_speed_mps,
-            cut_out_speed_mps=config.wind.cut_out_speed_mps,
-            efficiency=config.wind.wind_efficiency,
+            profile = solar_generation_profile(pv_spec, hours)
+        availability = (
+            pv_config.availability_profile
+            if len(pv_config.availability_profile) == steps
+            else (pv_config.availability_profile[0],) * steps
+            if pv_config.availability_profile
+            else (True,) * steps
         )
-        wind_model = config.wind.profile_model or "rated_power_curve"
+        pv_profiles.append(
+            tuple(power if available else 0.0 for power, available in zip(profile, availability))
+        )
+    pv = tuple(sum(values) for values in zip(*pv_profiles)) if pv_profiles else (0.0,) * steps
+
+    wind_profiles: list[tuple[float, ...]] = []
+    for wind_config in config.wind_devices:
+        wind_spec = WindSourceSpec(
+            capacity_kw=wind_config.capacity_kw,
+            mean_wind_speed_mps=wind_config.wind_speed_mean_mps,
+            cut_in_speed_mps=wind_config.cut_in_speed_mps,
+            rated_speed_mps=wind_config.rated_speed_mps,
+            cut_out_speed_mps=wind_config.cut_out_speed_mps,
+            efficiency=wind_config.wind_efficiency,
+        )
+        wind_model = wind_config.profile_model or "rated_power_curve"
         if wind_model not in ("rated_power_curve", "weibull", "constant"):
             wind_model = "rated_power_curve"
-        wind = (
-            config.wind.generation_profile_kw
-            if len(config.wind.generation_profile_kw) == steps
-            else (config.wind.generation_profile_kw[0],) * steps
-            if config.wind.generation_profile_kw
-            else wind_generation_profile(wind_spec, hours, model=wind_model)
+        if wind_config.generation_profile_kw:
+            profile = (
+                wind_config.generation_profile_kw
+                if len(wind_config.generation_profile_kw) == steps
+                else (wind_config.generation_profile_kw[0],) * steps
+            )
+        else:
+            profile = wind_generation_profile(wind_spec, hours, model=wind_model)
+        availability = (
+            wind_config.availability_profile
+            if len(wind_config.availability_profile) == steps
+            else (wind_config.availability_profile[0],) * steps
+            if wind_config.availability_profile
+            else (True,) * steps
         )
-    else:
-        wind = (0.0,) * steps
+        wind_profiles.append(
+            tuple(power if available else 0.0 for power, available in zip(profile, availability))
+        )
+    wind = (
+        tuple(sum(values) for values in zip(*wind_profiles))
+        if wind_profiles
+        else (0.0,) * steps
+    )
+    generator_available = (0.0,) * steps
+    if config.conventional_generator is not None:
+        generator = config.conventional_generator
+        availability = (
+            generator.availability_profile
+            if len(generator.availability_profile) == steps
+            else (generator.availability_profile[0],) * steps
+            if generator.availability_profile
+            else (True,) * steps
+        )
+        generator_available = tuple(
+            generator.capacity_kw if available else 0.0
+            for available in availability
+        )
     return {
         "load_kw": tuple(load),
         "load_profiles_kw": load_profiles,
         "load_availability_profiles": availability_profiles,
         "pv_kw": tuple(pv),
+        "pv_profiles_kw": tuple(pv_profiles),
         "wind_kw": tuple(wind),
+        "wind_profiles_kw": tuple(wind_profiles),
+        "conventional_generator_available_kw": generator_available,
     }

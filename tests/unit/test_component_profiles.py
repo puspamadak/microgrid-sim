@@ -146,6 +146,139 @@ def test_custom_per_interval_load_pv_and_wind_profiles_are_used() -> None:
     assert profiles["wind_kw"] == (5.0, 10.0, 20.0)
 
 
+def test_multiple_renewable_devices_apply_per_device_availability() -> None:
+    config = SimulationConfig(
+        environment="ieee33", duration_hours=3, timestep_minutes=60, random_seed=9,
+        pvs=(
+            DERConfig(
+                id="roof", bus=18, capacity_kw=100,
+                generation_profile_kw=(10, 20, 30),
+                availability_profile=(True, False, True),
+            ),
+            DERConfig(
+                id="field", bus=22, capacity_kw=200,
+                generation_profile_kw=(40, 50, 60),
+            ),
+        ),
+        winds=(
+            DERConfig(
+                id="north", bus=25, capacity_kw=75,
+                generation_profile_kw=(5, 10, 15),
+                availability_profile=(False, True, True),
+            ),
+            DERConfig(
+                id="south", bus=32, capacity_kw=50,
+                generation_profile_kw=(25, 25, 25),
+            ),
+        ),
+    )
+
+    profiles = synthetic_profiles(config)
+
+    assert config.pv_device_ids == ("roof", "field")
+    assert config.wind_device_ids == ("north", "south")
+    assert profiles["pv_profiles_kw"] == (
+        (10.0, 0.0, 30.0),
+        (40.0, 50.0, 60.0),
+    )
+    assert profiles["pv_kw"] == (50.0, 50.0, 90.0)
+    assert profiles["wind_profiles_kw"] == (
+        (0.0, 10.0, 15.0),
+        (25.0, 25.0, 25.0),
+    )
+    assert profiles["wind_kw"] == (25.0, 35.0, 40.0)
+
+
+def test_singular_aliases_combine_with_plural_device_lists() -> None:
+    config = SimulationConfig(
+        environment="ieee33", duration_hours=2, timestep_minutes=60, random_seed=4,
+        pv=DERConfig(bus=18, capacity_kw=50, generation_profile_kw=(10, 20)),
+        pvs=(DERConfig(bus=22, capacity_kw=50, generation_profile_kw=(30, 40)),),
+        battery={
+            "bus": 30, "capacity_kwh": 100, "max_charge_power_kw": 20,
+            "max_discharge_power_kw": 20, "charge_efficiency": 0.9,
+            "discharge_efficiency": 0.9, "min_soc": 0.1, "max_soc": 0.9,
+            "initial_soc": 0.5,
+        },
+        batteries=(
+            {
+                "id": "second", "bus": 24, "capacity_kwh": 50,
+                "max_charge_power_kw": 10, "max_discharge_power_kw": 10,
+                "charge_efficiency": 0.9, "discharge_efficiency": 0.9,
+                "min_soc": 0.1, "max_soc": 0.9, "initial_soc": 0.5,
+            },
+        ),
+    )
+
+    assert config.pv_device_ids == ("pv_1", "pv_2")
+    assert config.battery_device_ids == ("battery_1", "second")
+    assert synthetic_profiles(config)["pv_kw"] == (40.0, 60.0)
+
+
+def test_multiple_grid_sources_aggregate_limits_and_prices() -> None:
+    config = SimulationConfig(
+        environment="ieee33", duration_hours=1, timestep_minutes=60, random_seed=3,
+        grid={
+            "sources": (
+                {
+                    "id": "main", "bus": 1, "import_price_per_kwh": 0.2,
+                    "export_price_per_kwh": 0.05, "max_import_kw": 6000,
+                    "max_export_kw": 4000,
+                },
+                {
+                    "id": "backup", "bus": 1, "import_price_per_kwh": 0.4,
+                    "export_price_per_kwh": 0.01, "max_import_kw": 2000,
+                    "max_export_kw": 1000,
+                },
+            ),
+        },
+    )
+
+    assert config.effective_grid_import_limit_kw == pytest.approx(8000)
+    assert config.effective_grid_export_limit_kw == pytest.approx(5000)
+    assert config.effective_grid_import_price_per_kwh == pytest.approx(
+        (0.2 * 6000 + 0.4 * 2000) / 8000
+    )
+    assert config.effective_grid_export_price_per_kwh == pytest.approx(
+        (0.05 * 4000 + 0.01 * 1000) / 5000
+    )
+    assert config.effective_grid_available_at_start is True
+
+
+def test_unavailable_grid_sources_mark_grid_unavailable() -> None:
+    config = SimulationConfig(
+        environment="ieee33", duration_hours=1, timestep_minutes=60, random_seed=3,
+        grid={
+            "sources": (
+                {"id": "a", "bus": 1, "available_at_start": False},
+                {"id": "b", "bus": 1, "available_at_start": False},
+            ),
+        },
+    )
+
+    assert config.effective_grid_available_at_start is False
+
+
+def test_duplicate_device_ids_and_bad_availability_are_rejected() -> None:
+    with pytest.raises(ValueError, match="duplicate|unique"):
+        SimulationConfig(
+            environment="ieee33", duration_hours=1, timestep_minutes=60,
+            random_seed=1,
+            pvs=(
+                DERConfig(id="same", bus=18, capacity_kw=10),
+                DERConfig(id="same", bus=22, capacity_kw=10),
+            ),
+        )
+    with pytest.raises(ValueError, match="availability_profile"):
+        DERConfig(bus=1, capacity_kw=10, availability_profile=(True, 1))
+    with pytest.raises(ValueError, match="availability profile"):
+        SimulationConfig(
+            environment="ieee33", duration_hours=1, timestep_minutes=60,
+            random_seed=1,
+            pvs=(DERConfig(bus=18, capacity_kw=10, availability_profile=(True, False)),),
+        )
+
+
 def test_custom_profiles_reject_wrong_lengths_and_nameplate_excess() -> None:
     with pytest.raises(ValueError, match="match the simulation time steps"):
         SimulationConfig(

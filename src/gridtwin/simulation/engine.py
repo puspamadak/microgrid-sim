@@ -3,7 +3,12 @@
 from dataclasses import replace
 from typing import Protocol
 
-from gridtwin.components.battery import BatteryIntervention, BatterySpec, step_battery
+from gridtwin.components.battery import (
+    BatteryDispatchPolicy,
+    BatteryIntervention,
+    BatterySpec,
+    step_battery,
+)
 from gridtwin.components.reactive import (
     InverterReactiveDevice,
     ReactiveDispatchResult,
@@ -42,6 +47,93 @@ class MicrogridSimulator(Protocol):
 
     def simulate(self, inputs: MicrogridInput) -> SimulationResult:
         """Return per-step power flows for the supplied profile."""
+
+
+def _step_battery_fleet(
+    specs: tuple[BatterySpec, ...],
+    socs: list[float],
+    previous_powers: list[float | None],
+    requested_power_kw: float,
+    *,
+    timestep_hours: float,
+    step: int,
+    policy: BatteryDispatchPolicy,
+    available: tuple[bool, ...],
+) -> tuple[float, list[float], list[float], list[BatteryIntervention], float, float]:
+    """Allocate one aggregate storage request across devices and advance each SOC."""
+
+    bounds = [
+        spec.feasible_power_bounds_kw(
+            soc=soc,
+            timestep_hours=timestep_hours,
+            previous_power_kw=previous,
+        )
+        for spec, soc, previous in zip(specs, socs, previous_powers)
+    ]
+    if requested_power_kw >= 0:
+        capacities = [
+            max(0.0, upper) if is_available else 0.0
+            for (_, upper), is_available in zip(bounds, available)
+        ]
+    else:
+        capacities = [
+            max(0.0, -lower) if is_available else 0.0
+            for (lower, _), is_available in zip(bounds, available)
+        ]
+    total_capacity = sum(capacities)
+    if total_capacity <= 0:
+        allocations = [0.0] * len(specs)
+    else:
+        target = min(abs(requested_power_kw), total_capacity)
+        scale = target / total_capacity
+        sign = 1.0 if requested_power_kw >= 0 else -1.0
+        allocations = [sign * capacity * scale for capacity in capacities]
+    outcomes = tuple(
+        step_battery(
+            spec,
+            soc=soc,
+            requested_power_kw=allocation,
+            timestep_hours=timestep_hours,
+            step=step,
+            previous_power_kw=previous,
+            policy=policy,
+        )
+        for spec, soc, previous, allocation in zip(
+            specs, socs, previous_powers, allocations
+        )
+    )
+    return (
+        sum(outcome.applied_power_kw for outcome in outcomes),
+        [outcome.soc_after for outcome in outcomes],
+        [outcome.applied_power_kw for outcome in outcomes],
+        [
+            outcome.intervention
+            for outcome in outcomes
+            if outcome.intervention is not None
+        ],
+        sum(outcome.self_discharge_loss_kwh for outcome in outcomes),
+        sum(outcome.degradation_cost for outcome in outcomes),
+    )
+
+
+def _allocate_profile_step(
+    total_used_kw: float,
+    profiles: tuple[tuple[float, ...], ...],
+    step: int,
+    available: tuple[bool, ...] = (),
+) -> tuple[float, ...]:
+    """Split aggregate renewable use across devices in proportion to availability."""
+
+    available_power = [
+        profile[step] if not available or available[index] else 0.0
+        for index, profile in enumerate(profiles)
+    ]
+    total_available = sum(available_power)
+    if total_available <= 0:
+        return tuple(0.0 for _ in profiles)
+    return tuple(
+        total_used_kw * value / total_available for value in available_power
+    )
 
 
 class TimeSeriesMicrogridSimulator:
@@ -84,6 +176,9 @@ class TimeSeriesMicrogridSimulator:
         served_load_values = []
         used_pv = []
         used_wind = []
+        conventional_generation: list[float] = []
+        conventional_generator_requested: list[float] = []
+        conventional_generator_q: list[float] = []
         pv_curtailed = []
         wind_curtailed = []
         battery_power = []
@@ -150,6 +245,94 @@ class TimeSeriesMicrogridSimulator:
 
         soc = inputs.initial_soc
         previous_battery_kw: float | None = None
+        battery_specs = inputs.batteries or (
+            (inputs.battery,) if inputs.battery is not None else ()
+        )
+        fleet_dispatch = len(battery_specs) > 1
+        if fleet_dispatch:
+            battery_socs = [spec.resolved_initial_soc() for spec in battery_specs]
+            total_capacity = sum(spec.capacity_kwh for spec in battery_specs)
+            soc = sum(
+                spec.capacity_kwh * value
+                for spec, value in zip(battery_specs, battery_socs)
+            ) / total_capacity
+        else:
+            battery_socs = [soc]
+        previous_battery_powers: list[float | None] = [None] * len(battery_specs)
+        battery_power_by_device: list[list[float]] = [[] for _ in battery_specs]
+        battery_soc_by_device: list[list[float]] = [[] for _ in battery_specs]
+        pv_profiles = inputs.pv_profiles_kw or (
+            (inputs.pv_generation_kw,) if inputs.pv_generation_kw else ()
+        )
+        wind_profiles = inputs.wind_profiles_kw or (
+            (inputs.wind_generation_kw,) if inputs.wind_generation_kw else ()
+        )
+        pv_generation_by_device: list[list[float]] = [[] for _ in pv_profiles]
+        wind_generation_by_device: list[list[float]] = [[] for _ in wind_profiles]
+
+        def advance_battery(
+            requested_kw: float, available: tuple[bool, ...]
+        ) -> float:
+            nonlocal soc, previous_battery_kw
+            if not battery_specs:
+                return 0.0
+            if fleet_dispatch:
+                (
+                    applied,
+                    socs_after,
+                    powers,
+                    interventions,
+                    self_discharge,
+                    degradation,
+                ) = _step_battery_fleet(
+                    battery_specs,
+                    battery_socs,
+                    previous_battery_powers,
+                    requested_kw,
+                    timestep_hours=inputs.timestep_hours,
+                    step=step,
+                    policy=inputs.battery_dispatch_policy,
+                    available=available,
+                )
+                battery_socs[:] = socs_after
+                total_capacity = sum(spec.capacity_kwh for spec in battery_specs)
+                soc = sum(
+                    spec.capacity_kwh * value
+                    for spec, value in zip(battery_specs, socs_after)
+                ) / total_capacity
+                previous_battery_powers[:] = powers
+                battery_soc_values.append(soc)
+                battery_sd_losses.append(self_discharge)
+                battery_deg_costs.append(degradation)
+                battery_interventions.extend(interventions)
+                for index, power in enumerate(powers):
+                    battery_power_by_device[index].append(power)
+                for index, value in enumerate(socs_after):
+                    battery_soc_by_device[index].append(value)
+                previous_battery_kw = applied
+                return applied
+            outcome = step_battery(
+                battery_specs[0],
+                soc=soc,
+                requested_power_kw=requested_kw,
+                timestep_hours=inputs.timestep_hours,
+                step=step,
+                previous_power_kw=previous_battery_kw,
+                policy=inputs.battery_dispatch_policy,
+            )
+            soc = outcome.soc_after
+            battery_socs[0] = soc
+            previous_battery_powers[0] = outcome.applied_power_kw
+            previous_battery_kw = outcome.applied_power_kw
+            battery_soc_values.append(soc)
+            battery_sd_losses.append(outcome.self_discharge_loss_kwh)
+            battery_deg_costs.append(outcome.degradation_cost)
+            if outcome.intervention is not None:
+                battery_interventions.append(outcome.intervention)
+            battery_power_by_device[0].append(outcome.applied_power_kw)
+            battery_soc_by_device[0].append(soc)
+            return outcome.applied_power_kw
+
         previous_statcom_q: dict[str, float] = {}
         state_machine = OperatingStateMachine(
             grid_available=inputs.grid_available_at_start,
@@ -169,6 +352,11 @@ class TimeSeriesMicrogridSimulator:
         grid_states: list[bool] = []
         previous_grid_import_kw = 0.0
         previous_grid_export_kw = 0.0
+        previous_generator_kw = (
+            inputs.conventional_generator.initial_power_kw
+            if inputs.conventional_generator is not None
+            else 0.0
+        )
         operating_violations: list[OperatingConstraintViolation] = []
         reconnection_checks: list[ReconnectionCheck] = []
 
@@ -180,24 +368,120 @@ class TimeSeriesMicrogridSimulator:
                     unavailable_generators.add(fault.target_id)
                 elif fault.kind == "bus_outage":
                     faulted_buses.add(int(fault.target_id))
-            pv_step_available = 0.0 if "pv" in unavailable_generators else pv_available[step]
-            wind_step_available = 0.0 if "wind" in unavailable_generators else wind_available[step]
-            battery_available = "battery" not in unavailable_generators
-            gfm_available = (
-                ("pv" in inputs.grid_forming_sources and "pv" not in unavailable_generators
-                 and pv_step_available > 0
-                 and not any(name == "pv" and bus in faulted_buses for name, bus in inputs.grid_forming_source_buses))
-                or ("wind" in inputs.grid_forming_sources and "wind" not in unavailable_generators
-                    and wind_step_available > 0
-                    and not any(name == "wind" and bus in faulted_buses for name, bus in inputs.grid_forming_source_buses))
-                or (
-                    "battery" in inputs.grid_forming_sources and battery_available and inputs.battery is not None
-                    and soc > inputs.battery.min_soc + 1e-9
-                    and inputs.battery.max_discharge_power_kw > 0
-                    and not any(name == "battery" and bus in faulted_buses
-                                for name, bus in inputs.grid_forming_source_buses)
+            pv_step_available = (
+                sum(
+                    profile[step]
+                    for index, profile in enumerate(pv_profiles)
+                    if "pv" not in unavailable_generators
+                    and (
+                        index >= len(inputs.pv_device_ids)
+                        or inputs.pv_device_ids[index] not in unavailable_generators
+                    )
                 )
+                if inputs.pv_profiles_kw
+                else (0.0 if "pv" in unavailable_generators else pv_available[step])
             )
+            wind_step_available = (
+                sum(
+                    profile[step]
+                    for index, profile in enumerate(wind_profiles)
+                    if "wind" not in unavailable_generators
+                    and (
+                        index >= len(inputs.wind_device_ids)
+                        or inputs.wind_device_ids[index] not in unavailable_generators
+                    )
+                )
+                if inputs.wind_profiles_kw
+                else (0.0 if "wind" in unavailable_generators else wind_available[step])
+            )
+            battery_device_ids = inputs.battery_ids or tuple(
+                f"battery_{index + 1}" for index in range(len(battery_specs))
+            )
+            battery_device_available = tuple(
+                "battery" not in unavailable_generators
+                and device_id not in unavailable_generators
+                for device_id in battery_device_ids
+            )
+            battery_available = (
+                any(battery_device_available)
+                if battery_specs
+                else "battery" not in unavailable_generators
+            )
+            generator_available_kw = 0.0
+            if inputs.conventional_generator is not None:
+                available_profile = (
+                    inputs.conventional_generator_available_kw
+                    or (inputs.conventional_generator.capacity_kw,) * steps
+                )
+                if (
+                    inputs.conventional_generator.id not in unavailable_generators
+                    and "generator" not in unavailable_generators
+                    and inputs.conventional_generator.bus not in faulted_buses
+                ):
+                    generator_available_kw = available_profile[step]
+            source_buses = dict(inputs.grid_forming_source_buses)
+            gfm_available = False
+            for source in inputs.grid_forming_sources:
+                kind, separator, device_id = source.partition(":")
+                if not separator:
+                    device_id = ""
+                bus = source_buses.get(source)
+                if bus is not None and bus in faulted_buses:
+                    continue
+                if kind == "pv":
+                    source_available = (
+                        pv_step_available > 0
+                        if not device_id or not inputs.pv_profiles_kw
+                        else device_id not in unavailable_generators
+                        and any(
+                            profile[step] > 0
+                            for index, profile in enumerate(pv_profiles)
+                            if index < len(inputs.pv_device_ids)
+                            and inputs.pv_device_ids[index] == device_id
+                        )
+                    )
+                elif kind == "wind":
+                    source_available = (
+                        wind_step_available > 0
+                        if not device_id or not inputs.wind_profiles_kw
+                        else device_id not in unavailable_generators
+                        and any(
+                            profile[step] > 0
+                            for index, profile in enumerate(wind_profiles)
+                            if index < len(inputs.wind_device_ids)
+                            and inputs.wind_device_ids[index] == device_id
+                        )
+                    )
+                elif kind == "battery":
+                    indices = (
+                        [battery_device_ids.index(device_id)]
+                        if device_id in battery_device_ids
+                        else list(range(len(battery_specs)))
+                    )
+                    source_available = any(
+                        battery_device_available[index]
+                        and battery_socs[index] > battery_specs[index].min_soc + 1e-9
+                        and battery_specs[index].max_discharge_power_kw > 0
+                        for index in indices
+                    )
+                elif kind == "generator":
+                    source_available = (
+                        generator_available_kw > 0
+                        and (
+                            not device_id
+                            or (
+                                inputs.conventional_generator is not None
+                                and inputs.conventional_generator.id == device_id
+                            )
+                        )
+                    )
+                else:
+                    source_available = False
+                if source_available and (
+                    not device_id or device_id not in unavailable_generators
+                ):
+                    gfm_available = True
+                    break
             for fault in current_faults:
                 if fault.kind == "grid_outage":
                     state_machine.apply(
@@ -320,6 +604,8 @@ class TimeSeriesMicrogridSimulator:
                         lambda candidate, current_step=step, current_soc=controller_battery_soc:
                         inputs.network_candidate_evaluator(current_step, candidate, current_soc)
                     ) if inputs.network_candidate_evaluator is not None else None,
+                    conventional_generator=inputs.conventional_generator,
+                    generator_available_kw=generator_available_kw,
                 )
                 decision = self.ems_controller.dispatch(context)
                 controller_dispatch = decision.dispatch
@@ -341,24 +627,10 @@ class TimeSeriesMicrogridSimulator:
                 )
                 if not battery_available:
                     requested_battery_kw = 0.0
-                if inputs.battery is not None:
-                    outcome = step_battery(
-                        inputs.battery,
-                        soc=soc,
-                        requested_power_kw=requested_battery_kw,
-                        timestep_hours=inputs.timestep_hours,
-                        step=step,
-                        previous_power_kw=previous_battery_kw,
-                        policy=inputs.battery_dispatch_policy,
+                if battery_specs:
+                    battery_kw = advance_battery(
+                        requested_battery_kw, battery_device_available
                     )
-                    battery_kw = outcome.applied_power_kw
-                    soc = outcome.soc_after
-                    previous_battery_kw = battery_kw
-                    battery_soc_values.append(soc)
-                    battery_sd_losses.append(outcome.self_discharge_loss_kwh)
-                    battery_deg_costs.append(outcome.degradation_cost)
-                    if outcome.intervention is not None:
-                        battery_interventions.append(outcome.intervention)
                 else:
                     battery_kw = 0.0
 
@@ -430,7 +702,58 @@ class TimeSeriesMicrogridSimulator:
 
                 pv_used_kw = pv_kw
                 wind_used_kw = wind_kw
-                net_load_kw = load_kw - pv_kw - wind_kw - battery_kw
+                if controller_dispatch is not None:
+                    requested_generator_kw = controller_dispatch.conventional_generator_kw
+                elif inputs.conventional_generator is not None:
+                    requested_generator_kw = min(
+                        generator_available_kw,
+                        max(0.0, load_kw - pv_kw - wind_kw - battery_kw),
+                    )
+                else:
+                    requested_generator_kw = 0.0
+                generator_spec = inputs.conventional_generator
+                if generator_spec is None or generator_available_kw <= 0:
+                    conventional_generator_kw = 0.0
+                else:
+                    ramp_up = generator_spec.ramp_up_kw_per_hour
+                    ramp_down = generator_spec.ramp_down_kw_per_hour
+                    upper = generator_available_kw
+                    lower = 0.0
+                    if ramp_up is not None:
+                        upper = min(
+                            upper,
+                            previous_generator_kw + ramp_up * inputs.timestep_hours,
+                        )
+                    if ramp_down is not None:
+                        lower = max(
+                            lower,
+                            previous_generator_kw - ramp_down * inputs.timestep_hours,
+                        )
+                    conventional_generator_kw = min(
+                        upper, max(lower, requested_generator_kw)
+                    )
+                conventional_generator_requested.append(requested_generator_kw)
+                generator_q = (
+                    controller_dispatch.conventional_generator_reactive_kvar
+                    if controller_dispatch is not None
+                    else (
+                        generator_spec.reactive_power_kvar
+                        if conventional_generator_kw > 0 and generator_spec is not None
+                        else 0.0
+                    )
+                )
+                if generator_spec is not None:
+                    generator_q = min(
+                        generator_spec.effective_max_reactive_power_kvar,
+                        max(
+                            generator_spec.effective_min_reactive_power_kvar,
+                            generator_q,
+                        ),
+                    )
+                conventional_generator_q.append(generator_q)
+                net_load_kw = (
+                    load_kw - pv_kw - wind_kw - battery_kw - conventional_generator_kw
+                )
                 grid_import_kw = min(max(0.0, net_load_kw), step_grid_import_limit)
                 residual_kw = max(0.0, net_load_kw - grid_import_kw)
                 if inputs.load_specs:
@@ -461,7 +784,13 @@ class TimeSeriesMicrogridSimulator:
                     shed_kw = residual_kw
                     effective_load_kw = max(0.0, load_kw - shed_kw)
                 if not inputs.load_specs:
-                    net_load_kw = effective_load_kw - pv_kw - wind_kw - battery_kw
+                    net_load_kw = (
+                        effective_load_kw
+                        - pv_kw
+                        - wind_kw
+                        - battery_kw
+                        - conventional_generator_kw
+                    )
                     grid_import_kw = min(max(0.0, net_load_kw), step_grid_import_limit)
                     unserved_kw = shed_kw + max(0.0, net_load_kw - grid_import_kw)
                     grid_export_kw = min(max(0.0, -net_load_kw), step_grid_export_limit)
@@ -479,27 +808,51 @@ class TimeSeriesMicrogridSimulator:
                 requested_battery_kw = schedule.battery_power_kw[step]
                 if not battery_available:
                     requested_battery_kw = 0.0
-                if inputs.battery is not None:
-                    outcome = step_battery(
-                        inputs.battery,
-                        soc=soc,
-                        requested_power_kw=requested_battery_kw,
-                        timestep_hours=inputs.timestep_hours,
-                        step=step,
-                        previous_power_kw=previous_battery_kw,
-                        policy=inputs.battery_dispatch_policy,
+                if battery_specs:
+                    battery_kw = advance_battery(
+                        requested_battery_kw, battery_device_available
                     )
-                    battery_kw = outcome.applied_power_kw
-                    soc = outcome.soc_after
-                    previous_battery_kw = battery_kw
-                    battery_soc_values.append(soc)
-                    battery_sd_losses.append(outcome.self_discharge_loss_kwh)
-                    battery_deg_costs.append(outcome.degradation_cost)
-                    if outcome.intervention is not None:
-                        battery_interventions.append(outcome.intervention)
                 else:
                     battery_kw = requested_battery_kw
 
+                conventional_generator_kw = (
+                    min(
+                        generator_available_kw,
+                        max(0.0, schedule.conventional_generation_kw[step]),
+                    )
+                    if schedule.conventional_generation_kw
+                    else 0.0
+                )
+                generator_spec = inputs.conventional_generator
+                if generator_spec is not None and generator_available_kw > 0:
+                    ramp_up = generator_spec.ramp_up_kw_per_hour
+                    ramp_down = generator_spec.ramp_down_kw_per_hour
+                    upper = generator_available_kw
+                    lower = 0.0
+                    if ramp_up is not None:
+                        upper = min(
+                            upper,
+                            previous_generator_kw + ramp_up * inputs.timestep_hours,
+                        )
+                    if ramp_down is not None:
+                        lower = max(
+                            lower,
+                            previous_generator_kw - ramp_down * inputs.timestep_hours,
+                        )
+                    conventional_generator_kw = min(
+                        upper, max(lower, conventional_generator_kw)
+                    )
+                conventional_generator_requested.append(
+                    schedule.conventional_generation_kw[step]
+                    if schedule.conventional_generation_kw
+                    else 0.0
+                )
+                generator_q = (
+                    generator_spec.reactive_power_kvar
+                    if generator_spec is not None and conventional_generator_kw > 0
+                    else 0.0
+                )
+                conventional_generator_q.append(generator_q)
                 pv_q_res = pv_device.dispatch_reactive(active_power_kw=pv_used_kw, requested_q_kvar=pv_req_q)
                 pv_q = pv_q_res.applied_reactive_kvar
                 if pv_q_res.clipped:
@@ -533,6 +886,7 @@ class TimeSeriesMicrogridSimulator:
                     unserved_kw = schedule.unserved_load_kw[step] + max(
                         0.0,
                         load_kw - pv_used_kw - wind_used_kw - battery_kw
+                        - conventional_generator_kw
                         - grid_import_kw + grid_export_kw,
                     )
                 pv_curtailment_kw = max(0.0, pv_available[step] - pv_used_kw)
@@ -585,6 +939,9 @@ class TimeSeriesMicrogridSimulator:
                         battery_reactive_kvar=batt_q,
                         battery_available_discharge_kw=max(0.0, battery_kw),
                         battery_available_charge_kw=max(0.0, -battery_kw),
+                        conventional_generator_kw=conventional_generator_kw,
+                        conventional_generator_available_kw=generator_available_kw,
+                        conventional_generator_reactive_kvar=generator_q,
                         grid_import_kw=requested_grid_import,
                         grid_export_kw=requested_grid_export,
                         grid_import_limit_kw=step_grid_import_limit,
@@ -618,7 +975,13 @@ class TimeSeriesMicrogridSimulator:
                         load.demand_active_kw * load.served_fraction
                         for load in dispatch.adjusted.loads
                     )
-                    net_load_kw = effective_load_kw - pv_used_kw - wind_used_kw - battery_kw
+                    net_load_kw = (
+                        effective_load_kw
+                        - pv_used_kw
+                        - wind_used_kw
+                        - battery_kw
+                        - conventional_generator_kw
+                    )
                     grid_import_kw = min(max(0.0, net_load_kw), step_grid_import_limit)
                     unserved_kw = shed_kw + max(0.0, net_load_kw - grid_import_kw)
                     grid_export_kw = min(max(0.0, -net_load_kw), step_grid_export_limit)
@@ -648,6 +1011,7 @@ class TimeSeriesMicrogridSimulator:
                 pv_generation_kw=pv_used_kw,
                 wind_generation_kw=wind_used_kw,
                 battery_power_kw=battery_kw,
+                conventional_generation_kw=conventional_generator_kw,
                 grid_import_kw=grid_import_kw,
                 unserved_load_kw=unserved_kw,
                 grid_export_kw=grid_export_kw,
@@ -667,9 +1031,40 @@ class TimeSeriesMicrogridSimulator:
             pv_curtailed.append(pv_curtailment_kw)
             wind_curtailed.append(wind_curtailment_kw)
             battery_power.append(battery_kw)
+            conventional_generation.append(conventional_generator_kw)
             pv_reactive.append(pv_q)
             wind_reactive.append(wind_q)
             battery_reactive.append(batt_q)
+            if pv_profiles:
+                pv_devices_online = tuple(
+                    "pv" not in unavailable_generators
+                    and (
+                        index >= len(inputs.pv_device_ids)
+                        or inputs.pv_device_ids[index] not in unavailable_generators
+                    )
+                    for index in range(len(pv_profiles))
+                )
+                for index, value in enumerate(
+                    _allocate_profile_step(
+                        pv_used_kw, pv_profiles, step, pv_devices_online
+                    )
+                ):
+                    pv_generation_by_device[index].append(value)
+            if wind_profiles:
+                wind_devices_online = tuple(
+                    "wind" not in unavailable_generators
+                    and (
+                        index >= len(inputs.wind_device_ids)
+                        or inputs.wind_device_ids[index] not in unavailable_generators
+                    )
+                    for index in range(len(wind_profiles))
+                )
+                for index, value in enumerate(
+                    _allocate_profile_step(
+                        wind_used_kw, wind_profiles, step, wind_devices_online
+                    )
+                ):
+                    wind_generation_by_device[index].append(value)
             balance_errors.append(balance_error)
             load_shedding_kw.append(step_shed_by_load)
             load_served_fraction.append(step_served_fraction)
@@ -694,6 +1089,7 @@ class TimeSeriesMicrogridSimulator:
                     )
             previous_grid_import_kw = grid_import_kw
             previous_grid_export_kw = grid_export_kw
+            previous_generator_kw = conventional_generator_kw
 
         return SimulationResult(
             grid_import_kw=tuple(imports),
@@ -704,7 +1100,24 @@ class TimeSeriesMicrogridSimulator:
             pv_generation_kw=tuple(used_pv),
             wind_generation_kw=tuple(used_wind),
             battery_power_kw=tuple(battery_power),
+            conventional_generation_kw=tuple(conventional_generation),
+            conventional_generator_reactive_kvar=tuple(conventional_generator_q),
+            conventional_generator_requested_kw=tuple(
+                conventional_generator_requested
+            ),
             battery_soc=tuple(battery_soc_values),
+            pv_generation_by_device=tuple(
+                tuple(series) for series in pv_generation_by_device
+            ),
+            wind_generation_by_device=tuple(
+                tuple(series) for series in wind_generation_by_device
+            ),
+            battery_power_by_device=tuple(
+                tuple(series) for series in battery_power_by_device
+            ),
+            battery_soc_by_device=tuple(
+                tuple(series) for series in battery_soc_by_device
+            ),
             pv_curtailed_kw=tuple(pv_curtailed),
             wind_curtailed_kw=tuple(wind_curtailed),
             power_balance_error_kw=tuple(balance_errors),

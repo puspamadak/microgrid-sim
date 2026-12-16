@@ -24,7 +24,7 @@ The `src/gridtwin/` package separates shared contracts and records (`core/`), co
 
 | Capability | Current implementation | Boundary |
 | --- | --- | --- |
-| Solar, wind, battery and utility dispatch | Rule-based and optimization EMS paths | No conventional generator dispatch model is available yet. |
+| Solar, wind, conventional generator, battery and utility dispatch | Rule-based and optimization EMS paths | Conventional generation uses continuous dispatch with linear marginal cost. |
 | Load shedding and prioritization | Weighted per-load shedding, partial service bounds, restoration and demand response | Network relief is checked through quasi-static AC snapshots and coordinated adjustments. |
 | Power quality and power flow | AC bus voltage, angles, active/reactive balance, branch flow, losses and thermal/voltage checks | AC results are steady-state snapshots; they do not establish dynamic stability. |
 | Battery operation | SOC, power/ramp limits, efficiency, self-discharge, throughput and linear degradation proxy | No electrochemical aging, temperature or lifetime model. |
@@ -32,13 +32,34 @@ The `src/gridtwin/` package separates shared contracts and records (`core/`), co
 | Switching, faults and operating modes | Scheduled switching, AC-scored optimizer-driven reconfiguration, fault availability changes, isolation/restoration checks, grid islanding and reconnection events | No protection coordination or transient switching analysis. |
 | Frequency response | Separate reduced-order dynamic frequency simulator with response limits and metrics | Aggregate model only; no network transient stability or electromagnetic transient analysis. |
 | EMS comparison | Repeated matched-scenario runs, seeds, feasibility, runtime and network/energy metrics | Conclusions depend on selected scenarios and model assumptions. |
-| Emissions and carbon cost | Configurable utility import emissions factor and carbon price, included in EMS marginal import cost and reports | Conventional generation emissions are unavailable until that component is modeled; exports receive no inferred emissions credit. |
+| Emissions and carbon cost | Configurable utility and conventional-generator emissions factors and carbon price, included in EMS costs and reports | Exports receive no inferred emissions credit. |
 
-Emissions use `grid.import_emissions_kg_per_kwh` (configured average kg CO2e/kWh)
-and `grid.carbon_price_per_kg` (currency/kg CO2e). Neither value is inferred from
-external data. Optimization dispatches PV, wind, battery, utility exchange, load
-service and reactive devices, and can optionally optimize network switching against
-AC feasibility; it does not dispatch a conventional generator.
+Emissions use configured average kg CO2e/kWh factors and
+`grid.carbon_price_per_kg` (currency/kg CO2e). Neither value is inferred from
+external data. Optimization dispatches configured PV, wind, conventional generation,
+battery, utility exchange, load service and reactive devices, and can optionally
+optimize network switching against AC feasibility.
+
+An optional dispatchable conventional unit can be configured in standalone simulation
+YAML:
+
+```yaml
+conventional_generator:
+  id: backup-generator
+  bus: 18
+  capacity_kw: 250
+  initial_power_kw: 0
+  reactive_power_kvar: 0
+  min_reactive_power_kvar: -100
+  max_reactive_power_kvar: 100
+  marginal_cost_per_kwh: 0.35
+  emissions_kg_per_kwh: 0.7
+  grid_forming: false
+```
+
+Its active output is continuous between zero and available capacity; cost and
+emissions are linear in generated energy. Commitment/start-up costs, minimum
+up/down times, fuel inventory, and transient ramp behavior are not modeled.
 
 ## Model conventions
 
@@ -146,7 +167,7 @@ or explicitly cancelled.
 ## Coordinated Dispatch
 
 `CoordinatedDispatchPipeline` provides a solver-independent execution pipeline for PV, wind,
-battery, grid, STATCOM, load, switch, and network constraints. A request/result pair preserves
+conventional generation, battery, grid, STATCOM, load, switch, and network constraints. A request/result pair preserves
 the original EMS decision and reports accepted and physically adjusted setpoints separately.
 The pipeline enforces active and reactive balance residuals, applies supply and equipment
 limits, performs lower-priority shedding first, and accepts an optional network-validator
@@ -200,7 +221,7 @@ configured device setpoints and post-simulation power-flow validation.
 
 ## IEEE 33-Bus AC Power Flow
 
-Network settings and DER profiles are external YAML files. `examples/ieee33-base.yaml` runs the unmodified benchmark. `examples/ieee33-network.yaml` shows time-varying load scaling, PV, wind, battery dispatch, fixed-Q STATCOM injections, and a per-line thermal-rating overlay. Load a file with `load_ieee33_config(path)` and run it with `PandapowerIEEE33Simulator().simulate(NetworkInput(), config)`. Bus identifiers and configured line identifiers are 1-based; powers are kW/kvar. PV and wind values are nonnegative generation. Battery `injection_kw` is positive when discharging into the network and negative when charging. STATCOM `q_injection_kvar` is positive for reactive injection; the simplified representation is a fixed-Q generator, not a voltage-regulating or dynamic device. A singleton profile value is held constant across all time steps.
+Network settings and DER profiles are external YAML files. `examples/ieee33-base.yaml` runs the unmodified benchmark. `examples/ieee33-network.yaml` shows time-varying load scaling, PV, wind, battery dispatch, fixed-Q STATCOM injections, and a per-line thermal-rating overlay. Load a file with `load_ieee33_config(path)` and run it with `PandapowerIEEE33Simulator().simulate(NetworkInput(), config)`. Bus identifiers and configured line identifiers are 1-based; powers are kW/kvar. PV and wind values are nonnegative generation. Battery `injection_kw` is positive when discharging into the network and negative when charging. STATCOM `q_injection_kvar` is positive for reactive injection; the simplified representation is a fixed-Q generator, not a voltage-regulating or dynamic device. A singleton profile value is held constant across all time steps. Conventional-generator outputs from standalone simulation are mapped into the AC network with their configured bus, reactive limits, availability and grid-forming status.
 
 The base reference below was reproduced with pandapower 3.5.6, the standard `case33bw` network (10 MVA, 12.66 kV), Newton-Raphson, flat start, 20 iterations maximum, and a $10^{-8}$ MVA tolerance. Voltage angles are in degrees; losses are summed from pandapower line results.
 

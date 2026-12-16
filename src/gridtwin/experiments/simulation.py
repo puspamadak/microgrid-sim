@@ -16,6 +16,8 @@ from uuid import uuid4
 
 from gridtwin import __version__
 from gridtwin.core.config import FaultEventConfig, SimulationConfig, SwitchingEventConfig
+from gridtwin.components.battery import aggregate_battery_spec
+from gridtwin.components.inverter import InverterSpec
 from gridtwin.components.solar import SolarPVSpec
 from gridtwin.components.wind import WindSourceSpec
 from gridtwin.ems.rule_based_controller import RuleBasedEMS, RuleBasedEMSConfig
@@ -26,6 +28,7 @@ from gridtwin.optimization.reconfiguration import (
 )
 from gridtwin.network.ieee33 import (
     BatteryConfig,
+    ConventionalGeneratorConfig,
     IEEE33Config,
     NetworkInput,
     PandapowerIEEE33Simulator,
@@ -54,6 +57,95 @@ def _time_to_step(time: str, start_time: str, timestep_minutes: int) -> int:
     if delta % timestep_minutes:
         raise ValueError(f"event time {time} does not align with timestep_minutes")
     return delta // timestep_minutes
+
+
+def _aggregate_inverter_spec(devices: tuple[Any, ...]) -> InverterSpec | None:
+    inverters = [
+        inverter
+        for device in devices
+        if (inverter := device.inverter_spec()) is not None
+    ]
+    if not inverters:
+        return None
+    return InverterSpec(
+        apparent_power_kva=sum(item.apparent_power_kva for item in inverters),
+        min_power_factor=min(item.min_power_factor for item in inverters),
+        priority_mode=inverters[0].priority_mode,
+        allow_reactive_at_zero_active_power=all(
+            item.allow_reactive_at_zero_active_power for item in inverters
+        ),
+    )
+
+
+def _aggregate_pv_spec(devices: tuple[Any, ...]) -> SolarPVSpec | None:
+    if not devices:
+        return None
+    return SolarPVSpec(
+        capacity_kw=sum(device.capacity_kw for device in devices),
+        latitude_deg=devices[0].latitude_deg,
+        day_of_year=devices[0].day_of_year,
+        panel_efficiency=devices[0].panel_efficiency,
+        inverter=_aggregate_inverter_spec(devices),
+    )
+
+
+def _aggregate_wind_spec(devices: tuple[Any, ...]) -> WindSourceSpec | None:
+    if not devices:
+        return None
+    return WindSourceSpec(
+        capacity_kw=sum(device.capacity_kw for device in devices),
+        mean_wind_speed_mps=devices[0].wind_speed_mean_mps,
+        cut_in_speed_mps=devices[0].cut_in_speed_mps,
+        rated_speed_mps=devices[0].rated_speed_mps,
+        cut_out_speed_mps=devices[0].cut_out_speed_mps,
+        efficiency=devices[0].wind_efficiency,
+        inverter=_aggregate_inverter_spec(devices),
+    )
+
+
+def _device_reactive_weight(device: Any) -> float:
+    inverter = device.inverter_spec()
+    if inverter is not None:
+        return inverter.apparent_power_kva
+    return float(
+        getattr(device, "capacity_kw", None)
+        or getattr(device, "capacity_kwh", None)
+        or 1.0
+    )
+
+
+def _split_profile(
+    total_profile: tuple[float, ...], devices: tuple[Any, ...]
+) -> tuple[tuple[float, ...], ...]:
+    """Split an aggregate profile across devices by inverter or nameplate share."""
+
+    if not devices:
+        return ()
+    if not total_profile:
+        return tuple(() for _ in devices)
+    if len(devices) == 1:
+        return (tuple(total_profile),)
+    weights = [_device_reactive_weight(device) for device in devices]
+    total_weight = sum(weights)
+    if total_weight <= 0:
+        weights = [1.0] * len(devices)
+        total_weight = float(len(devices))
+    return tuple(
+        tuple(value * weight / total_weight for value in total_profile)
+        for weight in weights
+    )
+
+
+def _per_device_series(
+    series_by_device: tuple[tuple[float, ...], ...],
+    aggregate: tuple[float, ...],
+    devices: tuple[Any, ...],
+    index: int,
+) -> tuple[float, ...]:
+    if index < len(series_by_device) and series_by_device[index]:
+        return tuple(series_by_device[index])
+    split = _split_profile(aggregate, devices)
+    return tuple(split[index]) if index < len(split) else tuple(aggregate)
 
 
 def _grid_mode_events(config: SimulationConfig) -> tuple[GridModeEvent, ...]:
@@ -159,8 +251,8 @@ def map_dispatch_to_network_input(
         replace_benchmark_loads=bool(loads),
         requested_grid_import_kw=simulation.grid_import_kw,
         requested_grid_export_kw=simulation.grid_export_kw,
-        grid_import_limit_kw=config.grid_import_limit_kw,
-        grid_export_limit_kw=config.grid_export_limit_kw,
+        grid_import_limit_kw=config.effective_grid_import_limit_kw,
+        grid_export_limit_kw=config.effective_grid_export_limit_kw,
     )
 
 
@@ -195,70 +287,119 @@ def map_dispatch_to_ieee33(
         if config.loads
         else _served_load_scale(profiles, simulation, base_load)
     )
+    pv_devices = config.pv_devices
+    wind_devices = config.wind_devices
+    battery_devices = config.battery_devices
+    pv_used = simulation.pv_generation_by_device or _split_profile(
+        simulation.pv_generation_kw, pv_devices
+    )
+    wind_used = simulation.wind_generation_by_device or _split_profile(
+        simulation.wind_generation_kw, wind_devices
+    )
+    battery_power = simulation.battery_power_by_device or _split_profile(
+        simulation.battery_power_kw, battery_devices
+    )
+    battery_soc = simulation.battery_soc_by_device or _split_profile(
+        simulation.battery_soc, battery_devices
+    )
+    pv_reactive = _split_profile(simulation.pv_reactive_kvar, pv_devices)
+    wind_reactive = _split_profile(simulation.wind_reactive_kvar, wind_devices)
+    battery_reactive = _split_profile(
+        simulation.battery_reactive_kvar, battery_devices
+    )
     network_config = IEEE33Config(
         min_voltage_pu=config.min_voltage_pu,
         max_voltage_pu=config.max_voltage_pu,
         max_line_loading_pct=config.max_line_loading_pct,
         load_scale=load_scale,
-        pv=(
-            (
-                PVConfig(
-                    config.pv.bus,
-                    tuple(simulation.pv_generation_kw),
-                    reactive_power_kvar=tuple(simulation.pv_reactive_kvar)
-                    if simulation.pv_reactive_kvar
-                    else (0.0,),
-                    inverter=config.pv.inverter_spec(),
-                    reactive_control_mode=config.pv.reactive_control_mode,
-                    target_power_factor=config.pv.target_power_factor,
-                    reactive_injection_sign=config.pv.reactive_injection_sign,
-                    volt_var_curve=config.pv.volt_var_curve(),
-                    grid_forming=config.pv.grid_forming,
-                    rated_power_kw=config.pv.capacity_kw,
+        pv=tuple(
+            PVConfig(
+                device.bus,
+                _per_device_series(pv_used, simulation.pv_generation_kw, pv_devices, index),
+                reactive_power_kvar=(
+                    tuple(pv_reactive[index])
+                    if index < len(pv_reactive) and pv_reactive[index]
+                    else (0.0,)
                 ),
+                inverter=device.inverter_spec(),
+                reactive_control_mode=device.reactive_control_mode,
+                target_power_factor=device.target_power_factor,
+                reactive_injection_sign=device.reactive_injection_sign,
+                volt_var_curve=device.volt_var_curve(),
+                grid_forming=device.grid_forming,
+                rated_power_kw=device.capacity_kw,
+                id=config.pv_device_ids[index],
             )
-            if config.pv else ()
+            for index, device in enumerate(pv_devices)
         ),
-        wind=(
-            (
-                WindConfig(
-                    config.wind.bus,
-                    tuple(simulation.wind_generation_kw),
-                    reactive_power_kvar=tuple(simulation.wind_reactive_kvar)
-                    if simulation.wind_reactive_kvar
-                    else (0.0,),
-                    inverter=config.wind.inverter_spec(),
-                    reactive_control_mode=config.wind.reactive_control_mode,
-                    target_power_factor=config.wind.target_power_factor,
-                    reactive_injection_sign=config.wind.reactive_injection_sign,
-                    volt_var_curve=config.wind.volt_var_curve(),
-                    grid_forming=config.wind.grid_forming,
-                    rated_power_kw=config.wind.capacity_kw,
+        wind=tuple(
+            WindConfig(
+                device.bus,
+                _per_device_series(wind_used, simulation.wind_generation_kw, wind_devices, index),
+                reactive_power_kvar=(
+                    tuple(wind_reactive[index])
+                    if index < len(wind_reactive) and wind_reactive[index]
+                    else (0.0,)
                 ),
+                inverter=device.inverter_spec(),
+                reactive_control_mode=device.reactive_control_mode,
+                target_power_factor=device.target_power_factor,
+                reactive_injection_sign=device.reactive_injection_sign,
+                volt_var_curve=device.volt_var_curve(),
+                grid_forming=device.grid_forming,
+                rated_power_kw=device.capacity_kw,
+                id=config.wind_device_ids[index],
             )
-            if config.wind else ()
+            for index, device in enumerate(wind_devices)
         ),
-        batteries=(
-            (
-                BatteryConfig(
-                    config.battery.bus,
-                    tuple(simulation.battery_power_kw),
-                    config.battery.capacity_kwh,
-                    config.battery.initial_soc,
-                    reactive_power_kvar=tuple(simulation.battery_reactive_kvar)
-                    if simulation.battery_reactive_kvar
-                    else (0.0,),
-                    inverter=config.battery.inverter_spec(),
-                    reactive_control_mode=config.battery.reactive_control_mode,
-                    volt_var_curve=config.battery.volt_var_curve(),
-                    grid_forming=config.battery.grid_forming,
-                    max_discharge_power_kw=config.battery.max_discharge_power_kw,
-                    max_charge_power_kw=config.battery.max_charge_power_kw,
-                    min_soc=config.battery.min_soc,
-                    state_of_charge_profile=tuple(simulation.battery_soc),
+        batteries=tuple(
+            BatteryConfig(
+                device.bus,
+                _per_device_series(
+                    battery_power, simulation.battery_power_kw, battery_devices, index
+                ),
+                device.capacity_kwh,
+                device.initial_soc,
+                reactive_power_kvar=(
+                    tuple(battery_reactive[index])
+                    if index < len(battery_reactive) and battery_reactive[index]
+                    else (0.0,)
+                ),
+                inverter=device.inverter_spec(),
+                reactive_control_mode=device.reactive_control_mode,
+                volt_var_curve=device.volt_var_curve(),
+                grid_forming=device.grid_forming,
+                id=config.battery_device_ids[index],
+                max_discharge_power_kw=device.max_discharge_power_kw,
+                max_charge_power_kw=device.max_charge_power_kw,
+                min_soc=device.min_soc,
+                state_of_charge_profile=_per_device_series(
+                    battery_soc, simulation.battery_soc, battery_devices, index
                 ),
             )
-            if config.battery else ()
+            for index, device in enumerate(battery_devices)
+        ),
+        generators=(
+            (
+                ConventionalGeneratorConfig(
+                    bus=config.conventional_generator.bus,
+                    generation_kw=simulation.conventional_generation_kw
+                    or (0.0,),
+                    reactive_power_kvar=simulation.conventional_generator_reactive_kvar
+                    or (0.0,),
+                    capacity_kw=config.conventional_generator.capacity_kw,
+                    min_reactive_power_kvar=(
+                        config.conventional_generator.min_reactive_power_kvar
+                    ),
+                    max_reactive_power_kvar=(
+                        config.conventional_generator.max_reactive_power_kvar
+                    ),
+                    id=config.conventional_generator.id,
+                    grid_forming=config.conventional_generator.grid_forming,
+                ),
+            )
+            if config.conventional_generator is not None
+            else ()
         ),
         statcoms=tuple(
             STATCOMConfig(
@@ -310,7 +451,7 @@ def _ac_constraint_evaluator(
     ) -> tuple[float, ...]:
         # Candidate evaluation is a one-snapshot AC solve. Scheduled switching
         # and persistent faults through this step are replayed into that snapshot.
-        grid_available = config.grid.available_at_start
+        grid_available = config.effective_grid_available_at_start
         mode_events = _grid_mode_events(config)
         fault_events = _fault_events(config)
         for event_step in range(step + 1):
@@ -378,7 +519,9 @@ def _ac_constraint_evaluator(
             wind_generation_kw=(request.wind_active_kw,),
             battery_power_kw=(request.battery_active_kw,),
             battery_soc=(battery_soc if battery_soc is not None else (
-                config.battery.initial_soc if config.battery else 0.5
+                config.battery_devices[0].initial_soc
+                if config.battery_devices
+                else 0.5
             ),),
             pv_reactive_kvar=(request.pv_reactive_kvar,),
             wind_reactive_kvar=(request.wind_reactive_kvar,),
@@ -1059,48 +1202,58 @@ def run_simulation(
     )
     profiles = synthetic_profiles(config)
     timestep_hours = config.timestep_minutes / 60
-    battery_spec = config.battery.component_spec() if config.battery else None
+    battery_devices = config.battery_devices
+    battery_specs = tuple(device.component_spec() for device in battery_devices)
+    battery_spec = aggregate_battery_spec(battery_specs)
     schedule = None
 
-    pv_spec = (
-        SolarPVSpec(
-            capacity_kw=config.pv.capacity_kw,
-            latitude_deg=config.pv.latitude_deg,
-            day_of_year=config.pv.day_of_year,
-            panel_efficiency=config.pv.panel_efficiency,
-            inverter=config.pv.inverter_spec(),
-        )
-        if config.pv
-        else None
-    )
-    wind_spec = (
-        WindSourceSpec(
-            capacity_kw=config.wind.capacity_kw,
-            mean_wind_speed_mps=config.wind.wind_speed_mean_mps,
-            cut_in_speed_mps=config.wind.cut_in_speed_mps,
-            rated_speed_mps=config.wind.rated_speed_mps,
-            cut_out_speed_mps=config.wind.cut_out_speed_mps,
-            efficiency=config.wind.wind_efficiency,
-            inverter=config.wind.inverter_spec(),
-        )
-        if config.wind
-        else None
-    )
+    pv_devices = config.pv_devices
+    wind_devices = config.wind_devices
+    pv_spec = _aggregate_pv_spec(pv_devices)
+    wind_spec = _aggregate_wind_spec(wind_devices)
     statcom_specs = tuple(item.component_spec() for item in config.statcoms)
     pv_req_q = (
-        (config.pv.q_setpoint_kvar,) * config.time_steps
-        if config.pv and config.pv.reactive_control_mode == "fixed_q"
+        (sum(device.q_setpoint_kvar for device in pv_devices),) * config.time_steps
+        if any(device.reactive_control_mode == "fixed_q" for device in pv_devices)
         else ()
     )
     wind_req_q = (
-        (config.wind.q_setpoint_kvar,) * config.time_steps
-        if config.wind and config.wind.reactive_control_mode == "fixed_q"
+        (sum(device.q_setpoint_kvar for device in wind_devices),) * config.time_steps
+        if any(device.reactive_control_mode == "fixed_q" for device in wind_devices)
         else ()
     )
     batt_req_q = (
-        (config.battery.q_setpoint_kvar,) * config.time_steps
-        if config.battery and config.battery.reactive_control_mode == "fixed_q"
+        (sum(device.q_setpoint_kvar for device in battery_devices),) * config.time_steps
+        if any(device.reactive_control_mode == "fixed_q" for device in battery_devices)
         else ()
+    )
+    grid_forming_devices = tuple(
+        [
+            (f"pv:{device_id}", device)
+            for device_id, device in zip(config.pv_device_ids, pv_devices)
+            if device.grid_forming
+        ]
+        + [
+            (f"wind:{device_id}", device)
+            for device_id, device in zip(config.wind_device_ids, wind_devices)
+            if device.grid_forming
+        ]
+        + [
+            (f"battery:{device_id}", device)
+            for device_id, device in zip(config.battery_device_ids, battery_devices)
+            if device.grid_forming
+        ]
+        + (
+            [
+                (
+                    f"generator:{config.conventional_generator.id}",
+                    config.conventional_generator,
+                )
+            ]
+            if config.conventional_generator is not None
+            and config.conventional_generator.grid_forming
+            else []
+        )
     )
     inputs = MicrogridInput(
         load_kw=profiles["load_kw"],
@@ -1110,41 +1263,52 @@ def run_simulation(
         timestep_hours=timestep_hours,
         pv_generation_kw=profiles["pv_kw"],
         wind_generation_kw=profiles["wind_kw"],
+        pv_profiles_kw=profiles.get("pv_profiles_kw", ()),
+        wind_profiles_kw=profiles.get("wind_profiles_kw", ()),
+        pv_device_ids=config.pv_device_ids,
+        wind_device_ids=config.wind_device_ids,
         battery=battery_spec,
-        initial_soc=config.battery.initial_soc if config.battery else 0.5,
-        grid_import_limit_kw=config.grid_import_limit_kw,
-        grid_export_limit_kw=config.grid_export_limit_kw,
+        batteries=battery_specs,
+        battery_ids=config.battery_device_ids,
+        conventional_generator=config.conventional_generator,
+        conventional_generator_available_kw=profiles[
+            "conventional_generator_available_kw"
+        ]
+        if config.conventional_generator is not None
+        else (),
+        initial_soc=(
+            battery_spec.resolved_initial_soc() if battery_spec is not None else 0.5
+        ),
+        grid_import_limit_kw=config.effective_grid_import_limit_kw,
+        grid_export_limit_kw=config.effective_grid_export_limit_kw,
         scheduled_dispatch=schedule,
         load_specs=config.loads,
         load_profiles_kw=profiles.get("load_profiles_kw", ()) if config.loads else (),
-        battery_dispatch_policy=config.battery.dispatch_policy if config.battery else "clip",
+        battery_dispatch_policy=(
+            battery_devices[0].dispatch_policy if battery_devices else "clip"
+        ),
         pv_spec=pv_spec,
         wind_spec=wind_spec,
         statcoms=statcom_specs,
         pv_requested_reactive_kvar=pv_req_q,
         wind_requested_reactive_kvar=wind_req_q,
         battery_requested_reactive_kvar=batt_req_q,
-        grid_available_at_start=config.grid.available_at_start,
+        grid_available_at_start=config.effective_grid_available_at_start,
         grid_mode_events=_grid_mode_events(config),
         fault_events=_fault_events(config),
-        grid_forming_sources=tuple(
-            name for name, source in (
-                ("pv", config.pv), ("wind", config.wind), ("battery", config.battery)
-            ) if source is not None and source.grid_forming
-        ),
+        grid_forming_sources=tuple(name for name, _ in grid_forming_devices),
         grid_forming_source_buses=tuple(
-            (name, source.bus)
-            for name, source in (
-                ("pv", config.pv), ("wind", config.wind), ("battery", config.battery)
-            ) if source is not None and source.grid_forming
+            (name, device.bus) for name, device in grid_forming_devices
         ),
         # Pass the configured carbon price into the EMS as an added marginal
         # import cost. The report still keeps tariff and carbon cost separate.
         grid_import_price_per_kwh=(
-            config.grid.import_price_per_kwh
-            + config.grid.import_emissions_kg_per_kwh * config.grid.carbon_price_per_kg
+            config.effective_grid_import_price_per_kwh
+            + config.effective_grid_import_emissions_kg_per_kwh
+            * config.effective_grid_carbon_price_per_kg
         ),
-        grid_export_price_per_kwh=config.grid.export_price_per_kwh,
+        grid_export_price_per_kwh=config.effective_grid_export_price_per_kwh,
+        carbon_price_per_kg=config.effective_grid_carbon_price_per_kg,
         max_grid_import_ramp_kw_per_hour=config.grid.max_import_ramp_kw_per_hour,
         max_grid_export_ramp_kw_per_hour=config.grid.max_export_ramp_kw_per_hour,
         reconnection_limits=config.grid.reconnection_limits(),
@@ -1228,6 +1392,35 @@ def run_simulation(
             json.dumps(optimization_records, indent=2, sort_keys=True, allow_nan=False) + "\n",
             encoding="utf-8",
         )
+    def _per_device_fields(step: int) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        if len(config.pv_devices) > 1 and len(
+            simulation.pv_generation_by_device
+        ) == len(config.pv_devices):
+            for device_id, series in zip(
+                config.pv_device_ids, simulation.pv_generation_by_device
+            ):
+                fields[f"pv_{device_id}_generation_kw"] = series[step]
+        if len(config.wind_devices) > 1 and len(
+            simulation.wind_generation_by_device
+        ) == len(config.wind_devices):
+            for device_id, series in zip(
+                config.wind_device_ids, simulation.wind_generation_by_device
+            ):
+                fields[f"wind_{device_id}_generation_kw"] = series[step]
+        if len(config.battery_devices) > 1 and len(
+            simulation.battery_power_by_device
+        ) == len(config.battery_devices):
+            for device_id, power, soc in zip(
+                config.battery_device_ids,
+                simulation.battery_power_by_device,
+                simulation.battery_soc_by_device,
+            ):
+                fields[f"battery_{device_id}_power_kw"] = power[step]
+                fields[f"battery_{device_id}_soc"] = soc[step]
+        return fields
+
+    per_device_fields = tuple(_per_device_fields(0))
     time_rows = [
         {
             "step": step,
@@ -1242,15 +1435,29 @@ def run_simulation(
             ),
             "pv_generation_kw": simulation.pv_generation_kw[step],
             "wind_generation_kw": simulation.wind_generation_kw[step],
+            "conventional_generation_kw": (
+                simulation.conventional_generation_kw[step]
+                if simulation.conventional_generation_kw
+                else 0.0
+            ),
+            "conventional_generator_reactive_kvar": (
+                simulation.conventional_generator_reactive_kvar[step]
+                if simulation.conventional_generator_reactive_kvar
+                else 0.0
+            ),
             "battery_power_kw": simulation.battery_power_kw[step],
             "battery_soc": simulation.battery_soc[step] if simulation.battery_soc else None,
             "grid_import_kw": simulation.grid_import_kw[step],
             "grid_export_kw": simulation.grid_export_kw[step],
             "grid_import_cost": (
-                simulation.grid_import_kw[step] * timestep_hours * config.grid.import_price_per_kwh
+                simulation.grid_import_kw[step]
+                * timestep_hours
+                * config.effective_grid_import_price_per_kwh
             ),
             "grid_export_revenue": (
-                simulation.grid_export_kw[step] * timestep_hours * config.grid.export_price_per_kwh
+                simulation.grid_export_kw[step]
+                * timestep_hours
+                * config.effective_grid_export_price_per_kwh
             ),
             "fault_events": json.dumps(
                 [
@@ -1345,6 +1552,7 @@ def run_simulation(
             "ems_rules_applied": json.dumps(
                 dict(simulation.ems_decision_trace).get(step, ()),
             ),
+            **_per_device_fields(step),
         }
         for step in range(config.time_steps)
     ]
@@ -1354,7 +1562,8 @@ def run_simulation(
         (
             "step", "time_hours", "operating_mode", "grid_available", "load_kw",
             "served_load_kw",
-            "pv_generation_kw", "wind_generation_kw",
+            "pv_generation_kw", "wind_generation_kw", "conventional_generation_kw",
+            "conventional_generator_reactive_kvar",
             "battery_power_kw", "battery_soc", "grid_import_kw", "grid_export_kw",
             "grid_import_cost", "grid_export_revenue", "fault_events",
             "operating_constraint_violations",
@@ -1364,6 +1573,7 @@ def run_simulation(
             "power_balance_error_kw", "pv_reactive_kvar", "wind_reactive_kvar",
             "battery_reactive_kvar", "statcom_reactive_kvar",
             "ems_rules_applied",
+            *per_device_fields,
         ),
     )
     flow_fields = (

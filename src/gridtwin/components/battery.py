@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite
-from typing import Literal
+from typing import Literal, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -262,4 +262,74 @@ def step_battery(
         self_discharge_loss_kwh=self_discharge_loss_kwh,
         degradation_cost=degradation_cost,
         intervention=intervention,
+    )
+
+
+def aggregate_battery_spec(specs: Sequence[BatterySpec]) -> BatterySpec | None:
+    """Return an equivalent aggregate storage spec for a multi-device fleet.
+
+    The EMS makes one aggregate power decision; the engine allocates it across
+    devices and tracks each device's SOC independently. This equivalent spec
+    therefore describes aggregate energy and power bounds, not a new physical
+    device. Efficiency and SOC limits are capacity-weighted so aggregate energy
+    accounting matches the fleet.
+    """
+
+    if not specs:
+        return None
+    if len(specs) == 1:
+        return specs[0]
+    total_capacity = sum(spec.capacity_kwh for spec in specs)
+    if total_capacity <= 0:
+        raise ValueError("aggregate battery capacity must be positive")
+    inverters = [spec.inverter for spec in specs if spec.inverter is not None]
+    inverter = (
+        InverterSpec(
+            apparent_power_kva=sum(item.apparent_power_kva for item in inverters),
+            min_power_factor=min(item.min_power_factor for item in inverters),
+            priority_mode=inverters[0].priority_mode,
+            allow_reactive_at_zero_active_power=all(
+                item.allow_reactive_at_zero_active_power for item in inverters
+            ),
+        )
+        if inverters
+        else None
+    )
+    charge_ramps = [spec.max_charge_ramp_kw_per_hour for spec in specs]
+    discharge_ramps = [spec.max_discharge_ramp_kw_per_hour for spec in specs]
+    return BatterySpec(
+        capacity_kwh=total_capacity,
+        max_charge_power_kw=sum(spec.max_charge_power_kw for spec in specs),
+        max_discharge_power_kw=sum(spec.max_discharge_power_kw for spec in specs),
+        charge_efficiency=total_capacity
+        / sum(spec.capacity_kwh / spec.charge_efficiency for spec in specs),
+        discharge_efficiency=sum(
+            spec.capacity_kwh * spec.discharge_efficiency for spec in specs
+        )
+        / total_capacity,
+        min_soc=sum(spec.capacity_kwh * spec.min_soc for spec in specs) / total_capacity,
+        max_soc=sum(spec.capacity_kwh * spec.max_soc for spec in specs) / total_capacity,
+        initial_soc=sum(
+            spec.capacity_kwh * spec.resolved_initial_soc() for spec in specs
+        )
+        / total_capacity,
+        self_discharge_rate_per_hour=sum(
+            spec.capacity_kwh * spec.self_discharge_rate_per_hour for spec in specs
+        )
+        / total_capacity,
+        degradation_cost_per_kwh=sum(
+            spec.capacity_kwh * spec.degradation_cost_per_kwh for spec in specs
+        )
+        / total_capacity,
+        max_charge_ramp_kw_per_hour=(
+            sum(item for item in charge_ramps if item is not None)
+            if all(item is not None for item in charge_ramps)
+            else None
+        ),
+        max_discharge_ramp_kw_per_hour=(
+            sum(item for item in discharge_ramps if item is not None)
+            if all(item is not None for item in discharge_ramps)
+            else None
+        ),
+        inverter=inverter,
     )

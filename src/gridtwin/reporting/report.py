@@ -4,6 +4,7 @@ import json
 from math import fsum
 from typing import Any
 
+from gridtwin.components.battery import aggregate_battery_spec
 from gridtwin.core.config import SimulationConfig
 from gridtwin.core.types import SimulationResult
 
@@ -24,13 +25,27 @@ def build_simulation_summary(
     voltage_rows = [row for row in flow_rows if row["converged"] is False]
     balance_tolerance = 1e-6
     max_balance_error = max((abs(value) for value in simulation.power_balance_error_kw), default=0.0)
-    soc_bounds_ok = (
-        config.battery is None
-        or all(
-            config.battery.min_soc - 1e-9 <= value <= config.battery.max_soc + 1e-9
-            for value in simulation.battery_soc
-        )
+    aggregate_battery = aggregate_battery_spec(
+        tuple(device.component_spec() for device in config.battery_devices)
     )
+    if simulation.battery_soc_by_device:
+        soc_bounds_ok = all(
+            device.min_soc - 1e-9 <= value <= device.max_soc + 1e-9
+            for device, series in zip(
+                config.battery_devices, simulation.battery_soc_by_device
+            )
+            for value in series
+        )
+    else:
+        soc_bounds_ok = (
+            aggregate_battery is None
+            or all(
+                aggregate_battery.min_soc - 1e-9
+                <= value
+                <= aggregate_battery.max_soc + 1e-9
+                for value in simulation.battery_soc
+            )
+        )
     enabled = config.environment == "ieee33"
     load_metrics: dict[str, dict[str, Any]] = {}
     if config.loads and simulation.load_shedding_kw:
@@ -147,12 +162,31 @@ def build_simulation_summary(
     battery_throughput = fsum(abs(value) for value in simulation.battery_power_kw) * timestep_hours
     battery_soc = simulation.battery_soc
     imported_energy_kwh = fsum(simulation.grid_import_kw) * timestep_hours
-    grid_emissions_kg_co2e = imported_energy_kwh * config.grid.import_emissions_kg_per_kwh
-    carbon_cost = grid_emissions_kg_co2e * config.grid.carbon_price_per_kg
+    grid_emissions_kg_co2e = (
+        imported_energy_kwh * config.effective_grid_import_emissions_kg_per_kwh
+    )
+    conventional_generation_kwh = (
+        fsum(simulation.conventional_generation_kw) * timestep_hours
+    )
+    conventional_generator = config.conventional_generator
+    conventional_emissions_kg_co2e = (
+        conventional_generation_kwh * conventional_generator.emissions_kg_per_kwh
+        if conventional_generator is not None
+        else 0.0
+    )
+    carbon_cost = (
+        grid_emissions_kg_co2e + conventional_emissions_kg_co2e
+    ) * config.effective_grid_carbon_price_per_kg
+    conventional_generation_cost = (
+        conventional_generation_kwh * conventional_generator.marginal_cost_per_kwh
+        if conventional_generator is not None
+        else 0.0
+    )
     total_operating_cost = (
-        fsum(simulation.grid_import_kw) * timestep_hours * config.grid.import_price_per_kwh
-        - fsum(simulation.grid_export_kw) * timestep_hours * config.grid.export_price_per_kwh
+        fsum(simulation.grid_import_kw) * timestep_hours * config.effective_grid_import_price_per_kwh
+        - fsum(simulation.grid_export_kw) * timestep_hours * config.effective_grid_export_price_per_kwh
         + fsum(simulation.battery_degradation_cost)
+        + conventional_generation_cost
         + fsum(row["switching_cost"] for row in flow_rows if row["converged"] is True)
         + total_demand_response_cost
         + carbon_cost
@@ -170,6 +204,9 @@ def build_simulation_summary(
             "load_demand": sum(simulation.load_kw) * timestep_hours,
             "pv_generation_used": sum(simulation.pv_generation_kw) * timestep_hours,
             "wind_generation_used": sum(simulation.wind_generation_kw) * timestep_hours,
+            "conventional_generation": conventional_generation_kwh,
+            "conventional_generation_cost": conventional_generation_cost,
+            "conventional_generation_emissions_kg_co2e": conventional_emissions_kg_co2e,
             "grid_import": sum(simulation.grid_import_kw) * timestep_hours,
             "grid_export": sum(simulation.grid_export_kw) * timestep_hours,
             "grid_import_emissions_kg_co2e": grid_emissions_kg_co2e,
@@ -243,10 +280,20 @@ def build_simulation_summary(
         "battery_intervention_count": len(simulation.battery_interventions),
         "battery_self_discharge_kwh": sum(simulation.battery_self_discharge_kwh),
         "battery_degradation_cost": sum(simulation.battery_degradation_cost),
-        "grid_operating_cost": sum(simulation.grid_import_kw) * timestep_hours * config.grid.import_price_per_kwh,
+        "conventional_generation_cost": conventional_generation_cost,
+        "conventional_generation_emissions_kg_co2e": conventional_emissions_kg_co2e,
+        "grid_operating_cost": (
+            sum(simulation.grid_import_kw)
+            * timestep_hours
+            * config.effective_grid_import_price_per_kwh
+        ),
         "grid_import_emissions_kg_co2e": grid_emissions_kg_co2e,
         "carbon_cost": carbon_cost,
-        "grid_export_revenue": sum(simulation.grid_export_kw) * timestep_hours * config.grid.export_price_per_kwh,
+        "grid_export_revenue": (
+            sum(simulation.grid_export_kw)
+            * timestep_hours
+            * config.effective_grid_export_price_per_kwh
+        ),
         "unserved_energy_cost": (
             unserved_energy * config.unserved_energy_cost_per_kwh
             if config.unserved_energy_cost_per_kwh is not None

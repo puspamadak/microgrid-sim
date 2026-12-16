@@ -8,9 +8,10 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from gridtwin.components.battery import BatteryDispatchPolicy, BatterySpec
+from gridtwin.components.generator import ConventionalGeneratorSpec
 from gridtwin.components.inverter import InverterPriorityMode, InverterSpec
 from gridtwin.components.load import PriorityLoadSpec
 from gridtwin.core.operating import ReconnectionLimits
@@ -48,9 +49,15 @@ class DERConfig(BaseModel):
     volt_var_deadband_high_pu: float = Field(default=1.02, gt=0)
     volt_var_min_pu: float = Field(default=0.94, gt=0)
     volt_var_max_pu: float = Field(default=1.06, gt=0)
+    id: str | None = None
+    availability_profile: tuple[StrictBool, ...] = ()
 
     @model_validator(mode="after")
     def validate_profile_limits(self) -> "DERConfig":
+        if self.id is not None and not self.id.strip():
+            raise ValueError("DER id must not be empty when provided")
+        if any(not isinstance(value, bool) for value in self.availability_profile):
+            raise ValueError("availability_profile must contain booleans")
         if any(
             not isfinite(value) or not 0 <= value <= self.capacity_kw
             for value in self.generation_profile_kw
@@ -125,9 +132,12 @@ class BatteryRunConfig(BaseModel):
     volt_var_deadband_high_pu: float = Field(default=1.02, gt=0)
     volt_var_min_pu: float = Field(default=0.94, gt=0)
     volt_var_max_pu: float = Field(default=1.06, gt=0)
+    id: str | None = None
 
     @model_validator(mode="after")
     def validate_limits(self) -> BatteryRunConfig:
+        if self.id is not None and not self.id.strip():
+            raise ValueError("battery id must not be empty when provided")
         VoltVarCurve(
             v_min_pu=self.volt_var_min_pu,
             v_deadband_low_pu=self.volt_var_deadband_low_pu,
@@ -298,6 +308,33 @@ class FaultEventConfig(BaseModel):
     target_id: str
 
 
+class GridSourceConfig(BaseModel):
+    """One utility supply contract behind the microgrid's point of connection.
+
+    Multiple contracts share the single steady-state AC slack used by the
+    benchmark network. Limits are summed and prices/emissions are aggregated
+    by import/export capacity when the simulator builds its effective tariff.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    id: str = "grid"
+    bus: int = Field(default=1, ge=1, le=33)
+    available_at_start: bool = True
+    import_price_per_kwh: float = Field(default=0.2, ge=0)
+    export_price_per_kwh: float = Field(default=0.05, ge=0)
+    import_emissions_kg_per_kwh: float = Field(default=0.0, ge=0)
+    carbon_price_per_kg: float = Field(default=0.0, ge=0)
+    max_import_kw: float | None = Field(default=None, ge=0)
+    max_export_kw: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_source(self) -> "GridSourceConfig":
+        if not self.id.strip():
+            raise ValueError("grid source id must not be empty")
+        return self
+
+
 class GridRunConfig(BaseModel):
     """Utility interface availability, tariffs, events, and reconnect thresholds."""
 
@@ -318,6 +355,7 @@ class GridRunConfig(BaseModel):
     start_time: str = "00:00"
     events: tuple[GridEventConfig, ...] = ()
     faults: tuple[FaultEventConfig, ...] = ()
+    sources: tuple[GridSourceConfig, ...] = ()
     max_reconnection_voltage_difference_pu: float = Field(default=0.05, gt=0)
     max_reconnection_phase_angle_difference_degree: float = Field(default=10.0, gt=0)
     max_reconnection_frequency_difference_hz: float = Field(default=0.1, gt=0)
@@ -325,6 +363,9 @@ class GridRunConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_events(self) -> "GridRunConfig":
+        source_ids = [source.id for source in self.sources]
+        if len(source_ids) != len(set(source_ids)):
+            raise ValueError("grid source ids must be unique")
         times = (self.start_time, *(event.time for event in self.events), *(fault.time for fault in self.faults))
         for value in times:
             if re.fullmatch(r"\d{2}:\d{2}", value) is None:
@@ -337,8 +378,6 @@ class GridRunConfig(BaseModel):
                 f"line_{line:02d}" for line in range(1, 38)
             }:
                 raise ValueError(f"unknown IEEE-33 branch fault target: {fault.target_id}")
-            if fault.kind == "generator_outage" and fault.target_id not in {"pv", "wind", "battery"}:
-                raise ValueError(f"unknown generator fault target: {fault.target_id}")
             if fault.kind == "bus_outage" and not re.fullmatch(r"[1-9]|[12]\d|3[0-3]", fault.target_id):
                 raise ValueError("bus outage target_id must be an IEEE-33 bus from 1 to 33")
             if fault.kind == "grid_outage" and fault.target_id not in ("grid", "utility"):
@@ -396,6 +435,10 @@ class SimulationConfig(BaseModel):
     pv: DERConfig | None = None
     wind: DERConfig | None = None
     battery: BatteryRunConfig | None = None
+    conventional_generator: ConventionalGeneratorSpec | None = None
+    pvs: tuple[DERConfig, ...] = ()
+    winds: tuple[DERConfig, ...] = ()
+    batteries: tuple[BatteryRunConfig, ...] = ()
     statcoms: tuple[STATCOMRunConfig, ...] = ()
     loads: tuple[PriorityLoadSpec, ...] = ()
     ems: Literal["rule-based", "optimization"] = "rule-based"
@@ -421,6 +464,128 @@ class SimulationConfig(BaseModel):
     power_flow_tolerance_mva: float = Field(default=1e-8, gt=0)
     output_directory: str = "results"
 
+    @property
+    def pv_devices(self) -> tuple[DERConfig, ...]:
+        return ((self.pv,) if self.pv is not None else ()) + self.pvs
+
+    @property
+    def wind_devices(self) -> tuple[DERConfig, ...]:
+        return ((self.wind,) if self.wind is not None else ()) + self.winds
+
+    @property
+    def battery_devices(self) -> tuple[BatteryRunConfig, ...]:
+        return ((self.battery,) if self.battery is not None else ()) + self.batteries
+
+    @property
+    def pv_device_ids(self) -> tuple[str, ...]:
+        return tuple(
+            device.id or f"pv_{index + 1}" for index, device in enumerate(self.pv_devices)
+        )
+
+    @property
+    def wind_device_ids(self) -> tuple[str, ...]:
+        return tuple(
+            device.id or f"wind_{index + 1}" for index, device in enumerate(self.wind_devices)
+        )
+
+    @property
+    def battery_device_ids(self) -> tuple[str, ...]:
+        return tuple(
+            device.id or f"battery_{index + 1}"
+            for index, device in enumerate(self.battery_devices)
+        )
+
+    @property
+    def effective_grid_sources(self) -> tuple[GridSourceConfig, ...]:
+        if self.grid.sources:
+            return self.grid.sources
+        return (
+            GridSourceConfig(
+                id="grid",
+                bus=1,
+                available_at_start=self.grid.available_at_start,
+                import_price_per_kwh=self.grid.import_price_per_kwh,
+                export_price_per_kwh=self.grid.export_price_per_kwh,
+                import_emissions_kg_per_kwh=self.grid.import_emissions_kg_per_kwh,
+                carbon_price_per_kg=self.grid.carbon_price_per_kg,
+                max_import_kw=self.grid_import_limit_kw,
+                max_export_kw=self.grid_export_limit_kw,
+            ),
+        )
+
+    @property
+    def effective_grid_available_at_start(self) -> bool:
+        return any(source.available_at_start for source in self.effective_grid_sources)
+
+    def _available_grid_sources(self) -> tuple[GridSourceConfig, ...]:
+        available = tuple(
+            source for source in self.effective_grid_sources if source.available_at_start
+        )
+        return available or self.effective_grid_sources
+
+    @staticmethod
+    def _finite_limit(limit: float | None) -> float:
+        return float("inf") if limit is None else limit
+
+    @property
+    def effective_grid_import_limit_kw(self) -> float:
+        if not self.grid.sources:
+            return self.grid_import_limit_kw
+        return sum(
+            self._finite_limit(source.max_import_kw)
+            for source in self._available_grid_sources()
+        )
+
+    @property
+    def effective_grid_export_limit_kw(self) -> float:
+        if not self.grid.sources:
+            return self.grid_export_limit_kw
+        return sum(
+            self._finite_limit(source.max_export_kw)
+            for source in self._available_grid_sources()
+        )
+
+    def _weighted_source_average(self, attribute: str, limit_attribute: str) -> float:
+        sources = self._available_grid_sources()
+        weights = [getattr(source, limit_attribute) for source in sources]
+        if not sources:
+            return 0.0
+        if any(weight is None for weight in weights):
+            return sum(getattr(source, attribute) for source in sources) / len(sources)
+        total = sum(weights)
+        if total <= 0:
+            return sum(getattr(source, attribute) for source in sources) / len(sources)
+        return sum(
+            getattr(source, attribute) * weight
+            for source, weight in zip(sources, weights)
+        ) / total
+
+    @property
+    def effective_grid_import_price_per_kwh(self) -> float:
+        if not self.grid.sources:
+            return self.grid.import_price_per_kwh
+        return self._weighted_source_average("import_price_per_kwh", "max_import_kw")
+
+    @property
+    def effective_grid_export_price_per_kwh(self) -> float:
+        if not self.grid.sources:
+            return self.grid.export_price_per_kwh
+        return self._weighted_source_average("export_price_per_kwh", "max_export_kw")
+
+    @property
+    def effective_grid_import_emissions_kg_per_kwh(self) -> float:
+        if not self.grid.sources:
+            return self.grid.import_emissions_kg_per_kwh
+        return self._weighted_source_average(
+            "import_emissions_kg_per_kwh", "max_import_kw"
+        )
+
+    @property
+    def effective_grid_carbon_price_per_kg(self) -> float:
+        if not self.grid.sources:
+            return self.grid.carbon_price_per_kg
+        return self._weighted_source_average("carbon_price_per_kg", "max_import_kw")
+
     @model_validator(mode="after")
     def validate_time_grid(self) -> SimulationConfig:
         steps = self.duration_hours * 60 / self.timestep_minutes
@@ -442,12 +607,39 @@ class SimulationConfig(BaseModel):
             raise ValueError("islanded starting mode is currently supported only for ieee33")
         if self.grid.events and len({event.time for event in self.grid.events}) != len(self.grid.events):
             raise ValueError("only one grid mode event may occur at each configured time")
+        for label, ids in (
+            ("PV", self.pv_device_ids),
+            ("wind", self.wind_device_ids),
+            ("battery", self.battery_device_ids),
+        ):
+            if len(ids) != len(set(ids)):
+                raise ValueError(f"{label} device ids must be unique")
         timestep = self.timestep_minutes
         for label, profile in (
             *((f"load {load.id}", load.active_power_profile_kw) for load in self.loads),
             *((f"load {load.id} availability", load.availability_profile) for load in self.loads),
-            ("PV generation", self.pv.generation_profile_kw if self.pv else ()),
-            ("wind generation", self.wind.generation_profile_kw if self.wind else ()),
+            *(
+                (f"PV device {device_id} generation", device.generation_profile_kw)
+                for device_id, device in zip(self.pv_device_ids, self.pv_devices)
+            ),
+            *(
+                (f"PV device {device_id} availability", device.availability_profile)
+                for device_id, device in zip(self.pv_device_ids, self.pv_devices)
+            ),
+            *(
+                (f"wind device {device_id} generation", device.generation_profile_kw)
+                for device_id, device in zip(self.wind_device_ids, self.wind_devices)
+            ),
+            *(
+                (f"wind device {device_id} availability", device.availability_profile)
+                for device_id, device in zip(self.wind_device_ids, self.wind_devices)
+            ),
+            (
+                "conventional generator availability",
+                self.conventional_generator.availability_profile
+                if self.conventional_generator
+                else (),
+            ),
         ):
             if profile and len(profile) not in (1, self.time_steps):
                 raise ValueError(f"{label} profile must have length 1 or match the simulation time steps")
@@ -479,8 +671,22 @@ class SimulationConfig(BaseModel):
             or abs(sum(self.optimization_objective_weights) - 1.0) > 1e-9
         ):
             raise ValueError("optimization_objective_weights must be nonnegative and sum to one")
-        if self.ems == "optimization" and self.battery is None:
+        if self.ems == "optimization" and not self.battery_devices:
             raise ValueError("optimization EMS requires a configured battery")
+        generator_ids = (
+            {"pv", "wind", "battery"}
+            | set(self.pv_device_ids)
+            | set(self.wind_device_ids)
+            | set(self.battery_device_ids)
+            | (
+                {self.conventional_generator.id}
+                if self.conventional_generator is not None
+                else set()
+            )
+        )
+        for fault in self.grid.faults:
+            if fault.kind == "generator_outage" and fault.target_id not in generator_ids:
+                raise ValueError(f"unknown generator fault target: {fault.target_id}")
         if len({load.id for load in self.loads}) != len(self.loads):
             raise ValueError("load ids must be unique")
         if any(load.bus > 33 for load in self.loads):
