@@ -279,6 +279,14 @@ class GridRunConfig(BaseModel):
     available_at_start: bool = True
     import_price_per_kwh: float = Field(default=0.2, ge=0)
     export_price_per_kwh: float = Field(default=0.05, ge=0)
+    import_emissions_kg_per_kwh: float = Field(
+        default=0.0, ge=0,
+        description="Configured average emissions factor for imported electricity (kg CO2e/kWh).",
+    )
+    carbon_price_per_kg: float = Field(
+        default=0.0, ge=0,
+        description="Optional carbon price used by economic dispatch (currency/kg CO2e).",
+    )
     max_import_ramp_kw_per_hour: float | None = Field(default=None, gt=0)
     max_export_ramp_kw_per_hour: float | None = Field(default=None, gt=0)
     start_time: str = "00:00"

@@ -146,12 +146,16 @@ def build_simulation_summary(
     ) * timestep_hours
     battery_throughput = fsum(abs(value) for value in simulation.battery_power_kw) * timestep_hours
     battery_soc = simulation.battery_soc
+    imported_energy_kwh = fsum(simulation.grid_import_kw) * timestep_hours
+    grid_emissions_kg_co2e = imported_energy_kwh * config.grid.import_emissions_kg_per_kwh
+    carbon_cost = grid_emissions_kg_co2e * config.grid.carbon_price_per_kg
     total_operating_cost = (
         fsum(simulation.grid_import_kw) * timestep_hours * config.grid.import_price_per_kwh
         - fsum(simulation.grid_export_kw) * timestep_hours * config.grid.export_price_per_kwh
         + fsum(simulation.battery_degradation_cost)
         + fsum(row["switching_cost"] for row in flow_rows if row["converged"] is True)
         + total_demand_response_cost
+        + carbon_cost
         + (
             unserved_energy * config.unserved_energy_cost_per_kwh
             if config.unserved_energy_cost_per_kwh is not None
@@ -168,6 +172,7 @@ def build_simulation_summary(
             "wind_generation_used": sum(simulation.wind_generation_kw) * timestep_hours,
             "grid_import": sum(simulation.grid_import_kw) * timestep_hours,
             "grid_export": sum(simulation.grid_export_kw) * timestep_hours,
+            "grid_import_emissions_kg_co2e": grid_emissions_kg_co2e,
             "renewable_curtailment": sum(
                 pv + wind
                 for pv, wind in zip(simulation.pv_curtailed_kw, simulation.wind_curtailed_kw)
@@ -239,6 +244,8 @@ def build_simulation_summary(
         "battery_self_discharge_kwh": sum(simulation.battery_self_discharge_kwh),
         "battery_degradation_cost": sum(simulation.battery_degradation_cost),
         "grid_operating_cost": sum(simulation.grid_import_kw) * timestep_hours * config.grid.import_price_per_kwh,
+        "grid_import_emissions_kg_co2e": grid_emissions_kg_co2e,
+        "carbon_cost": carbon_cost,
         "grid_export_revenue": sum(simulation.grid_export_kw) * timestep_hours * config.grid.export_price_per_kwh,
         "unserved_energy_cost": (
             unserved_energy * config.unserved_energy_cost_per_kwh

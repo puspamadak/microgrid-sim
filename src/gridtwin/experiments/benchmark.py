@@ -165,6 +165,8 @@ def _run_metrics(
         "renewable_utilization": energy["renewable_utilization"],
         "renewable_curtailment_kwh": energy["renewable_curtailment"],
         "grid_import_kwh": energy["grid_import"],
+        "grid_import_emissions_kg_co2e": summary["grid_import_emissions_kg_co2e"],
+        "carbon_cost": summary["carbon_cost"],
         "grid_export_kwh": energy["grid_export"],
         "battery_throughput_kwh": battery["throughput_kwh"],
         "battery_soc_minimum": battery["soc_minimum"],

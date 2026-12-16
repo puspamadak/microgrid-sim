@@ -822,7 +822,12 @@ def run_simulation(
                 ("pv", config.pv), ("wind", config.wind), ("battery", config.battery)
             ) if source is not None and source.grid_forming
         ),
-        grid_import_price_per_kwh=config.grid.import_price_per_kwh,
+        # Pass the configured carbon price into the EMS as an added marginal
+        # import cost. The report still keeps tariff and carbon cost separate.
+        grid_import_price_per_kwh=(
+            config.grid.import_price_per_kwh
+            + config.grid.import_emissions_kg_per_kwh * config.grid.carbon_price_per_kg
+        ),
         grid_export_price_per_kwh=config.grid.export_price_per_kwh,
         max_grid_import_ramp_kw_per_hour=config.grid.max_import_ramp_kw_per_hour,
         max_grid_export_ramp_kw_per_hour=config.grid.max_export_ramp_kw_per_hour,

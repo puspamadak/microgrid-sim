@@ -72,6 +72,30 @@ def test_configuration_validates_components_and_ems_compatibility() -> None:
         )
 
 
+def test_import_emissions_and_carbon_price_are_reported_and_used(tmp_path: Path) -> None:
+    config = SimulationConfig(
+        environment="standalone",
+        duration_hours=1,
+        timestep_minutes=60,
+        random_seed=12,
+        output_directory=str(tmp_path),
+        load_base_kw=10,
+        load_model="constant",
+        grid={
+            "import_price_per_kwh": 0.2,
+            "import_emissions_kg_per_kwh": 0.4,
+            "carbon_price_per_kg": 50.0,
+        },
+    )
+
+    run_directory = run_simulation(config)
+    summary = json.loads((run_directory / "summary.json").read_text())
+
+    assert summary["grid_import_emissions_kg_co2e"] == pytest.approx(4.0)
+    assert summary["carbon_cost"] == pytest.approx(200.0)
+    assert summary["total_operating_cost"] == pytest.approx(202.0)
+
+
 def test_rule_based_simulation_respects_soc_and_interval_energy_balance() -> None:
     battery = BatterySpec(
         capacity_kwh=10,

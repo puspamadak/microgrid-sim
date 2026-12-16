@@ -20,6 +20,26 @@ The installation declares NumPy, SciPy, Pandas, pandapower, Pyomo, HiGHS, pymoo,
 
 The `src/gridtwin/` package separates shared contracts and records (`core/`), component data (`components/`), time-series energy-balance simulation (`simulation/`), IEEE 33-bus AC network models (`network/`), optimization problems and algorithms (`optimization/`), dispatch policies (`ems/`), experiment execution (`experiments/`), metrics and comparisons (`evaluation/`), and exports and plots (`reporting/`). The time-series simulator applies rule-based or optimizer-produced dispatch. The IEEE 33-bus module performs steady-state AC power flow independently at each requested interval.
 
+## Capability coverage and current boundaries
+
+| Capability | Current implementation | Boundary |
+| --- | --- | --- |
+| Solar, wind, battery and utility dispatch | Rule-based and optimization EMS paths | No conventional generator dispatch model is available yet. |
+| Load shedding and prioritization | Weighted per-load shedding, partial service bounds, restoration and demand response | Network relief is checked through quasi-static AC snapshots and coordinated adjustments. |
+| Power quality and power flow | AC bus voltage, angles, active/reactive balance, branch flow, losses and thermal/voltage checks | AC results are steady-state snapshots; they do not establish dynamic stability. |
+| Battery operation | SOC, power/ramp limits, efficiency, self-discharge, throughput and linear degradation proxy | No electrochemical aging, temperature or lifetime model. |
+| Voltage/reactive control | Bounded inverter dispatch, STATCOM control and AC validation | Control dynamics are outside quasi-static simulation. |
+| Switching, faults and operating modes | Scheduled switching, fault availability changes, isolation/restoration checks, grid islanding and reconnection events | No protection coordination or optimizer-driven network reconfiguration. |
+| Frequency response | Separate reduced-order dynamic frequency simulator with response limits and metrics | Aggregate model only; no network transient stability or electromagnetic transient analysis. |
+| EMS comparison | Repeated matched-scenario runs, seeds, feasibility, runtime and network/energy metrics | Conclusions depend on selected scenarios and model assumptions. |
+| Emissions and carbon cost | Configurable utility import emissions factor and carbon price, included in EMS marginal import cost and reports | Conventional generation emissions are unavailable until that component is modeled; exports receive no inferred emissions credit. |
+
+Emissions use `grid.import_emissions_kg_per_kwh` (configured average kg CO2e/kWh)
+and `grid.carbon_price_per_kg` (currency/kg CO2e). Neither value is inferred from
+external data. Optimization currently dispatches PV, wind, battery, utility exchange,
+load service and reactive devices; it does not optimize switching or dispatch a
+conventional generator.
+
 ## Model conventions
 
 Power and energy are represented in kW and kWh; reactive power is in kvar and apparent power in kVA; time-series step sizes are in hours internally; SOC is a fraction. Battery power uses generator convention: positive `battery_power_kw` discharges into the microgrid/network and negative power charges. With optional hourly self-discharge rate $r_{\text{sd}} \in [0, 1)$, the energy update over $\Delta t$ hours is:
