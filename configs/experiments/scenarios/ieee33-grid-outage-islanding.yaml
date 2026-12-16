@@ -1,10 +1,23 @@
+# The utility disconnects at 00:05 and reconnects at 00:20 after a measured
+# synchronism check. A grid-forming battery supports the island; lower-priority
+# loads may be curtailed when battery power is insufficient. Event times are
+# 00:05 (disconnect) and 00:20 (reconnect).
+# The EMS islanding state is modeled; AC snapshots do not reconfigure the IEEE-33
+# slack bus and are diagnostic rather than a validated islanded network solution.
+# No STATCOM is configured; the grid-forming battery uses a volt-var inverter.
 environment: ieee33
 duration_hours: 0.5
 timestep_minutes: 5
 random_seed: 2025
+load_model: constant
 load_base_kw: 3715
+profile_start_hour: 0
 min_voltage_pu: 0.8
 max_voltage_pu: 1.2
+max_line_loading_pct: 100
+optimization_population_size: 4
+optimization_iterations: 1
+optimization_horizon_steps: 1
 grid:
   start_time: "00:00"
   events:
@@ -19,17 +32,20 @@ loads:
   - id: hospital
     bus: 18
     active_power_kw: 1200
+    power_factor: 0.95
     priority_weight: 100
     min_served_fraction: 1
     interruptible: false
   - id: residential
     bus: 22
     active_power_kw: 1500
+    power_factor: 0.95
     priority_weight: 20
     min_served_fraction: 0.2
   - id: industrial_flexible
     bus: 25
     active_power_kw: 1015
+    power_factor: 0.95
     priority_weight: 5
     min_served_fraction: 0
 battery:
@@ -43,3 +59,6 @@ battery:
   max_soc: 0.9
   initial_soc: 0.8
   grid_forming: true
+  apparent_power_kva: 2500
+  min_power_factor: 0.8
+  reactive_control_mode: volt_var

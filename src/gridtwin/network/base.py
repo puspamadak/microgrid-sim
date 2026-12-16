@@ -13,6 +13,11 @@ if TYPE_CHECKING:
     from gridtwin.network.ieee33 import IEEE33Config
 
 
+def _finite_measurement(value: float, scale: float = 1.0) -> float | None:
+    numeric = float(value)
+    return numeric * scale if isfinite(numeric) else None
+
+
 @dataclass(frozen=True)
 class NetworkLoadProfile:
     """One configured load's served P/Q profile at a 1-based network bus."""
@@ -110,6 +115,12 @@ class LineResult:
     active_loss_kw: float
     reactive_loss_kvar: float
     loading_percent: float | None
+    active_power_from_kw: float | None = None
+    reactive_power_from_kvar: float | None = None
+    current_from_ka: float | None = None
+    active_power_to_kw: float | None = None
+    reactive_power_to_kvar: float | None = None
+    current_to_ka: float | None = None
 
 
 @dataclass(frozen=True)

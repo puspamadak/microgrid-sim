@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_validator
 
 from gridtwin.components.battery import BatteryDispatchPolicy, BatterySpec
 from gridtwin.components.generator import ConventionalGeneratorSpec
@@ -458,6 +458,7 @@ class SimulationConfig(BaseModel):
     min_voltage_pu: float = Field(default=0.95, gt=0)
     max_voltage_pu: float = Field(default=1.05, gt=0)
     max_line_loading_pct: float = Field(default=100.0, gt=0)
+    line_ratings_ka: tuple[tuple[StrictInt, float], ...] = ()
     switching: SwitchingRunConfig = Field(default_factory=SwitchingRunConfig)
     power_flow_algorithm: str = "nr"
     power_flow_max_iterations: int = Field(default=20, gt=0)
@@ -593,6 +594,16 @@ class SimulationConfig(BaseModel):
             raise ValueError("duration_hours must be an integer number of time steps")
         if self.min_voltage_pu >= self.max_voltage_pu:
             raise ValueError("voltage limits must satisfy 0 < min_voltage_pu < max_voltage_pu")
+        rating_lines = [line for line, _ in self.line_ratings_ka]
+        if len(rating_lines) != len(set(rating_lines)):
+            raise ValueError("line rating overrides must use unique line indices")
+        if any(
+            isinstance(line, bool) or not 1 <= line <= 37
+            for line in rating_lines
+        ):
+            raise ValueError("line rating identifiers must be between 1 and 37")
+        if any(not isfinite(rating) or rating <= 0 for _, rating in self.line_ratings_ka):
+            raise ValueError("line ratings must be finite and positive kA")
         if self.environment != "ieee33" and self.switching.enabled:
             raise ValueError("network switching is supported only for the ieee33 environment")
         if self.switching.optimize_network and self.environment != "ieee33":

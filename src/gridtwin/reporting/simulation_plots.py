@@ -351,4 +351,236 @@ def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
     plt.close(figure)
     saved.append(path)
 
+    dispatch = pd.read_csv(run_path / "source_dispatch.csv")
+    loads = pd.read_csv(run_path / "load_results.csv")
+    figure, axis = plt.subplots(figsize=(10, 5))
+    for column, label in (
+        ("requested_load_kw", "Requested demand"),
+        ("served_load_kw", "Served demand"),
+    ):
+        axis.plot(dispatch["time_hours"], dispatch[column], label=label)
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Active power (kW)",
+        title="Requested demand and served load",
+    )
+    axis.legend(loc="best")
+    figure.tight_layout()
+    path = output / "demand_served.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    sources = (
+        ("pv_used_kw", "PV"),
+        ("wind_used_kw", "Wind"),
+        ("conventional_generation_kw", "Conventional"),
+        ("battery_discharge_kw", "Battery discharge"),
+        ("grid_import_kw", "Grid import"),
+    )
+    axis.stackplot(
+        dispatch["time_hours"],
+        *(dispatch[column].fillna(0.0) for column, _ in sources),
+        labels=[label for _, label in sources],
+        alpha=0.8,
+    )
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Power supplied (kW)",
+        title="Source-wise generation and imports",
+    )
+    axis.legend(loc="best")
+    figure.tight_layout()
+    path = output / "source_generation_mix.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 4))
+    axis.plot(dispatch["time_hours"], dispatch["battery_discharge_kw"], label="Discharge")
+    axis.plot(dispatch["time_hours"], dispatch["battery_charge_kw"], label="Charge")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Battery power (kW)",
+        title="Battery charge and discharge",
+    )
+    axis.legend(loc="best")
+    figure.tight_layout()
+    path = output / "battery_charge_discharge.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    for column, label in (
+        ("pv_available_kw", "PV available"),
+        ("pv_used_kw", "PV used"),
+        ("pv_curtailed_kw", "PV curtailed"),
+        ("wind_available_kw", "Wind available"),
+        ("wind_used_kw", "Wind used"),
+        ("wind_curtailed_kw", "Wind curtailed"),
+    ):
+        axis.plot(dispatch["time_hours"], dispatch[column], label=label)
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Active power (kW)",
+        title="Renewable availability, utilization, and curtailment",
+    )
+    axis.legend(ncol=2, loc="best")
+    figure.tight_layout()
+    path = output / "renewable_availability_utilization.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    if not loads.empty:
+        for load_id, values in loads.groupby("load_id", sort=True):
+            axis.plot(
+                values["time_hours"],
+                values["unserved_active_power_kw"],
+                marker=".",
+                label=str(load_id),
+            )
+        axis.legend(loc="best")
+    else:
+        _empty_note(axis, "No explicitly configured per-load dispatch records")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Unserved active power (kW)",
+        title="Per-load involuntary shedding",
+    )
+    figure.tight_layout()
+    path = output / "per_load_shedding.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(9, 5))
+    if not loads.empty:
+        weighted = loads.groupby("load_id")["weighted_unserved_energy_kwh"].sum()
+        axis.bar(weighted.index.astype(str), weighted.values)
+        axis.tick_params(axis="x", labelrotation=25)
+    else:
+        _empty_note(axis, "No explicitly configured per-load priority records")
+    axis.set(
+        xlabel="Load",
+        ylabel="Weighted unserved energy (kWh × priority weight)",
+        title="Priority-weighted unserved energy by load",
+    )
+    figure.tight_layout()
+    path = output / "weighted_unserved_by_load.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    reductions: list[float] = []
+    deferred: list[float] = []
+    recovered: list[float] = []
+    for raw in series["demand_response"]:
+        values = json.loads(raw or "[]")
+        reductions.append(sum(item["actual_reduction_kw"] for item in values))
+        deferred.append(sum(item["deferred_energy_kwh"] for item in values))
+        recovered.append(sum(item["recovered_energy_kwh"] for item in values))
+    axis.plot(times, reductions, label="Actual reduction (kW)")
+    axis.plot(times, deferred, label="Deferred energy (kWh/step)")
+    axis.plot(times, recovered, label="Recovered energy (kWh/step)")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Demand-response quantity",
+        title="Demand response, deferral, and recovery",
+    )
+    axis.legend(loc="best")
+    figure.tight_layout()
+    path = output / "demand_response_recovery.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    if not buses.empty:
+        steps = sorted(buses["step"].unique())
+        selected = sorted(set((steps[0], steps[len(steps) // 2], steps[-1])))
+        for step in selected:
+            snapshot = buses.loc[buses["step"] == step].sort_values("bus")
+            axis.plot(
+                snapshot["bus"],
+                snapshot["voltage_pu"],
+                marker=".",
+                label=f"Step {int(step)} ({step * config['timestep_minutes'] / 60:g} h)",
+            )
+        axis.axhline(config["min_voltage_pu"], color="#a12a23", linestyle="--")
+        axis.axhline(config["max_voltage_pu"], color="#a12a23", linestyle="--")
+        axis.legend(loc="best")
+    else:
+        _empty_note(axis, "No converged AC power-flow snapshots")
+    axis.set(
+        xlabel="Bus",
+        ylabel="Voltage magnitude (pu)",
+        title="Voltage profile at selected snapshots",
+    )
+    figure.tight_layout()
+    path = output / "voltage_selected_snapshots.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, (active_axis, reactive_axis) = plt.subplots(
+        2, 1, sharex=True, figsize=(10, 7)
+    )
+    if not lines.empty and "active_power_from_kw" in lines:
+        monitored = (
+            lines.groupby("line")["active_power_from_kw"]
+            .apply(lambda values: values.abs().max())
+            .sort_values(ascending=False)
+            .head(8)
+            .index
+        )
+        for line_id in monitored:
+            values = lines.loc[lines["line"] == line_id]
+            active_axis.plot(
+                values["time_hours"],
+                values["active_power_from_kw"],
+                label=f"Branch {int(line_id)}",
+            )
+            reactive_axis.plot(
+                values["time_hours"],
+                values["reactive_power_from_kvar"],
+                label=f"Branch {int(line_id)}",
+            )
+        active_axis.legend(ncol=2, fontsize=7)
+        reactive_axis.legend(ncol=2, fontsize=7)
+    else:
+        _empty_note(active_axis, "Branch-flow measurements unavailable")
+        _empty_note(reactive_axis, "Branch-flow measurements unavailable")
+    active_axis.set_ylabel("Active flow from bus (kW)")
+    reactive_axis.set_ylabel("Reactive flow from bus (kvar)")
+    reactive_axis.set_xlabel("Simulation time (h)")
+    active_axis.set_title("Branch active and reactive power flows (top 8 by |P|)")
+    figure.tight_layout()
+    path = output / "branch_power_flows.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 4))
+    violations = pd.read_csv(run_path / "violations.csv")
+    if not violations.empty:
+        counts = violations.groupby("step").size()
+        axis.bar(counts.index, counts.values, width=0.8)
+    else:
+        _empty_note(axis, "No recorded dispatch or network violations")
+    axis.set(
+        xlabel="Time step",
+        ylabel="Recorded violation count",
+        title="Constraint violations",
+    )
+    figure.tight_layout()
+    path = output / "constraint_violations.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
     return tuple(saved)

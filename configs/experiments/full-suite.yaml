@@ -1,0 +1,22 @@
+scenarios:
+  - id: ieee33-normal
+    config: scenarios/ieee33-normal.yaml
+  - id: ieee33-excess-renewable
+    config: scenarios/ieee33-excess-renewable.yaml
+  - id: ieee33-high-demand
+    config: scenarios/ieee33-high-demand.yaml
+  - id: ieee33-grid-outage-islanding
+    config: scenarios/ieee33-grid-outage-islanding.yaml
+  - id: ieee33-battery-depletion
+    config: scenarios/ieee33-battery-depletion.yaml
+  - id: ieee33-network-constraints
+    config: scenarios/ieee33-network-constraints.yaml
+controllers:
+  - rule-based
+  - optimization
+optimization_algorithm: pso
+runs: 2
+seed_start: 1729
+output_directory: results/experiment_suite
+value_of_lost_load_per_kwh: 1.0
+frequency_scenario_config: scenarios/dynamic-frequency-disturbance.yaml

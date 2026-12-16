@@ -13,6 +13,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from gridtwin import __version__
+from gridtwin.core.provenance import git_commit_sha
 from gridtwin.simulation.dynamic_config import DynamicSimulationConfig
 from gridtwin.simulation.dynamics import DynamicSimulationError, ReducedOrderFrequencySimulator
 
@@ -51,6 +52,7 @@ def run_dynamic_simulation(
                 "time_seconds": error.time_seconds,
                 "reason": error.reason,
                 "random_seed": config.random_seed,
+                "git_commit_sha": git_commit_sha(),
                 "source_config": str(source_config) if source_config is not None else None,
                 "configuration": config.model_dump(mode="json"),
             }, indent=2, sort_keys=True) + "\n",
@@ -108,6 +110,7 @@ def run_dynamic_simulation(
         "execution_time_seconds": runtime,
         "source_config": str(source_config) if source_config is not None else None,
         "random_seed": config.random_seed,
+        "git_commit_sha": git_commit_sha(),
         "configuration": config.model_dump(mode="json"),
         "integration_method": "classical_RK4",
         "integration_substeps_per_output_step": config.integration_substeps,

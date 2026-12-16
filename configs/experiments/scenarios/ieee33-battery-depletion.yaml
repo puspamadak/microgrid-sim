@@ -1,0 +1,49 @@
+# Grid-connected energy-duration case: a 200 kW non-interruptible load exceeds
+# the 180 kW import cap. The battery has 30 kWh usable reserve above minimum
+# SOC, so it must discharge until that reserve is exhausted; later unserved
+# demand remains visible. This tests the configured reserve boundary, not aging.
+# No STATCOM or inverter reactive-power dispatch is configured.
+environment: ieee33
+duration_hours: 2
+timestep_minutes: 5
+random_seed: 1732
+load_model: constant
+load_base_kw: 240
+grid_import_limit_kw: 180
+grid_export_limit_kw: 0
+min_voltage_pu: 0.8
+max_voltage_pu: 1.2
+max_line_loading_pct: 100
+optimization_population_size: 4
+optimization_iterations: 1
+optimization_horizon_steps: 1
+loads:
+  - id: hospital
+    bus: 18
+    active_power_kw: 200
+    power_factor: 0.95
+    priority_weight: 100
+    min_served_fraction: 1
+    interruptible: false
+  - id: residential
+    bus: 22
+    active_power_kw: 20
+    power_factor: 0.95
+    priority_weight: 20
+    min_served_fraction: 0
+  - id: industrial
+    bus: 25
+    active_power_kw: 20
+    power_factor: 0.95
+    priority_weight: 5
+    min_served_fraction: 0
+battery:
+  bus: 30
+  capacity_kwh: 100
+  max_charge_power_kw: 30
+  max_discharge_power_kw: 60
+  charge_efficiency: 0.95
+  discharge_efficiency: 0.95
+  min_soc: 0.2
+  max_soc: 0.9
+  initial_soc: 0.5

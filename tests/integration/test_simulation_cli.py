@@ -240,12 +240,17 @@ def test_ieee33_smoke_persists_power_flow_and_regenerates_plots(tmp_path: Path) 
     expected_files = (
         "configuration.json",
         "metadata.json",
+        "summary.json",
         "timeseries.csv",
+        "source_dispatch.csv",
+        "load_results.csv",
+        "network_results.csv",
         "bus_voltages.csv",
         "line_loadings.csv",
         "power_flow.csv",
-        "summary.json",
+        "violations.csv",
         "execution.log",
+        "simulation.log",
     )
     assert all((run_directory / name).is_file() for name in expected_files)
     assert len(_read_rows(run_directory / "timeseries.csv")) == 12
@@ -271,7 +276,7 @@ def test_ieee33_smoke_persists_power_flow_and_regenerates_plots(tmp_path: Path) 
     assert (run_directory / "plots" / "power_balance.png").is_file()
 
     plots = generate_simulation_plots(run_directory)
-    assert len(plots) == 13
+    assert len(plots) == 23
     assert all(path.is_file() and path.stat().st_size > 0 for path in plots)
     assert {path.name for path in plots} >= {
         "grid_import_export.png",
@@ -280,6 +285,12 @@ def test_ieee33_smoke_persists_power_flow_and_regenerates_plots(tmp_path: Path) 
         "branch_loading.png",
         "reactive_power_dispatch.png",
         "topology_changes.png",
+        "demand_served.png",
+        "source_generation_mix.png",
+        "battery_charge_discharge.png",
+        "renewable_availability_utilization.png",
+        "branch_power_flows.png",
+        "constraint_violations.png",
     }
 
 
@@ -302,7 +313,7 @@ def test_failed_power_flow_interval_is_saved_and_plotting_continues(
     assert "forced test failure" in flow_row["failure_reason"]
     assert summary["power_flow"]["failed_intervals"] == [0]
     assert summary["power_flow"]["network_constraints_feasible_on_converged_intervals"] is None
-    assert len(generate_simulation_plots(run_directory)) == 13
+    assert len(generate_simulation_plots(run_directory)) == 23
 
 
 def test_optimizer_algorithm_override_is_executed_and_recorded(tmp_path: Path) -> None:

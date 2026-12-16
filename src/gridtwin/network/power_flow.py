@@ -15,6 +15,7 @@ from gridtwin.network.base import (
     NetworkResult,
     PowerFlowConvergenceError,
     PowerFlowSnapshot,
+    _finite_measurement,
 )
 from gridtwin.network.reactive_solver import (
     InverterElement,
@@ -646,6 +647,16 @@ class PandapowerIEEE33Simulator:
                     loading_percent=(
                         float(row.loading_percent) if isfinite(float(row.loading_percent)) else None
                     ),
+                    active_power_from_kw=_finite_measurement(row.p_from_mw, 1000),
+                    reactive_power_from_kvar=_finite_measurement(
+                        row.q_from_mvar, 1000
+                    ),
+                    current_from_ka=_finite_measurement(row.i_from_ka),
+                    active_power_to_kw=_finite_measurement(row.p_to_mw, 1000),
+                    reactive_power_to_kvar=_finite_measurement(
+                        row.q_to_mvar, 1000
+                    ),
+                    current_to_ka=_finite_measurement(row.i_to_ka),
                 )
                 for index, row in network.res_line.iterrows()
             )

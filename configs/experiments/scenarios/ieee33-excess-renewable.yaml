@@ -1,11 +1,42 @@
+# 2.6 MW constant renewable availability exceeds the 2.4 MW load. The
+# full battery and zero export limit make curtailment observable and explicit.
+# Expected: excess renewable availability is curtailed rather than exported.
+# Reactive assets: unity-power-factor DER defaults; no STATCOM/Q dispatch.
 environment: ieee33
 duration_hours: 1
 timestep_minutes: 5
-random_seed: 1729
-load_base_kw: 1200
-ems: rule-based
+random_seed: 1730
+load_model: constant
+load_base_kw: 2400
+profile_start_hour: 12
 grid_import_limit_kw: 1000
-grid_export_limit_kw: 1000
+grid_export_limit_kw: 0
+min_voltage_pu: 0.95
+max_voltage_pu: 1.05
+max_line_loading_pct: 100
+optimization_population_size: 4
+optimization_iterations: 1
+optimization_horizon_steps: 1
+loads:
+  - id: hospital
+    bus: 18
+    active_power_kw: 800
+    power_factor: 0.95
+    priority_weight: 100
+    min_served_fraction: 1
+    interruptible: false
+  - id: residential
+    bus: 22
+    active_power_kw: 1000
+    power_factor: 0.95
+    priority_weight: 20
+    min_served_fraction: 0.2
+  - id: industrial
+    bus: 25
+    active_power_kw: 600
+    power_factor: 0.95
+    priority_weight: 5
+    min_served_fraction: 0
 pv:
   bus: 18
   capacity_kw: 1800
@@ -23,4 +54,4 @@ battery:
   discharge_efficiency: 0.95
   min_soc: 0.1
   max_soc: 0.9
-  initial_soc: 0.3
+  initial_soc: 0.9

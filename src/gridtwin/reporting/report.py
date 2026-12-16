@@ -23,6 +23,16 @@ def build_simulation_summary(
     converged = [row for row in flow_rows if row["converged"] is True]
     valid_constraint_results = [row for row in converged if isinstance(row["constraint_feasible"], bool)]
     voltage_rows = [row for row in flow_rows if row["converged"] is False]
+    ac_active_residuals = [
+        abs(float(row["active_power_balance_residual_kw"]))
+        for row in converged
+        if row.get("active_power_balance_residual_kw") is not None
+    ]
+    ac_reactive_residuals = [
+        abs(float(row["reactive_power_balance_residual_kvar"]))
+        for row in converged
+        if row.get("reactive_power_balance_residual_kvar") is not None
+    ]
     balance_tolerance = 1e-6
     max_balance_error = max((abs(value) for value in simulation.power_balance_error_kw), default=0.0)
     aggregate_battery = aggregate_battery_spec(
@@ -294,6 +304,15 @@ def build_simulation_summary(
         },
         "battery": {
             "throughput_kwh": battery_throughput,
+            "charging_energy_kwh": fsum(
+                max(0.0, -value) for value in simulation.battery_power_kw
+            )
+            * timestep_hours,
+            "discharging_energy_kwh": fsum(
+                max(0.0, value) for value in simulation.battery_power_kw
+            )
+            * timestep_hours,
+            "final_soc": battery_soc[-1] if battery_soc else None,
             "soc_minimum": min(battery_soc) if battery_soc else None,
             "soc_mean": fsum(battery_soc) / len(battery_soc) if battery_soc else None,
             "soc_maximum": max(battery_soc) if battery_soc else None,
@@ -356,7 +375,23 @@ def build_simulation_summary(
                 if valid_constraint_results
                 else None
             ),
+            "thermal_limit_assessment_available": bool(config.line_ratings_ka),
+            "constraint_assessment_scope": (
+                "voltage, topology, grid exchange, and configured branch thermal limits"
+                if config.line_ratings_ka
+                else "voltage, topology, and grid exchange; branch thermal limits unavailable"
+            ),
             "all_intervals_assessed": len(converged) == config.time_steps if enabled else None,
+            "maximum_active_balance_residual_kw": max(ac_active_residuals, default=None),
+            "maximum_reactive_balance_residual_kvar": max(
+                ac_reactive_residuals, default=None
+            ),
+            "network_power_balance_feasible": (
+                max(ac_active_residuals, default=0.0) <= 1e-4
+                and max(ac_reactive_residuals, default=0.0) <= 1e-4
+                if enabled and converged
+                else None
+            ),
             "constraint_violation_count": sum(
                 len(json.loads(row["constraint_violations"])) for row in converged
             ),

@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from gridtwin import __version__
 from gridtwin.core.config import SimulationConfig, load_config
+from gridtwin.core.provenance import git_commit_sha
 from gridtwin.core.random import validate_seed
 from gridtwin.experiments.simulation import run_simulation
 
@@ -102,9 +103,15 @@ def _run_metrics(
     summary = _read_json(run_directory / "summary.json")
     metadata = _read_json(run_directory / "metadata.json")
     optimization_path = run_directory / "optimization.json"
-    optimization_steps = (
-        len(_read_json_array(optimization_path)) if optimization_path.is_file() else 0
+    optimization_records = (
+        _read_json_array(optimization_path) if optimization_path.is_file() else []
     )
+    optimization_steps = len(optimization_records)
+    selected_objectives = [
+        float(record["objectives"][0])
+        for record in optimization_records
+        if record.get("objectives")
+    ]
     power_flow = summary["power_flow"]
     energy = summary["energy_kwh"]
     priority = summary["load_priority"]
@@ -125,6 +132,7 @@ def _run_metrics(
             not power_flow["enabled"]
             or (
                 power_flow["convergence_rate"] == 1.0
+                and power_flow.get("network_power_balance_feasible") is not False
                 and power_flow["network_constraints_feasible_on_converged_intervals"] is True
             )
         )
@@ -169,6 +177,9 @@ def _run_metrics(
         "carbon_cost": summary["carbon_cost"],
         "grid_export_kwh": energy["grid_export"],
         "battery_throughput_kwh": battery["throughput_kwh"],
+        "battery_charging_energy_kwh": battery["charging_energy_kwh"],
+        "battery_discharging_energy_kwh": battery["discharging_energy_kwh"],
+        "battery_final_soc": battery["final_soc"],
         "battery_soc_minimum": battery["soc_minimum"],
         "battery_soc_mean": battery["soc_mean"],
         "battery_soc_maximum": battery["soc_maximum"],
@@ -186,12 +197,47 @@ def _run_metrics(
         "line_overload_intervals": power_flow["line_overload_intervals"],
         "line_overload_duration_hours": power_flow["line_overload_duration_hours"],
         "power_flow_convergence_rate": power_flow["convergence_rate"],
+        "network_power_balance_feasible": power_flow.get(
+            "network_power_balance_feasible"
+        ),
+        "maximum_ac_active_balance_residual_kw": power_flow.get(
+            "maximum_active_balance_residual_kw"
+        ),
+        "maximum_ac_reactive_balance_residual_kvar": power_flow.get(
+            "maximum_reactive_balance_residual_kvar"
+        ),
         "topology_changes": power_flow["topology_changes"],
         "rejected_switching_operations": power_flow["rejected_switching_operations"],
         "feasible": feasible,
         "execution_time_seconds": metadata["execution_time_seconds"],
         "optimization_dispatch_steps": optimization_steps,
+        "optimization_algorithm": metadata["ems"].get("algorithm"),
+        "selected_objective_mean": (
+            mean(selected_objectives) if selected_objectives else None
+        ),
+        "selected_objective_final": (
+            selected_objectives[-1] if selected_objectives else None
+        ),
+        "optimizer_runtime_seconds": sum(
+            float(record.get("runtime_seconds", 0.0))
+            for record in optimization_records
+        ),
+        "optimizer_feasibility_rate": (
+            mean(float(record.get("feasibility_rate", 0.0)) for record in optimization_records)
+            if optimization_records
+            else None
+        ),
+        "optimizer_constraint_violation_count": sum(
+            len(record.get("constraint_violations", []))
+            for record in optimization_records
+        ),
         "network_analysis_enabled": power_flow["enabled"],
+        "thermal_assessment_available": metadata.get(
+            "thermal_limit_assessment_available", False
+        ),
+        "network_feasibility_assessment_scope": power_flow.get(
+            "constraint_assessment_scope"
+        ),
         "analysis_mode": metadata["simulation_scope"],
         "seed": metadata["random_seed"],
         "timestep_hours": config.timestep_minutes / 60,
@@ -533,6 +579,7 @@ def run_benchmark(
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "source_config": str(source),
         "scenario_config": str(scenario_path),
+        "git_commit_sha": git_commit_sha(),
         "random_seeds": list(seed_values),
         "strategies": list(benchmark_config.strategies),
         "shared_scenario_fingerprint": shared_fingerprint,

@@ -1,0 +1,98 @@
+# Illustrative network-screening case. Explicit 0.15 kA branch limits are
+# conservative study assumptions for this sensitivity scenario, not validated
+# conductor ampacities. They replace the case33bw 99999 kA placeholders only
+# for this run; the packaged benchmark network remains unchanged. The 0.95 pu
+# undervoltage bound is the primary constraint trigger; branch loading is
+# reported as a screening metric. Expected: voltage violations remain visible.
+# PV/wind use unity-power-factor defaults; no STATCOM or inverter Q dispatch.
+environment: ieee33
+duration_hours: 0.5
+timestep_minutes: 5
+random_seed: 1733
+load_model: constant
+load_base_kw: 4500
+profile_start_hour: 12
+grid_import_limit_kw: 10000
+grid_export_limit_kw: 10000
+min_voltage_pu: 0.95
+max_voltage_pu: 1.05
+max_line_loading_pct: 100
+optimization_population_size: 4
+optimization_iterations: 1
+optimization_horizon_steps: 1
+line_ratings_ka:
+  - [1, 0.15]
+  - [2, 0.15]
+  - [3, 0.15]
+  - [4, 0.15]
+  - [5, 0.15]
+  - [6, 0.15]
+  - [7, 0.15]
+  - [8, 0.15]
+  - [9, 0.15]
+  - [10, 0.15]
+  - [11, 0.15]
+  - [12, 0.15]
+  - [13, 0.15]
+  - [14, 0.15]
+  - [15, 0.15]
+  - [16, 0.15]
+  - [17, 0.15]
+  - [18, 0.15]
+  - [19, 0.15]
+  - [20, 0.15]
+  - [21, 0.15]
+  - [22, 0.15]
+  - [23, 0.15]
+  - [24, 0.15]
+  - [25, 0.15]
+  - [26, 0.15]
+  - [27, 0.15]
+  - [28, 0.15]
+  - [29, 0.15]
+  - [30, 0.15]
+  - [31, 0.15]
+  - [32, 0.15]
+  - [33, 0.15]
+  - [34, 0.15]
+  - [35, 0.15]
+  - [36, 0.15]
+  - [37, 0.15]
+loads:
+  - id: hospital
+    bus: 18
+    active_power_kw: 1200
+    power_factor: 0.95
+    priority_weight: 100
+    min_served_fraction: 1
+    interruptible: false
+  - id: residential
+    bus: 22
+    active_power_kw: 1500
+    power_factor: 0.95
+    priority_weight: 20
+    min_served_fraction: 0.2
+  - id: industrial
+    bus: 25
+    active_power_kw: 1800
+    power_factor: 0.95
+    priority_weight: 5
+    min_served_fraction: 0
+pv:
+  bus: 18
+  capacity_kw: 500
+  profile_model: constant
+wind:
+  bus: 25
+  capacity_kw: 250
+  profile_model: constant
+battery:
+  bus: 30
+  capacity_kwh: 500
+  max_charge_power_kw: 100
+  max_discharge_power_kw: 100
+  charge_efficiency: 0.95
+  discharge_efficiency: 0.95
+  min_soc: 0.1
+  max_soc: 0.9
+  initial_soc: 0.8

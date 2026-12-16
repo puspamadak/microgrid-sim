@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import shutil
 from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.metadata import version
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 from gridtwin import __version__
 from gridtwin.core.config import FaultEventConfig, SimulationConfig, SwitchingEventConfig
+from gridtwin.core.provenance import git_commit_sha
 from gridtwin.components.battery import aggregate_battery_spec
 from gridtwin.components.inverter import InverterSpec
 from gridtwin.components.solar import SolarPVSpec
@@ -316,6 +318,7 @@ def map_dispatch_to_ieee33(
         min_voltage_pu=config.min_voltage_pu,
         max_voltage_pu=config.max_voltage_pu,
         max_line_loading_pct=config.max_line_loading_pct,
+        line_ratings_ka=config.line_ratings_ka,
         load_scale=load_scale,
         pv=tuple(
             PVConfig(
@@ -1082,12 +1085,41 @@ def _power_flow(
         if config.loads
         else _served_load_scale(profiles, simulation, base_load)
     )
+    thermal_assessment_available = bool(config.line_ratings_ka)
     simulation = _synchronize_simulation_from_network(
         config, profiles, simulation, snapshots
     )
 
     for step, snapshot in enumerate(snapshots):
         time_hours = step * timestep_hours
+        network_load_kw = sum(bus.active_load_kw for bus in snapshot.buses)
+        network_load_kvar = sum(bus.reactive_load_kvar for bus in snapshot.buses)
+        active_balance_residual_kw = (
+            snapshot.grid_active_exchange_kw
+            + simulation.pv_generation_kw[step]
+            + simulation.wind_generation_kw[step]
+            + simulation.battery_power_kw[step]
+            + (
+                simulation.conventional_generation_kw[step]
+                if simulation.conventional_generation_kw
+                else 0.0
+            )
+            - network_load_kw
+            - snapshot.total_active_losses_kw
+        )
+        reactive_balance_residual_kvar = (
+            snapshot.grid_reactive_exchange_kvar
+            + sum(item.applied_reactive_kvar for item in snapshot.reactive_dispatch)
+            + (
+                simulation.conventional_generator_reactive_kvar[step]
+                if config.conventional_generator is not None
+                and not config.conventional_generator.grid_forming
+                and simulation.conventional_generator_reactive_kvar
+                else 0.0
+            )
+            - network_load_kvar
+            - snapshot.total_reactive_losses_kvar
+        )
         violations = [
             {
                 "kind": item.kind,
@@ -1097,15 +1129,21 @@ def _power_flow(
                 "excess": item.excess,
             }
             for item in snapshot.constraint_violations
+            if thermal_assessment_available or item.kind != "thermal_overload"
         ]
+        constraint_feasible = snapshot.topology_valid and not violations
         flow_rows.append(
             {
                 "step": step,
                 "time_hours": time_hours,
+                "operating_mode": simulation.operating_mode[step].value,
+                "grid_available": simulation.grid_available[step],
                 "converged": True,
-                "constraint_feasible": snapshot.feasible,
+                "constraint_feasible": constraint_feasible,
                 "active_losses_kw": snapshot.total_active_losses_kw,
                 "reactive_losses_kvar": snapshot.total_reactive_losses_kvar,
+                "active_power_balance_residual_kw": active_balance_residual_kw,
+                "reactive_power_balance_residual_kvar": reactive_balance_residual_kvar,
                 "grid_active_exchange_kw": snapshot.grid_active_exchange_kw,
                 "grid_reactive_exchange_kvar": snapshot.grid_reactive_exchange_kvar,
                 "requested_grid_import_kw": snapshot.requested_grid_import_kw,
@@ -1113,7 +1151,7 @@ def _power_flow(
                 "maximum_line_loading_percent": max(
                     (line.loading_percent for line in snapshot.lines if line.loading_percent is not None),
                     default=None,
-                ),
+                ) if thermal_assessment_available else None,
                 "constraint_violations": json.dumps(violations, sort_keys=True),
                 "topology_valid": snapshot.topology_valid,
                 "topology_errors": json.dumps(snapshot.topology_errors),
@@ -1168,12 +1206,20 @@ def _power_flow(
                 "in_service": line.in_service,
                 "active_loss_kw": line.active_loss_kw,
                 "reactive_loss_kvar": line.reactive_loss_kvar,
-                "loading_percent": line.loading_percent,
+                "active_power_from_kw": line.active_power_from_kw,
+                "reactive_power_from_kvar": line.reactive_power_from_kvar,
+                "current_from_ka": line.current_from_ka,
+                "active_power_to_kw": line.active_power_to_kw,
+                "reactive_power_to_kvar": line.reactive_power_to_kvar,
+                "current_to_ka": line.current_to_ka,
+                "loading_percent": (
+                    line.loading_percent if thermal_assessment_available else None
+                ),
             }
             for line in snapshot.lines
         )
         log_lines.append(
-            f"step={step} power_flow=converged constraints_feasible={snapshot.feasible}"
+            f"step={step} power_flow=converged constraints_feasible={constraint_feasible}"
         )
     if failure is not None:
         step = failure.step
@@ -1181,10 +1227,14 @@ def _power_flow(
             {
                 "step": step,
                 "time_hours": step * timestep_hours,
+                "operating_mode": simulation.operating_mode[step].value,
+                "grid_available": simulation.grid_available[step],
                 "converged": False,
                 "constraint_feasible": "unknown",
                 "active_losses_kw": None,
                 "reactive_losses_kvar": None,
+                "active_power_balance_residual_kw": None,
+                "reactive_power_balance_residual_kvar": None,
                 "maximum_line_loading_percent": None,
                 "constraint_violations": "[]",
                 "topology_valid": (
@@ -1235,10 +1285,12 @@ def run_simulation(
     (run_directory / "configuration.json").write_text(
         json.dumps(config_data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    (run_directory / "execution.log").write_text(
-        f"run_id={run_directory.name}\nstarted_utc={datetime.now(timezone.utc).isoformat()}\n",
-        encoding="utf-8",
+    log_start = (
+        f"run_id={run_directory.name}\n"
+        f"started_utc={datetime.now(timezone.utc).isoformat()}\n"
     )
+    (run_directory / "execution.log").write_text(log_start, encoding="utf-8")
+    (run_directory / "simulation.log").write_text(log_start, encoding="utf-8")
     profiles = synthetic_profiles(config)
     timestep_hours = config.timestep_minutes / 60
     battery_devices = config.battery_devices
@@ -1387,6 +1439,7 @@ def run_simulation(
     except OperatingModeError as error:
         with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
             stream.write(f"operating_mode=failed step={error.step} reason={error}\n")
+        shutil.copyfile(run_directory / "execution.log", run_directory / "simulation.log")
         (run_directory / "failure.json").write_text(
             json.dumps(
                 {"kind": "operating_mode", "step": error.step, "reason": str(error)},
@@ -1417,6 +1470,7 @@ def run_simulation(
         )
         with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
             stream.write(f"simulation=failed error={error}\n")
+        shutil.copyfile(run_directory / "execution.log", run_directory / "simulation.log")
         raise
     flow_rows, bus_rows, line_rows, flow_log, simulation = _power_flow(
         config, profiles, simulation
@@ -1460,8 +1514,29 @@ def run_simulation(
         return fields
 
     per_device_fields = tuple(_per_device_fields(0))
+    flow_by_step = {int(row["step"]): row for row in flow_rows}
     time_rows = [
         {
+            **{
+                "requested_grid_import_kw": flow_by_step.get(step, {}).get(
+                    "requested_grid_import_kw"
+                ),
+                "requested_grid_export_kw": flow_by_step.get(step, {}).get(
+                    "requested_grid_export_kw"
+                ),
+                "active_network_losses_kw": flow_by_step.get(step, {}).get(
+                    "active_losses_kw"
+                ),
+                "reactive_network_losses_kvar": flow_by_step.get(step, {}).get(
+                    "reactive_losses_kvar"
+                ),
+                "ac_active_power_balance_residual_kw": flow_by_step.get(step, {}).get(
+                    "active_power_balance_residual_kw"
+                ),
+                "ac_reactive_power_balance_residual_kvar": flow_by_step.get(step, {}).get(
+                    "reactive_power_balance_residual_kvar"
+                ),
+            },
             "step": step,
             "time_hours": step * timestep_hours,
             "operating_mode": simulation.operating_mode[step].value,
@@ -1604,20 +1679,28 @@ def run_simulation(
             "pv_generation_kw", "wind_generation_kw", "conventional_generation_kw",
             "conventional_generator_reactive_kvar",
             "battery_power_kw", "battery_soc", "grid_import_kw", "grid_export_kw",
+            "requested_grid_import_kw", "requested_grid_export_kw",
             "grid_import_cost", "grid_export_revenue", "fault_events",
             "operating_constraint_violations",
             "reconnection_check",
             "pv_curtailed_kw", "wind_curtailed_kw", "renewable_curtailment_kw",
             "unserved_load_kw", "load_shedding_kw", "load_availability", "demand_response", "load_served_fraction",
-            "power_balance_error_kw", "pv_reactive_kvar", "wind_reactive_kvar",
+            "power_balance_error_kw", "active_network_losses_kw",
+            "reactive_network_losses_kvar",
+            "ac_active_power_balance_residual_kw",
+            "ac_reactive_power_balance_residual_kvar",
+            "pv_reactive_kvar", "wind_reactive_kvar",
             "battery_reactive_kvar", "statcom_reactive_kvar",
             "ems_rules_applied",
             *per_device_fields,
         ),
     )
     flow_fields = (
-        "step", "time_hours", "converged", "constraint_feasible", "active_losses_kw",
-        "reactive_losses_kvar", "grid_active_exchange_kw", "grid_reactive_exchange_kvar",
+        "step", "time_hours", "operating_mode", "grid_available", "converged",
+        "constraint_feasible", "active_losses_kw",
+        "reactive_losses_kvar", "active_power_balance_residual_kw",
+        "reactive_power_balance_residual_kvar",
+        "grid_active_exchange_kw", "grid_reactive_exchange_kvar",
         "requested_grid_import_kw", "requested_grid_export_kw",
         "maximum_line_loading_percent", "constraint_violations",
         "topology_valid", "topology_errors", "switch_states", "switch_optimizer_actions", "switching_cost",
@@ -1639,8 +1722,45 @@ def run_simulation(
         (
             "step", "time_hours", "line", "from_bus", "to_bus", "in_service",
             "active_loss_kw", "reactive_loss_kvar", "loading_percent",
+            "active_power_from_kw", "reactive_power_from_kvar", "current_from_ka",
+            "active_power_to_kw", "reactive_power_to_kvar", "current_to_ka",
         ),
     )
+    from gridtwin.reporting.simulation_exports import write_standard_simulation_exports
+
+    try:
+        write_standard_simulation_exports(
+            run_directory,
+            config,
+            profiles,
+            simulation,
+            time_rows,
+            flow_rows,
+            bus_rows,
+            line_rows,
+        )
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        (run_directory / "failure.json").write_text(
+            json.dumps(
+                {
+                    "kind": "result_export",
+                    "run_id": run_directory.name,
+                    "random_seed": config.random_seed,
+                    "error_type": type(error).__name__,
+                    "reason": str(error),
+                    "configuration": config_data,
+                },
+                indent=2,
+                sort_keys=True,
+                allow_nan=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
+            stream.write(f"result_export=failed error={error}\n")
+        shutil.copyfile(run_directory / "execution.log", run_directory / "simulation.log")
+        raise
     summary = build_simulation_summary(
         config,
         simulation,
@@ -1662,6 +1782,22 @@ def run_simulation(
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "source_config": str(source_config) if source_config is not None else None,
         "random_seed": config.random_seed,
+        "git_commit_sha": git_commit_sha(),
+        "thermal_limit_assessment_available": bool(config.line_ratings_ka),
+        "result_exports": [
+            "configuration.json",
+            "metadata.json",
+            "summary.json",
+            "timeseries.csv",
+            "source_dispatch.csv",
+            "load_results.csv",
+            "network_results.csv",
+            "power_flow.csv",
+            "bus_voltages.csv",
+            "line_loadings.csv",
+            "violations.csv",
+            "simulation.log",
+        ],
         "configuration": config_data,
         "profile_generator": "deterministic_synthetic_v1",
         "simulation_scope": "quasi-static energy balance with independent steady-state AC power-flow snapshots",
@@ -1684,6 +1820,8 @@ def run_simulation(
                 "max_iterations": config.power_flow_max_iterations,
                 "tolerance_mva": config.power_flow_tolerance_mva,
                 "base_load_kw": config.load_base_kw,
+                "line_ratings_ka": [list(item) for item in config.line_ratings_ka],
+                "thermal_assessment_available": bool(config.line_ratings_ka),
             }
             if config.environment == "ieee33"
             else None
@@ -1752,7 +1890,9 @@ def run_simulation(
         )
         with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
             stream.write(f"plot_generation=failed error={error}\n")
+        shutil.copyfile(run_directory / "execution.log", run_directory / "simulation.log")
         raise
+    shutil.copyfile(run_directory / "execution.log", run_directory / "simulation.log")
     return run_directory
 
 

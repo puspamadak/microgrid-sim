@@ -55,6 +55,27 @@ def _build_parser() -> argparse.ArgumentParser:
     benchmark.add_argument("--config", required=True, help="path to a benchmark YAML configuration")
     benchmark.add_argument("--runs", type=int, help="override independent seed-run count")
 
+    suite = commands.add_parser(
+        "experiment-suite",
+        help="run the matched six-scenario EMS research suite",
+    )
+    suite.add_argument("--config", required=True, help="path to the suite YAML manifest")
+    suite.add_argument(
+        "--scenario",
+        action="append",
+        help="run only this scenario ID (may be repeated)",
+    )
+    suite.add_argument(
+        "--controller",
+        action="append",
+        choices=("rule-based", "optimization"),
+        help="run only this controller (may be repeated)",
+    )
+    suite.add_argument(
+        "--resume",
+        help="resume an existing suite ID or directory without overwriting completed runs",
+    )
+
     dynamic = commands.add_parser(
         "dynamic-simulate", help="run a reduced-order dynamic frequency scenario"
     )
@@ -217,6 +238,29 @@ def _benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _experiment_suite(args: argparse.Namespace) -> int:
+    try:
+        from gridtwin.experiments.suite import run_experiment_suite
+
+        suite_directory = run_experiment_suite(
+            args.config,
+            scenarios=tuple(args.scenario) if args.scenario else None,
+            controllers=tuple(args.controller) if args.controller else None,
+            resume=args.resume,
+        )
+        summary = json.loads(
+            (suite_directory / "suite_summary.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError, ValidationError, yaml.YAMLError, RuntimeError) as error:
+        print(f"Experiment suite failed: {error}")
+        return 2
+    print(
+        f"Experiment suite {suite_directory.name}: {suite_directory}\n"
+        f"Status: {summary['status']}; report: {suite_directory / 'report.html'}"
+    )
+    return 2 if summary["status"] == "completed_with_failures" else 0
+
+
 def _flatten_numeric(value: object, prefix: str = "") -> dict[str, float]:
     flattened: dict[str, float] = {}
     if isinstance(value, dict):
@@ -290,6 +334,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _simulate(args)
         if args.command == "benchmark":
             return _benchmark(args)
+        if args.command == "experiment-suite":
+            return _experiment_suite(args)
         if args.command == "dynamic-simulate":
             return _dynamic_simulate(args)
         if args.command == "visualize":

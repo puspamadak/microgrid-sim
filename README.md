@@ -617,3 +617,55 @@ Optimization runs add convergence plots; NSGA-II runs also save Pareto candidate
 frequency summaries and `frequency_response.png` report nadir, maximum deviation, RoCoF, settling
 time, time outside limits, and frequency-related load shedding under a distinct analysis mode.
 These metrics are not merged with steady-state AC power-flow results.
+
+### Unified six-scenario experiment suite
+
+The CLI can execute the six curated IEEE-33 scenarios with matched rule-based and
+optimization-based EMS inputs, repeated seeds, per-run results, comparison plots, and an
+offline HTML report:
+
+```bash
+.venv/bin/gridtwin experiment-suite --config configs/experiments/full-suite.yaml
+.venv/bin/gridtwin experiment-suite \
+  --config configs/experiments/full-suite.yaml \
+  --scenario ieee33-network-constraints
+.venv/bin/gridtwin experiment-suite \
+  --config configs/experiments/full-suite.yaml \
+  --resume <suite-id>
+```
+
+The manifest includes `ieee33-normal`, `ieee33-excess-renewable`,
+`ieee33-high-demand`, `ieee33-grid-outage-islanding`, `ieee33-battery-depletion`,
+and `ieee33-network-constraints`. Each run is stored below a unique suite directory
+under `results/experiment_suite/`; prior runs are not overwritten. The latest report
+and machine-readable summary are published at
+`results/experiment_suite/report.html` and
+`results/experiment_suite/suite_summary.json`. Resume requires an unchanged
+configuration fingerprint and skips completed run artifacts; failed attempts are kept
+in the run manifest and retried.
+
+The suite config runs two seeds with a small PSO budget as a reproducible integration
+example, not as evidence of optimizer convergence or statistical significance. Increase
+`runs`, `seed_start`, `optimization_population_size`, `optimization_iterations`, and
+`optimization_horizon_steps` in the scenario YAMLs for a research study. All successful,
+infeasible, unassessed, and failed runs remain visible in `run_manifest.json`.
+
+Each per-run directory retains the existing `timeseries.csv`, `power_flow.csv`,
+`bus_voltages.csv`, and `line_loadings.csv`, and adds normalized
+`source_dispatch.csv`, `load_results.csv`, `network_results.csv`, `violations.csv`,
+and `simulation.log`. Times are elapsed from the simulation start (`T+HH:MM`); no
+absolute calendar timestamp is inferred. `network_results.csv` includes bus voltages
+and angles, branch active/reactive flows and current at both ends when supplied by the
+AC solver, losses, topology, convergence, and constraint status. Measurements unavailable
+from a model remain blank rather than being fabricated.
+
+The unmodified pandapower case33bw has placeholder `99999 kA` branch ratings.
+Runs without explicit `line_ratings_ka` assess voltage, topology, and grid exchange but
+do not claim thermal feasibility; loading percentages are left unavailable in those run
+exports. The `ieee33-network-constraints` scenario supplies explicit 0.15 kA screening
+limits for this sensitivity study. Those limits are stated assumptions, not verified
+conductor ampacities. The independent dynamic-frequency scenario is included in the
+suite report when configured, but its reduced-order results remain separate from AC
+power-flow analysis. The cases use unity-power-factor DER defaults except for the
+grid-forming battery's volt-var inverter in the islanding scenario; no STATCOM is
+configured. Load reactive demand follows configured load power factors.
