@@ -76,6 +76,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="resume an existing suite ID or directory without overwriting completed runs",
     )
 
+    statcom = commands.add_parser(
+        "statcom-comparison",
+        help="compare IEEE-33 AC results with configured STATCOMs off and on",
+    )
+    statcom.add_argument(
+        "--scenario",
+        default="ieee33-reactive-support",
+        help="scenario ID under configs/experiments/scenarios or a YAML path",
+    )
+    statcom.add_argument("--duration", help="override duration, for example 1h or 24h")
+    statcom.add_argument("--timestep", help="override time step, for example 15m or 1h")
+    statcom.add_argument("--seed", type=int, help="override the shared random seed")
+    statcom.add_argument(
+        "--output-dir",
+        default="results/statcom-comparison",
+        help="root directory for unique comparison outputs",
+    )
+
     dynamic = commands.add_parser(
         "dynamic-simulate", help="run a reduced-order dynamic frequency scenario"
     )
@@ -261,6 +279,54 @@ def _experiment_suite(args: argparse.Namespace) -> int:
     return 2 if summary["status"] == "completed_with_failures" else 0
 
 
+def _statcom_comparison(args: argparse.Namespace) -> int:
+    scenario = Path(args.scenario)
+    if not scenario.is_file() and scenario.name == args.scenario:
+        candidate = _project_path(
+            "configs",
+            "experiments",
+            "scenarios",
+            scenario.name if scenario.suffix else f"{scenario.name}.yaml",
+        )
+        scenario = candidate
+    try:
+        config = load_config(scenario)
+        values = config.model_dump()
+        if args.duration is not None:
+            values["duration_hours"] = parse_duration(args.duration)
+        if args.timestep is not None:
+            values["timestep_minutes"] = parse_timestep(args.timestep)
+        if args.seed is not None:
+            values["random_seed"] = args.seed
+        resolved = SimulationConfig.model_validate(values)
+        from gridtwin.experiments.statcom_comparison import run_statcom_comparison
+
+        output = run_statcom_comparison(
+            resolved,
+            output_directory=args.output_dir,
+            source_config=scenario,
+        )
+        metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, ValidationError, yaml.YAMLError, RuntimeError) as error:
+        print(f"STATCOM comparison failed: {error}")
+        return 2
+    print(f"STATCOM comparison {output.name}: {output}")
+    if (output / "comparison_summary.json").is_file():
+        summary = json.loads(
+            (output / "comparison_summary.json").read_text(encoding="utf-8")
+        )
+        for case in ("statcom_off", "statcom_on"):
+            metrics = summary["metrics"][case]
+            print(
+                f"{case}: min V={metrics['minimum_bus_voltage_pu']}, "
+                f"max |V-1|={metrics['maximum_voltage_deviation_from_1pu']}, "
+                f"reactive losses={metrics['total_reactive_losses_kvarh']} kvarh, "
+                f"power-flow failures={metrics['power_flow_convergence_failures']}"
+            )
+    print(f"Status: {metadata['status']}; plots: {output / 'comparison_plots'}")
+    return 2 if metadata["status"] != "completed" else 0
+
+
 def _flatten_numeric(value: object, prefix: str = "") -> dict[str, float]:
     flattened: dict[str, float] = {}
     if isinstance(value, dict):
@@ -336,6 +402,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _benchmark(args)
         if args.command == "experiment-suite":
             return _experiment_suite(args)
+        if args.command == "statcom-comparison":
+            return _statcom_comparison(args)
         if args.command == "dynamic-simulate":
             return _dynamic_simulate(args)
         if args.command == "visualize":
