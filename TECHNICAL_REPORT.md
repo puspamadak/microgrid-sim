@@ -1,11 +1,11 @@
 # GridTwin — Technical Codebase Report
 
 **Repository:** `/home/puspam/Projects/microgrid-sim`  
-**Commit inspected:** `5793379` (`Implement Phase 9 research benchmarks`)  
+**Commit inspected:** `6bbc4c9` (`Add optimizer-driven switching and AC-constrained online EMS`)  
 **Package version:** `0.1.0`  
 **Python requirement:** `>=3.12`  
-**Source size:** ~14,000 lines under `src/gridtwin/` (~3,000 lines of tests)  
-**Current test status:** `156 passed` (146 test functions, with parametrization) via `.venv/bin/python -m pytest -q`
+**Source size:** ~14,300 lines under `src/gridtwin/` (~3,200 lines of tests)  
+**Current test status:** `173 passed` (163 test functions, with parametrization) via `.venv/bin/python -m pytest -q`
 
 ---
 
@@ -21,6 +21,9 @@ GridTwin is a reproducible Python research framework for:
 - PV, wind, battery, inverter, and STATCOM models.
 - Prioritized load shedding and demand-response accounting.
 - Population-based single- and multi-objective optimization.
+- Optional online AC feasibility constraints inside optimizer candidate evaluation.
+- Finite-candidate network reconfiguration scored by AC feasibility, losses, and voltage deviation.
+- Per-interval configurable load demand/availability and explicit PV/wind generation profiles.
 - Seeded benchmarking, statistical aggregation, reporting, and plots.
 - A separate reduced-order dynamic frequency response simulator.
 
@@ -337,6 +340,16 @@ Configuration supports:
 - `switching_policy`: `reject_invalid` or `allow_invalid`.
 - Make-before-break sequences.
 - Operation costs per switching action.
+- Optional `optimize_network` finite-candidate reconfiguration.
+
+`NetworkReconfigurationOptimizer` (`gridtwin.optimization.reconfiguration`) enumerates
+single-switch and make-before-break candidate plans supplied by the caller and ranks them by
+feasibility, positive constraint violation, then objective (AC losses, voltage deviation, and
+switching cost). It does not own topology or AC state: the caller supplies validated plans and
+an evaluator. When enabled from the simulation CLI, the baseline plan is retained unless a
+candidate is strictly better. Radial configurations require `switching_policy: allow_invalid`
+for the temporary meshed make-before-break interval; the final topology must still pass
+radiality and connectivity checks.
 
 Named IEEE-33 switches:
 
@@ -1040,6 +1053,7 @@ Code-supported benchmark strategies: `rule-based`, `pso`, `ga`, `gwo`, `fa`, `ns
 
 - Standalone microgrid.
 - IEEE-33 base, generic, smoke, network study, switching, reactive support, islanding, fault restoration.
+- IEEE-33 AC-constrained optimization (`ieee33-ac-aware-optimization.yaml`) and optimizer-driven switching (`ieee33-switch-optimization.yaml`).
 - Dynamic frequency islanding.
 
 `configs/experiments/scenarios/` contains 13 curated scenarios:
@@ -1062,10 +1076,10 @@ Code-supported benchmark strategies: `rule-based`, `pso`, `ga`, `gwo`, `fa`, `ns
 
 Test structure:
 
-- `tests/unit/`: 102 test functions.
-- `tests/integration/`: 31 test functions.
+- `tests/unit/`: 110 test functions.
+- `tests/integration/`: 40 test functions.
 - `tests/benchmark/`: 13 test functions.
-- Total 146 test functions; 156 collected/passed due to parametrization.
+- Total 163 test functions; 173 collected/passed due to parametrization.
 
 Coverage areas include:
 
@@ -1083,8 +1097,8 @@ Coverage areas include:
 
 Validation documentation discrepancy:
 
-- `VALIDATION_REPORT.md` is a **Dec 14 snapshot** reporting 44 tests and earlier limitations. It is stale relative to the current `5793379` codebase and the current 156-test run.
-- `README.md` is the primary current source of usage documentation, though some older paragraphs still describe STATCOM representation as only “fixed-Q generator” even though newer mode support (`voltage_regulation`, `volt_var_droop`) is implemented and documented elsewhere.
+- `VALIDATION_REPORT.md` is a **Dec 14 snapshot** reporting 44 tests and earlier limitations. It is stale relative to the current `6bbc4c9` codebase and the current 173-test run.
+- `README.md` and this report are the primary current sources of usage and architecture documentation.
 
 ---
 
@@ -1093,17 +1107,17 @@ Validation documentation discrepancy:
 ### 15.1 Modeling limitations
 
 - **Steady-state only for IEEE-33:** AC power flow is solved independently per interval; no transient stability or electromagnetic transients.
-- **Optimization EMS network coupling:** The receding-horizon optimizer does not evaluate full AC network losses/voltages or thermal constraints inside candidate evaluation; those are validated after dispatch through the physical pipeline/AC snapshots.
+- **Optimization EMS network coupling:** Optional `optimization_ac_network_constraints` evaluates each candidate's executed first step through a one-snapshot AC solve and adds convergence, topology, voltage, thermal, and grid-exchange violations to common feasibility. Future horizon steps still use persistence assumptions; AC results remain steady-state, not dynamic stability evidence.
 - **Persistence forecasts:** Future horizon demand, renewable availability, and tariffs repeat current values; this is not forecasting or perfect information.
 - **No LP/MILP reference:** No deterministic optimal reference solver is implemented.
-- **Main optimization EMS variables are limited:** It optimizes can-dispatch setpoints and load shedding; it does not select topology switching or conventional generator dispatch variables.
+- **Main optimization EMS variables are limited:** It optimizes can-dispatch setpoints and load shedding; network reconfiguration is a separate finite-candidate optimizer, and conventional generator dispatch variables are absent.
 - **Direct network battery storage:** In `PandapowerIEEE33Simulator` and custom network snapshots, battery injection is an AC setpoint; SOC is not advanced between snapshots.
 - **STATCOM shunt behavior:** Fixed-Q and Volt-Var shunts scale with $V^2$; voltage-regulation mode is a steady-state PV bus with Q saturation, not converter dynamics.
 - **Reconnection logic:** Quasi-static reconnection is a simplified threshold check on explicit measurements; no frequency or synchronization dynamics.
 - **Fault modeling:** Branch/bus faults change topology/availability; generator faults disable PV/wind/battery resources; detailed protection and transient behavior are absent.
 - **Dynamic frequency model is reduced-order:** Omits voltage/phase-angle dynamics, electrical modes, turbine/governor detail, inverter inner loops, SOC depletion, protection coordination, EMT, and synchronization physics.
 - **Synthetic profiles:** Deterministic but not calibrated measured weather, survey, or demand data.
-- **Switch reconfiguration:** Switching events are scheduled; there is no reconfiguration optimization or protection coordination.
+- **Switch reconfiguration:** Scheduled events and an optional finite-candidate optimizer are supported; there is no continuous/hybrid reconfiguration solver, and protection coordination remains absent.
 - **Custom network scope:** R/RL/RLC loads and switching profiles are steady-state snapshots, not transient models.
 - **Optimizer candidate feasibility:** Infeasible candidates are retained and reported, not silently replaced.
 - **SMO-FA:** Explicitly experimental; no referenced published method is bundled.
@@ -1118,5 +1132,5 @@ Validation documentation discrepancy:
 
 ### 15.3 Repository hygiene
 
-- Worktree was clean at commit `5793379` before this report was saved.
-- No code changes were made; this report is stored as `TECHNICAL_REPORT.md`.
+- Worktree was clean at commit `6bbc4c9` after this report refresh.
+- The earlier `TECHNICAL_REPORT.md` snapshot described `5793379`; this revision updates the header, capabilities, tests, and limitations to the current tree.
