@@ -3,6 +3,8 @@ from dataclasses import replace
 import pytest
 
 from gridtwin.components.battery import BatterySpec
+from gridtwin.components.generator import ConventionalGeneratorSpec
+from gridtwin.components.inverter import InverterSpec
 from gridtwin.components.load import PriorityLoadSpec
 from gridtwin.components.statcom import STATCOMSpec
 from gridtwin.core.operating import GridModeEvent, OperatingMode
@@ -77,6 +79,53 @@ def context(
     )
 
 
+def expired_load_context(
+    demand_kw: float,
+    *,
+    grid_available: bool = True,
+    grid_import_limit_kw: float = 0.0,
+    battery_spec: BatterySpec | None = None,
+    battery_soc: float | None = None,
+    generator: ConventionalGeneratorSpec | None = None,
+    generator_available_kw: float = 0.0,
+) -> EMSContext:
+    load = LoadDispatchSetpoint("clinic", demand_kw, 0.0, 0.0)
+    spec = PriorityLoadSpec(
+        id="clinic",
+        bus=5,
+        active_power_kw=demand_kw,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        max_interruption_duration_hours=0.5,
+    )
+    previous = CoordinatedDispatchRequest(loads=(load,))
+    return EMSContext(
+        time_hours=0.5,
+        timestep_hours=0.5,
+        operating_mode=(
+            OperatingMode.GRID_CONNECTED if grid_available else OperatingMode.ISLANDED
+        ),
+        loads=(load,),
+        load_specs=(spec,),
+        pv_available_kw=0.0,
+        pv_available_reactive_kvar=0.0,
+        wind_available_kw=0.0,
+        wind_available_reactive_kvar=0.0,
+        battery=battery_spec,
+        battery_soc=battery_soc,
+        battery_requested_reactive_kvar=0.0,
+        grid_available=grid_available,
+        grid_import_limit_kw=grid_import_limit_kw,
+        grid_export_limit_kw=0.0,
+        grid_import_price_per_kwh=0.3,
+        grid_export_price_per_kwh=0.0,
+        previous_dispatch=previous,
+        conventional_generator=generator,
+        generator_available_kw=generator_available_kw,
+        interruption_duration_hours_by_load=(("clinic", 0.5),),
+    )
+
+
 def test_renewable_first_uses_battery_before_grid_but_keeps_reserve() -> None:
     decision = RuleBasedEMS(
         RuleBasedEMSConfig(policy="renewable_first", battery_reserve_soc=0.5)
@@ -94,6 +143,56 @@ def test_battery_reserve_first_imports_before_discharging() -> None:
 
     assert decision.dispatch.battery_active_kw == 0
     assert decision.dispatch.grid_import_kw == 100
+
+
+def test_expired_load_restoration_uses_available_battery_discharge() -> None:
+    store = battery()
+    decision = RuleBasedEMS().dispatch(
+        expired_load_context(
+            50.0,
+            battery_spec=store,
+            battery_soc=0.8,
+        )
+    ).dispatch
+
+    assert decision.loads[0].served_fraction == 1.0
+    assert decision.battery_active_kw == pytest.approx(50.0)
+    assert decision.grid_import_kw == 0.0
+    assert decision.battery_active_kw <= store.feasible_power_bounds_kw(
+        soc=0.8,
+        timestep_hours=0.5,
+    )[1]
+
+
+def test_expired_load_restoration_uses_available_conventional_generator() -> None:
+    generator = ConventionalGeneratorSpec(
+        capacity_kw=50.0,
+        marginal_cost_per_kwh=0.0,
+    )
+    decision = RuleBasedEMS().dispatch(
+        expired_load_context(
+            50.0,
+            grid_import_limit_kw=50.0,
+            generator=generator,
+            generator_available_kw=50.0,
+        )
+    ).dispatch
+
+    assert decision.loads[0].served_fraction == 1.0
+    assert decision.conventional_generator_kw == pytest.approx(50.0)
+    assert decision.grid_import_kw == 0.0
+
+
+def test_expired_load_restoration_uses_available_grid_import() -> None:
+    decision = RuleBasedEMS().dispatch(
+        expired_load_context(
+            50.0,
+            grid_import_limit_kw=50.0,
+        )
+    ).dispatch
+
+    assert decision.loads[0].served_fraction == 1.0
+    assert decision.grid_import_kw == pytest.approx(50.0)
 
 
 def test_rule_dispatch_is_deterministic_and_does_not_discharge_at_reserve() -> None:
@@ -345,6 +444,62 @@ def test_rule_controller_restores_load_at_interruption_limit_in_simulation() -> 
     assert result.load_served_fraction[0][0] == 0.0
     assert result.load_served_fraction[1][0] == 1.0
     assert result.unserved_load_kw[1] == pytest.approx(0.0)
+
+
+def test_islanded_expired_load_restores_with_grid_forming_battery_limits() -> None:
+    store = BatterySpec(
+        capacity_kwh=100.0,
+        max_charge_power_kw=50.0,
+        max_discharge_power_kw=50.0,
+        charge_efficiency=1.0,
+        discharge_efficiency=1.0,
+        min_soc=0.1,
+        max_soc=0.9,
+        initial_soc=0.8,
+        inverter=InverterSpec(
+            apparent_power_kva=50.0,
+            min_power_factor=0.8,
+        ),
+    )
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=5,
+        active_power_kw=100.0,
+        active_power_profile_kw=(100.0, 50.0),
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        max_interruption_duration_hours=0.25,
+    )
+    result = TimeSeriesMicrogridSimulator(
+        ems_controller=RuleBasedEMS(
+            RuleBasedEMSConfig(policy="islanded_emergency")
+        )
+    ).simulate(
+        MicrogridInput(
+            load_kw=(100.0, 50.0),
+            renewable_generation_kw=(0.0, 0.0),
+            timestep_hours=0.25,
+            battery=store,
+            initial_soc=0.8,
+            grid_available_at_start=False,
+            grid_forming_sources=("battery",),
+            grid_import_limit_kw=0.0,
+            load_specs=(load,),
+            load_profiles_kw=((100.0, 50.0),),
+        )
+    )
+
+    assert result.operating_mode == (OperatingMode.ISLANDED, OperatingMode.ISLANDED)
+    assert result.load_served_fraction == ((0.5,), (1.0,))
+    assert result.grid_import_kw == (0.0, 0.0)
+    assert all(store.min_soc <= soc <= store.max_soc for soc in result.battery_soc)
+    assert all(
+        power**2 + reactive**2 <= store.inverter.apparent_power_kva**2 + 1e-9
+        for power, reactive in zip(
+            result.battery_power_kw,
+            result.battery_reactive_kvar,
+        )
+    )
 
 
 def test_islanded_simulation_with_controller_disables_grid() -> None:

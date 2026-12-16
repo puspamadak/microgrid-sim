@@ -12,6 +12,7 @@ from gridtwin.ems.coordinated_dispatch import LoadDispatchSetpoint
 from gridtwin.ems.optimization_controller import OptimizationEMSController, make_optimizer
 from gridtwin.ems.optimizer_controller import EMSOptimizationInputs, EMSOptimizationProblem
 from gridtwin.ems.optimizer_controller import ParetoEMSOptimizationProblem
+from gridtwin.ems.rule_based_controller import RuleBasedEMS
 from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
 
 
@@ -212,6 +213,61 @@ def test_optimization_controller_restores_expired_load_in_simulation() -> None:
     assert result.load_served_fraction[0][0] < 1.0
     assert result.load_served_fraction[1][0] == pytest.approx(1.0)
     assert result.unserved_load_kw[1] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("strategy", ("rule-based", "optimization"))
+def test_unavailable_supply_reports_expired_interruption_for_both_ems(
+    strategy: str,
+) -> None:
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=5,
+        active_power_kw=100.0,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        max_interruption_duration_hours=0.5,
+    )
+    controller = (
+        RuleBasedEMS()
+        if strategy == "rule-based"
+        else OptimizationEMSController(
+            algorithm="pso",
+            random_seed=41,
+            population_size=4,
+            iterations=1,
+            horizon_steps=1,
+        )
+    )
+    unavailable_battery = battery().model_copy(update={
+        "max_charge_power_kw": 1e-9,
+        "max_discharge_power_kw": 1e-9,
+    })
+    result = TimeSeriesMicrogridSimulator(ems_controller=controller).simulate(
+        MicrogridInput(
+            load_kw=(100.0, 100.0),
+            renewable_generation_kw=(0.0, 0.0),
+            timestep_hours=0.5,
+            battery=unavailable_battery,
+            initial_soc=0.1,
+            grid_import_limit_kw=0.0,
+            load_specs=(load,),
+            load_profiles_kw=((100.0, 100.0),),
+        )
+    )
+    violations = [
+        item
+        for item in result.operating_constraint_violations
+        if item.kind == "maximum_interruption_duration"
+    ]
+
+    assert result.load_served_fraction[0][0] == 0.0
+    assert result.load_served_fraction[1][0] < 1e-6
+    assert all(abs(power) < 1e-6 for power in result.battery_power_kw)
+    assert len(violations) == 1
+    assert violations[0].step == 1
+    assert violations[0].measured == pytest.approx(1.0)
+    assert violations[0].limit == pytest.approx(0.5)
+    assert violations[0].excess == pytest.approx(0.5)
 
 
 def test_nsga2_requires_multiobjective_and_scales_are_validated() -> None:
