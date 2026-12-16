@@ -22,7 +22,12 @@ from gridtwin.network.base import (
     PowerFlowConvergenceError,
     PowerFlowSnapshot,
 )
-from gridtwin.network.distributed_generation import PVConfig, STATCOMConfig, WindConfig
+from gridtwin.network.distributed_generation import (
+    ConventionalGeneratorConfig,
+    PVConfig,
+    STATCOMConfig,
+    WindConfig,
+)
 from gridtwin.network.power_flow import PandapowerIEEE33Simulator
 from gridtwin.network.storage import BatteryConfig
 from gridtwin.network.validation import _validate_profile, _validate_profile_lengths
@@ -95,6 +100,7 @@ class IEEE33Config:
     pv: tuple[PVConfig, ...] = ()
     wind: tuple[WindConfig, ...] = ()
     batteries: tuple[BatteryConfig, ...] = ()
+    generators: tuple[ConventionalGeneratorConfig, ...] = ()
     statcoms: tuple[STATCOMConfig, ...] = ()
     timestep_hours: float = 1.0
     algorithm: str = "nr"
@@ -141,6 +147,10 @@ class IEEE33Config:
                 *((asset.state_of_charge_profile,) if asset.state_of_charge_profile else ()),
             )
         ) + tuple(
+            profile
+            for asset in self.generators
+            for profile in (asset.generation_kw, asset.reactive_power_kvar)
+        ) + tuple(
             asset.q_injection_kvar for asset in self.statcoms
         )
         _validate_profile_lengths(profiles)
@@ -168,6 +178,8 @@ class IEEE33Config:
                 *(asset.injection_kw for asset in self.batteries),
                 *(asset.reactive_power_kvar for asset in self.batteries),
                 *(asset.state_of_charge_profile for asset in self.batteries if asset.state_of_charge_profile),
+                *(asset.generation_kw for asset in self.generators),
+                *(asset.reactive_power_kvar for asset in self.generators),
                 *(asset.q_injection_kvar for asset in self.statcoms),
                 self.grid_available,
             )
@@ -197,6 +209,7 @@ def load_ieee33_config(path: str | Path) -> IEEE33Config:
         ("pv", PVConfig, "generation_kw"),
         ("wind", WindConfig, "generation_kw"),
         ("batteries", BatteryConfig, "injection_kw"),
+        ("generators", ConventionalGeneratorConfig, "generation_kw"),
         ("statcoms", STATCOMConfig, "q_injection_kvar"),
     ):
         records = []

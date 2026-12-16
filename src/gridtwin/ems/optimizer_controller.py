@@ -7,6 +7,7 @@ from math import isfinite
 from typing import Callable, Sequence
 
 from gridtwin.components.battery import BatterySpec
+from gridtwin.components.generator import ConventionalGeneratorSpec
 from gridtwin.components.load import PriorityLoadSpec
 from gridtwin.components.statcom import STATCOMSpec
 from gridtwin.optimization.framework import (
@@ -49,6 +50,10 @@ class EMSOptimizationInputs:
     load_specs: tuple[PriorityLoadSpec, ...] = ()
     statcoms: tuple[STATCOMSpec, ...] = ()
     initial_battery_power_kw: float = 0.0
+    conventional_generator: ConventionalGeneratorSpec | None = None
+    generator_available_kw: tuple[float, ...] = ()
+    carbon_price_per_kg: float = 0.0
+    initial_generator_power_kw: float = 0.0
     network_constraint_evaluator: Callable[["EMSDispatch"], tuple[float, ...]] | None = None
 
     def __post_init__(self) -> None:
@@ -60,6 +65,29 @@ class EMSOptimizationInputs:
         )
         if horizon == 0 or any(len(profile) != horizon for profile in profiles):
             raise ValueError("forecast profiles must have equal, nonzero length")
+        if self.generator_available_kw and len(self.generator_available_kw) != horizon:
+            raise ValueError("generator availability must match the forecast horizon")
+        if any(
+            not isfinite(value)
+            or value < 0
+            or (
+                self.conventional_generator is not None
+                and value > self.conventional_generator.capacity_kw + 1e-9
+            )
+            for value in self.generator_available_kw
+        ):
+            raise ValueError("generator availability must be within its capacity")
+        if self.conventional_generator is None and any(self.generator_available_kw):
+            raise ValueError("generator availability requires a configured generator")
+        if not isfinite(self.carbon_price_per_kg) or self.carbon_price_per_kg < 0:
+            raise ValueError("carbon_price_per_kg must be finite and nonnegative")
+        if not isfinite(self.initial_generator_power_kw) or self.initial_generator_power_kw < 0:
+            raise ValueError("initial_generator_power_kw must be finite and nonnegative")
+        if (
+            self.conventional_generator is not None
+            and self.initial_generator_power_kw > self.conventional_generator.capacity_kw
+        ):
+            raise ValueError("initial generator power exceeds configured capacity")
         if not self.load_by_priority_kw or any(len(group) != horizon for group in self.load_by_priority_kw):
             raise ValueError("load priority profiles must match the nonzero forecast horizon")
         all_values = (
@@ -144,6 +172,7 @@ class EMSDispatch:
     wind_curtailed_kw: tuple[float, ...]
     statcom_q_kvar: tuple[tuple[float, ...], ...] = ()
     battery_reactive_kvar: tuple[float, ...] = ()
+    conventional_generation_kw: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -224,6 +253,21 @@ class EMSOptimizationProblem:
                     )
                 )
             indices["load_shed"] = tuple(shed_indices)
+            if inputs.conventional_generator is not None:
+                indices["conventional_generator"] = len(variables)
+                generator_available = (
+                    inputs.generator_available_kw[timestep]
+                    if inputs.generator_available_kw
+                    else inputs.conventional_generator.capacity_kw
+                )
+                variables.append(
+                    DecisionVariable(
+                        f"conventional_generator[{timestep}]",
+                        0.0,
+                        generator_available,
+                        "kW",
+                    )
+                )
             statcom_indices: list[int] = []
             for statcom_index, statcom in enumerate(inputs.statcoms):
                 statcom_indices.append(len(variables))
@@ -255,6 +299,45 @@ class EMSOptimizationProblem:
                     ),
                     "kvar",
                 ))
+            generator = inputs.conventional_generator
+            if generator is not None:
+                previous_power = (
+                    inputs.initial_generator_power_kw
+                    if timestep == 0
+                    else None
+                )
+                if generator.ramp_up_kw_per_hour is not None:
+                    ramp = generator.ramp_up_kw_per_hour * inputs.timestep_hours
+                    constraints.append(
+                        FunctionalConstraint(
+                            f"generator_ramp_up[{timestep}]",
+                            lambda decision, t=timestep, prior=previous_power, limit=ramp: (
+                                self._value(decision, t, "conventional_generator")
+                                - (
+                                    prior
+                                    if t == 0
+                                    else self._value(decision, t - 1, "conventional_generator")
+                                )
+                                - limit
+                            ),
+                        )
+                    )
+                if generator.ramp_down_kw_per_hour is not None:
+                    ramp = generator.ramp_down_kw_per_hour * inputs.timestep_hours
+                    constraints.append(
+                        FunctionalConstraint(
+                            f"generator_ramp_down[{timestep}]",
+                            lambda decision, t=timestep, prior=previous_power, limit=ramp: (
+                                (
+                                    prior
+                                    if t == 0
+                                    else self._value(decision, t - 1, "conventional_generator")
+                                )
+                                - self._value(decision, t, "conventional_generator")
+                                - limit
+                            ),
+                        )
+                    )
             self._indices.append(indices)
 
         self.variables = tuple(variables)
@@ -323,6 +406,31 @@ class EMSOptimizationProblem:
                 q_index = int(self._indices[t]["battery_q"])
                 q_min, q_max = inputs.battery.inverter.reactive_bounds_kvar(power)
                 vector[q_index] = min(q_max, max(q_min, vector[q_index]))
+            if inputs.conventional_generator is not None:
+                index = int(self._indices[t]["conventional_generator"])
+                available = (
+                    inputs.generator_available_kw[t]
+                    if inputs.generator_available_kw
+                    else inputs.conventional_generator.capacity_kw
+                )
+                lower, upper = 0.0, available
+                previous = (
+                    self._value(tuple(vector), t - 1, "conventional_generator")
+                    if t > 0
+                    else inputs.initial_generator_power_kw
+                )
+                generator = inputs.conventional_generator
+                if generator.ramp_up_kw_per_hour is not None:
+                    upper = min(
+                        upper,
+                        previous + generator.ramp_up_kw_per_hour * inputs.timestep_hours,
+                    )
+                if generator.ramp_down_kw_per_hour is not None:
+                    lower = max(
+                        lower,
+                        previous - generator.ramp_down_kw_per_hour * inputs.timestep_hours,
+                    )
+                vector[index] = min(upper, max(lower, vector[index]))
             for statcom_index, statcom in enumerate(inputs.statcoms):
                 q_index = self._indices[t]["statcom_q"][statcom_index]  # type: ignore[index]
                 variable = self.variables[q_index]
@@ -352,6 +460,10 @@ class EMSOptimizationProblem:
                     vector[int(self._indices[t][name])]
                     for name in ("pv_used", "wind_used", "battery_power")
                 )
+                if inputs.conventional_generator is not None:
+                    generation += self._value(
+                        tuple(vector), t, "conventional_generator"
+                    )
                 demand = sum(group[t] for group in inputs.load_by_priority_kw) - sum(
                     vector[shed_indices[i]] for i in range(len(shed_indices))  # type: ignore[index]
                 )
@@ -398,7 +510,8 @@ class EMSOptimizationProblem:
         return tuple(vector)
 
     def _value(self, decision: tuple[float, ...], timestep: int, name: str) -> float:
-        return decision[int(self._indices[timestep][name])]
+        index = self._indices[timestep].get(name)
+        return 0.0 if index is None else decision[int(index)]
 
     def _shed(self, decision: tuple[float, ...], timestep: int, priority: int) -> float:
         indices = self._indices[timestep]["load_shed"]
@@ -457,6 +570,14 @@ class EMSOptimizationProblem:
                 + (pv_curtailed + wind_curtailed) * inputs.curtailment_penalty_per_kwh
                 + weighted_shed * inputs.unserved_energy_penalty_per_kwh
             )
+            if inputs.conventional_generator is not None:
+                total_cost += interval_hours * self._value(
+                    decision, timestep, "conventional_generator"
+                ) * (
+                    inputs.conventional_generator.marginal_cost_per_kwh
+                    + inputs.conventional_generator.emissions_kg_per_kwh
+                    * inputs.carbon_price_per_kg
+                )
         return total_cost
 
     def _build_constraints(self) -> tuple[FunctionalConstraint, ...]:
@@ -468,6 +589,8 @@ class EMSOptimizationProblem:
                     self._value(decision, t, name)
                     for name in ("pv_used", "wind_used", "battery_power", "grid_import")
                 ) - self._value(decision, t, "grid_export")
+                if inputs.conventional_generator is not None:
+                    supply += self._value(decision, t, "conventional_generator")
                 demand = sum(group[t] for group in inputs.load_by_priority_kw) - sum(
                     self._shed(decision, t, priority) for priority in range(len(inputs.load_by_priority_kw))
                 )
@@ -684,6 +807,10 @@ class EMSOptimizationProblem:
             statcom_q_kvar=statcom_q,
             battery_reactive_kvar=tuple(
                 self._battery_q(vector, t) for t in range(inputs.horizon_steps)
+            ),
+            conventional_generation_kw=tuple(
+                self._value(vector, t, "conventional_generator")
+                for t in range(inputs.horizon_steps)
             ),
         )
 

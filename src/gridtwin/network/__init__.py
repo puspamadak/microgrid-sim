@@ -7,7 +7,12 @@ from gridtwin.network.custom import (
     CustomWindSpec,
 )
 from gridtwin.network.custom_power_flow import CustomNetworkSimulator
-from gridtwin.network.distributed_generation import PVConfig, STATCOMConfig, WindConfig
+from gridtwin.network.distributed_generation import (
+    ConventionalGeneratorConfig,
+    PVConfig,
+    STATCOMConfig,
+    WindConfig,
+)
 from gridtwin.network.ieee33 import IEEE33Config, load_ieee33_config
 from gridtwin.network.base import NetworkInput, NetworkLoadProfile
 from gridtwin.network.power_flow import PandapowerIEEE33Simulator
@@ -28,6 +33,7 @@ __all__ = (
     "CustomNetworkSimulator",
     "CustomPVSpec",
     "CustomWindSpec",
+    "ConventionalGeneratorConfig",
     "IEEE33Config",
     "NetworkInput",
     "NetworkLoadProfile",

@@ -50,6 +50,19 @@ def _evaluate_network_candidate(context: EMSContext, dispatch: object) -> EMSNet
         ),
         battery_available_discharge_kw=max(0.0, dispatch.battery_power_kw[0]),
         battery_available_charge_kw=max(0.0, -dispatch.battery_power_kw[0]),
+        conventional_generator_kw=(
+            dispatch.conventional_generation_kw[0]
+            if dispatch.conventional_generation_kw
+            else 0.0
+        ),
+        conventional_generator_available_kw=context.generator_available_kw,
+        conventional_generator_reactive_kvar=(
+            context.conventional_generator.reactive_power_kvar
+            if context.conventional_generator is not None
+            and dispatch.conventional_generation_kw
+            and dispatch.conventional_generation_kw[0] > 0
+            else 0.0
+        ),
         grid_import_kw=dispatch.grid_import_kw[0],
         grid_export_kw=dispatch.grid_export_kw[0],
         grid_import_limit_kw=context.grid_import_limit_kw if context.grid_available else 0.0,
@@ -186,6 +199,22 @@ class OptimizationEMSController:
             ) if context.load_specs else (),
             load_specs=context.load_specs,
             statcoms=context.statcoms,
+            conventional_generator=context.conventional_generator,
+            generator_available_kw=(
+                (context.generator_available_kw,) * horizon_steps
+                if context.conventional_generator is not None
+                else ()
+            ),
+            carbon_price_per_kg=context.carbon_price_per_kg,
+            initial_generator_power_kw=(
+                context.previous_dispatch.conventional_generator_kw
+                if context.previous_dispatch is not None
+                else (
+                    context.conventional_generator.initial_power_kw
+                    if context.conventional_generator is not None
+                    else 0.0
+                )
+            ),
             initial_battery_power_kw=(
                 context.previous_dispatch.battery_active_kw
                 if context.previous_dispatch is not None
@@ -291,6 +320,19 @@ class OptimizationEMSController:
             ),
             battery_available_discharge_kw=max(0.0, dispatch.battery_power_kw[0]),
             battery_available_charge_kw=max(0.0, -dispatch.battery_power_kw[0]),
+            conventional_generator_kw=(
+                dispatch.conventional_generation_kw[0]
+                if dispatch.conventional_generation_kw
+                else 0.0
+            ),
+            conventional_generator_available_kw=context.generator_available_kw,
+            conventional_generator_reactive_kvar=(
+                context.conventional_generator.reactive_power_kvar
+                if context.conventional_generator is not None
+                and dispatch.conventional_generation_kw
+                and dispatch.conventional_generation_kw[0] > 0
+                else 0.0
+            ),
             grid_import_kw=dispatch.grid_import_kw[0],
             grid_export_kw=dispatch.grid_export_kw[0],
             grid_import_limit_kw=context.grid_import_limit_kw if context.grid_available else 0.0,

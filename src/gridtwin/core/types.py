@@ -9,6 +9,7 @@ from gridtwin.components.battery import (
     BatteryIntervention,
     BatterySpec,
 )
+from gridtwin.components.generator import ConventionalGeneratorSpec
 from gridtwin.components.load import PriorityLoadSpec
 from gridtwin.components.reactive import ReactiveDispatchResult
 from gridtwin.components.solar import SolarPVSpec
@@ -42,6 +43,7 @@ class ScheduledEnergyDispatch:
     wind_reactive_kvar: tuple[float, ...] = ()
     battery_reactive_kvar: tuple[float, ...] = ()
     statcom_reactive_kvar: tuple[tuple[float, ...], ...] = ()
+    conventional_generation_kw: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -174,6 +176,20 @@ class MicrogridInput:
                 raise ValueError("scheduled dispatch profiles must match the load profile length")
             if any(not isfinite(value) for profile in profiles for value in profile):
                 raise ValueError("scheduled dispatch values must be finite")
+            if (
+                schedule.conventional_generation_kw
+                and len(schedule.conventional_generation_kw) != steps
+            ):
+                raise ValueError(
+                    "scheduled conventional generation must match the simulation horizon"
+                )
+            if any(
+                not isfinite(value) or value < 0
+                for value in schedule.conventional_generation_kw
+            ):
+                raise ValueError(
+                    "scheduled conventional generation must be finite and nonnegative"
+                )
             if any(
                 value < 0
                 for profile in (

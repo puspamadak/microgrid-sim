@@ -5,6 +5,7 @@ from math import isfinite, isnan
 from typing import Callable, Protocol, TYPE_CHECKING
 
 from gridtwin.components.battery import BatterySpec
+from gridtwin.components.generator import ConventionalGeneratorSpec
 from gridtwin.components.load import PriorityLoadSpec
 from gridtwin.core.operating import OperatingMode
 from gridtwin.ems.coordinated_dispatch import (
@@ -71,6 +72,9 @@ class EMSContext:
     network_constraint_evaluator: Callable[
         [CoordinatedDispatchRequest], tuple[float, ...]
     ] | None = None
+    conventional_generator: ConventionalGeneratorSpec | None = None
+    generator_available_kw: float = 0.0
+    carbon_price_per_kg: float = 0.0
 
     def __post_init__(self) -> None:
         if self.time_hours < 0 or not isfinite(self.time_hours):
@@ -84,6 +88,8 @@ class EMSContext:
         for label, value in (
             ("pv_available_kw", self.pv_available_kw),
             ("wind_available_kw", self.wind_available_kw),
+            ("generator_available_kw", self.generator_available_kw),
+            ("carbon_price_per_kg", self.carbon_price_per_kg),
             ("grid_import_price_per_kwh", self.grid_import_price_per_kwh),
             ("grid_export_price_per_kwh", self.grid_export_price_per_kwh),
             ("line_loading_limit_percent", self.line_loading_limit_percent),

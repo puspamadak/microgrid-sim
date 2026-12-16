@@ -168,10 +168,11 @@ def _grid_forming_reactive_result(
     reactive_kvar = float(network.res_gen.at[index, "q_mvar"]) * 1000.0
     requested_kw = _profile_value(element["profile"], step)
     inverter = element["inverter"]
-    q_min, q_max = (
-        inverter.reactive_bounds_kvar(active_kw)
-        if isinstance(inverter, InverterSpec) else (0.0, 0.0)
-    )
+    if isinstance(inverter, InverterSpec):
+        q_min, q_max = inverter.reactive_bounds_kvar(active_kw)
+    else:
+        q_min = float(element.get("q_min_kvar", 0.0))
+        q_max = float(element.get("q_max_kvar", 0.0))
     return ReactiveDispatchResult(
         device_id=str(element["id"]),
         device_kind=element["kind"],
@@ -267,13 +268,65 @@ class PandapowerIEEE33Simulator:
         )
         for bus, power_kw in inputs.der_generation_kw:
             pp.create_sgen(network, bus=bus - 1, p_mw=power_kw / 1000, q_mvar=0.0)
+        conventional_elements: list[dict[str, object]] = []
+        grid_forming_elements: list[dict[str, object]] = []
+        for asset in config.generators:
+            if asset.grid_forming:
+                q_min = (
+                    -asset.capacity_kw
+                    if asset.min_reactive_power_kvar is None
+                    else asset.min_reactive_power_kvar
+                )
+                q_max = (
+                    asset.capacity_kw
+                    if asset.max_reactive_power_kvar is None
+                    else asset.max_reactive_power_kvar
+                )
+                gen_index = pp.create_gen(
+                    network,
+                    bus=asset.bus - 1,
+                    p_mw=asset.generation_kw[0] / 1000,
+                    vm_pu=1.0,
+                    slack=False,
+                    min_p_mw=0.0,
+                    max_p_mw=asset.capacity_kw / 1000,
+                    min_q_mvar=q_min / 1000,
+                    max_q_mvar=q_max / 1000,
+                )
+                grid_forming_elements.append(
+                    {
+                        "kind": "generator",
+                        "index": int(gen_index),
+                        "profile": asset.generation_kw,
+                        "max_kw": asset.capacity_kw,
+                        "min_kw": 0.0,
+                        "bus": asset.bus,
+                        "id": asset.id,
+                        "inverter": None,
+                        "q_min_kvar": q_min,
+                        "q_max_kvar": q_max,
+                    }
+                )
+            else:
+                index = int(
+                    pp.create_sgen(
+                        network,
+                        bus=asset.bus - 1,
+                        p_mw=asset.generation_kw[0] / 1000,
+                        q_mvar=asset.reactive_power_kvar[0] / 1000,
+                        name=asset.id,
+                    )
+                )
+                conventional_elements.append(
+                    {"index": index, "id": asset.id, "bus": asset.bus, "asset": asset}
+                )
         pv_elements = tuple(
             InverterElement(
                 key=f"pv_{idx}",
                 table="sgen",
                 index=int(pp.create_sgen(network, bus=asset.bus - 1, p_mw=0.0, q_mvar=0.0)),
                 device=InverterReactiveDevice(
-                    device_id=f"{asset.id}_{idx}",
+                    device_id=asset.id,
                     device_kind="pv",
                     bus=asset.bus,
                     inverter=asset.inverter,
@@ -295,7 +348,7 @@ class PandapowerIEEE33Simulator:
                 table="sgen",
                 index=int(pp.create_sgen(network, bus=asset.bus - 1, p_mw=0.0, q_mvar=0.0)),
                 device=InverterReactiveDevice(
-                    device_id=f"{asset.id}_{idx}",
+                    device_id=asset.id,
                     device_kind="wind",
                     bus=asset.bus,
                     inverter=asset.inverter,
@@ -325,7 +378,7 @@ class PandapowerIEEE33Simulator:
                     )
                 ),
                 device=InverterReactiveDevice(
-                    device_id=f"{asset.id}_{idx}",
+                    device_id=asset.id,
                     device_kind="battery",
                     bus=asset.bus,
                     inverter=asset.inverter,
@@ -340,7 +393,6 @@ class PandapowerIEEE33Simulator:
             for idx, asset in enumerate(config.batteries)
             if not asset.grid_forming
         )
-        grid_forming_elements: list[dict[str, object]] = []
         for asset in config.pv:
             if asset.grid_forming:
                 inverter_limit = asset.inverter.apparent_power_kva if asset.inverter else float("inf")
@@ -458,6 +510,7 @@ class PandapowerIEEE33Simulator:
                     )
                     available = (
                         kind not in faulted_generators
+                        and str(element["id"]) not in faulted_generators
                         and int(element["bus"]) not in faulted_buses
                         and soc > float(element["min_soc"]) + 1e-9
                         and float(element["max_kw"]) > 0
@@ -465,6 +518,7 @@ class PandapowerIEEE33Simulator:
                 else:
                     available = (
                         kind not in faulted_generators
+                        and str(element["id"]) not in faulted_generators
                         and int(element["bus"]) not in faulted_buses
                         and power_kw > 0
                     )
@@ -482,9 +536,30 @@ class PandapowerIEEE33Simulator:
                     network.gen.at[index, "max_q_mvar"] = q_max / 1000
                 if available:
                     active_formers.append(index)
+            for element in conventional_elements:
+                asset = element["asset"]
+                index = int(element["index"])
+                in_service = (
+                    "generator" not in faulted_generators
+                    and str(element["id"]) not in faulted_generators
+                    and int(element["bus"]) not in faulted_buses
+                )
+                network.sgen.at[index, "in_service"] = in_service
+                network.sgen.at[index, "p_mw"] = (
+                    _profile_value(asset.generation_kw, step) / 1000
+                    if in_service
+                    else 0.0
+                )
+                network.sgen.at[index, "q_mvar"] = (
+                    _profile_value(asset.reactive_power_kvar, step) / 1000
+                    if in_service
+                    else 0.0
+                )
             for element in inverter_elements:
-                kind = element.key.split("_")[0]
-                if kind in faulted_generators:
+                if (
+                    element.device.device_kind in faulted_generators
+                    or element.device.device_id in faulted_generators
+                ):
                     network[element.table].at[element.index, "in_service"] = False
             for action in event_steps.get(step, ()):
                 result = controller.request(action)
@@ -653,10 +728,11 @@ class PandapowerIEEE33Simulator:
                         )
                     )
                 inverter = element["inverter"]
-                q_min, q_max = (
-                    inverter.reactive_bounds_kvar(actual_kw)
-                    if inverter is not None else (0.0, 0.0)
-                )
+                if inverter is not None:
+                    q_min, q_max = inverter.reactive_bounds_kvar(actual_kw)
+                else:
+                    q_min = float(element.get("q_min_kvar", 0.0))
+                    q_max = float(element.get("q_max_kvar", 0.0))
                 if actual_q_kvar < q_min - 1e-6 or actual_q_kvar > q_max + 1e-6:
                     limit = q_min if actual_q_kvar < q_min else q_max
                     violations.append(

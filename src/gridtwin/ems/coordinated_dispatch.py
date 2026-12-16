@@ -54,6 +54,9 @@ class CoordinatedDispatchRequest:
     grid_export_limit_kw: float = 0.0
     grid_reactive_kvar: float = 0.0
     statcom_reactive_kvar: float = 0.0
+    conventional_generator_kw: float = 0.0
+    conventional_generator_available_kw: float = 0.0
+    conventional_generator_reactive_kvar: float = 0.0
     loads: tuple[LoadDispatchSetpoint, ...] = ()
     switch_actions: tuple[str, ...] = ()
     active_network_loss_kw: float = 0.0
@@ -77,6 +80,9 @@ class CoordinatedDispatchRequest:
             self.grid_export_kw,
             self.grid_reactive_kvar,
             self.statcom_reactive_kvar,
+            self.conventional_generator_kw,
+            self.conventional_generator_available_kw,
+            self.conventional_generator_reactive_kvar,
             self.active_network_loss_kw,
             self.reactive_network_loss_kvar,
         )
@@ -99,6 +105,8 @@ class CoordinatedDispatchRequest:
             ("grid_import_limit_kw", self.grid_import_limit_kw),
             ("grid_export_limit_kw", self.grid_export_limit_kw),
             ("active_network_loss_kw", self.active_network_loss_kw),
+            ("conventional_generator_kw", self.conventional_generator_kw),
+            ("conventional_generator_available_kw", self.conventional_generator_available_kw),
         ):
             if value is not None and value < 0:
                 raise ValueError(f"{name} must be nonnegative")
@@ -356,6 +364,7 @@ class CoordinatedDispatchPipeline:
             - request.pv_reactive_kvar
             - request.wind_reactive_kvar
             - request.battery_reactive_kvar
+            - request.conventional_generator_reactive_kvar
             - request.statcom_reactive_kvar
         )
         return replace(request, grid_reactive_kvar=required_grid_q)
@@ -368,6 +377,10 @@ class CoordinatedDispatchPipeline:
         wind_available = request.wind_available_kw if request.wind_available_kw is not None else request.wind_active_kw
         pv = min(max(0.0, request.pv_active_kw), pv_available)
         wind = min(max(0.0, request.wind_active_kw), wind_available)
+        conventional = min(
+            max(0.0, request.conventional_generator_kw),
+            request.conventional_generator_available_kw,
+        )
         battery = min(
             max(request.battery_active_kw, -request.battery_available_charge_kw),
             request.battery_available_discharge_kw,
@@ -387,7 +400,11 @@ class CoordinatedDispatchPipeline:
             + request.active_network_loss_kw
             - net_battery_discharge
             - grid_import
+            - conventional
         )
+        if active_target < 0:
+            conventional = max(0.0, conventional + active_target)
+            active_target = 0.0
         if pv + wind > max(0.0, active_target):
             remaining = max(0.0, active_target)
             pv = min(pv, remaining)
@@ -397,6 +414,7 @@ class CoordinatedDispatchPipeline:
             request,
             pv_active_kw=pv,
             wind_active_kw=wind,
+            conventional_generator_kw=conventional,
             battery_active_kw=battery,
             grid_import_kw=grid_import,
             grid_export_kw=grid_export,
@@ -413,6 +431,7 @@ class CoordinatedDispatchPipeline:
         supply = (
             request.pv_active_kw
             + request.wind_active_kw
+            + request.conventional_generator_kw
             + discharge
             + request.grid_import_kw
         )
@@ -528,6 +547,7 @@ class CoordinatedDispatchPipeline:
             + request.active_network_loss_kw
             - request.pv_active_kw
             - request.wind_active_kw
+            - request.conventional_generator_kw
             - battery_discharge
         )
         if net_grid_import >= 0.0:
@@ -539,6 +559,10 @@ class CoordinatedDispatchPipeline:
         surplus = -net_grid_import
         grid_export = min(surplus, request.grid_export_limit_kw)
         surplus -= grid_export
+        conventional = request.conventional_generator_kw - min(
+            request.conventional_generator_kw, surplus
+        )
+        surplus -= request.conventional_generator_kw - conventional
         pv = request.pv_active_kw
         wind = request.wind_active_kw
         wind_reduction = min(wind, surplus)
@@ -549,6 +573,7 @@ class CoordinatedDispatchPipeline:
             request,
             pv_active_kw=pv,
             wind_active_kw=wind,
+            conventional_generator_kw=conventional,
             grid_import_kw=0.0,
             grid_export_kw=grid_export,
         )
@@ -558,6 +583,7 @@ class CoordinatedDispatchPipeline:
         supply = (
             request.pv_active_kw
             + request.wind_active_kw
+            + request.conventional_generator_kw
             + max(0.0, battery)
             + request.grid_import_kw
         )
@@ -573,6 +599,7 @@ class CoordinatedDispatchPipeline:
         return (
             request.pv_reactive_kvar
             + request.wind_reactive_kvar
+            + request.conventional_generator_reactive_kvar
             + request.battery_reactive_kvar
             + request.grid_reactive_kvar
             + request.statcom_reactive_kvar

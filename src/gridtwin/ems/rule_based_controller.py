@@ -158,6 +158,7 @@ class RuleBasedEMS(EMSController):
 
         grid_import = 0.0
         grid_export = 0.0
+        conventional_generator_kw = 0.0
         if surplus > 0.0:
             charge_kw = min(surplus, max(0.0, -battery_min_kw))
             if charge_kw > 0:
@@ -174,6 +175,27 @@ class RuleBasedEMS(EMSController):
                 deficit = max(0.0, deficit - grid_import)
                 if grid_import:
                     rules.append("grid: serve deficit before storage per configured policy")
+            generator = context.conventional_generator
+            generator_cost = (
+                generator.marginal_cost_per_kwh
+                + generator.emissions_kg_per_kwh * context.carbon_price_per_kg
+                if generator is not None
+                else float("inf")
+            )
+            use_generator = (
+                generator is not None
+                and (
+                    not grid_connected
+                    or generator_cost <= context.grid_import_price_per_kwh
+                )
+            )
+            if deficit > 0 and use_generator:
+                conventional_generator_kw = min(
+                    deficit, context.generator_available_kw
+                )
+                deficit = max(0.0, deficit - conventional_generator_kw)
+                if conventional_generator_kw > 0:
+                    rules.append("generation: dispatch conventional unit within limits")
             if context.battery is not None and context.battery_soc is not None:
                 reserve = self.config.battery_reserve_soc
                 if policy == "islanded_emergency" and not grid_connected:
@@ -201,6 +223,13 @@ class RuleBasedEMS(EMSController):
                 deficit = max(0.0, deficit - grid_import)
                 if grid_import:
                     rules.append("grid: import residual deficit within limit")
+            if deficit > 0 and not use_generator and generator is not None:
+                conventional_generator_kw = min(
+                    deficit, context.generator_available_kw
+                )
+                deficit = max(0.0, deficit - conventional_generator_kw)
+                if conventional_generator_kw > 0:
+                    rules.append("generation: dispatch conventional unit after lower-cost supply")
             elif grid_connected and use_grid_first:
                 additional = min(deficit, max(0.0, context.grid_import_limit_kw - grid_import))
                 grid_import += additional
@@ -262,6 +291,14 @@ class RuleBasedEMS(EMSController):
                 wind_reactive_kvar=context.wind_available_reactive_kvar,
                 battery_active_kw=battery_kw,
                 battery_reactive_kvar=context.battery_requested_reactive_kvar,
+                conventional_generator_kw=conventional_generator_kw,
+                conventional_generator_available_kw=context.generator_available_kw,
+                conventional_generator_reactive_kvar=(
+                    context.conventional_generator.reactive_power_kvar
+                    if conventional_generator_kw > 0
+                    and context.conventional_generator is not None
+                    else 0.0
+                ),
                 battery_available_discharge_kw=max(0.0, battery_max_kw),
                 battery_available_charge_kw=max(0.0, -battery_min_kw),
                 grid_import_kw=grid_import,

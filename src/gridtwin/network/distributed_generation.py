@@ -99,6 +99,49 @@ class WindConfig:
 
 
 @dataclass(frozen=True)
+class ConventionalGeneratorConfig:
+    """Dispatchable synchronous-generation injection for one AC snapshot."""
+
+    bus: int
+    generation_kw: tuple[float, ...]
+    reactive_power_kvar: tuple[float, ...] = (0.0,)
+    capacity_kw: float = 1.0
+    min_reactive_power_kvar: float | None = None
+    max_reactive_power_kvar: float | None = None
+    id: str = "conventional"
+    grid_forming: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_bus(self.bus)
+        if not self.id.strip():
+            raise ValueError("conventional generator id must not be empty")
+        if not isfinite(self.capacity_kw) or self.capacity_kw <= 0:
+            raise ValueError("conventional generator capacity must be finite and positive")
+        _validate_profile(
+            self.generation_kw, "conventional generator generation_kw", nonnegative=True
+        )
+        _validate_profile(
+            self.reactive_power_kvar, "conventional generator reactive_power_kvar"
+        )
+        q_min = (
+            -self.capacity_kw
+            if self.min_reactive_power_kvar is None
+            else self.min_reactive_power_kvar
+        )
+        q_max = (
+            self.capacity_kw
+            if self.max_reactive_power_kvar is None
+            else self.max_reactive_power_kvar
+        )
+        if q_min > q_max:
+            raise ValueError("conventional generator reactive limits must satisfy min <= max")
+        if any(value < q_min - 1e-9 or value > q_max + 1e-9 for value in self.reactive_power_kvar):
+            raise ValueError("conventional generator reactive profile exceeds its limits")
+        if any(value > self.capacity_kw + 1e-9 for value in self.generation_kw):
+            raise ValueError("conventional generator output exceeds its capacity")
+
+
+@dataclass(frozen=True)
 class STATCOMConfig:
     bus: int
     q_injection_kvar: tuple[float, ...] = (0.0,)

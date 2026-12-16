@@ -10,12 +10,14 @@ def balance_error_kw(
     unserved_load_kw: float,
     grid_export_kw: float,
     load_kw: float,
+    conventional_generation_kw: float = 0.0,
 ) -> float:
     """Return supply minus demand; a balanced step has zero error."""
 
     return (
         pv_generation_kw
         + wind_generation_kw
+        + conventional_generation_kw
         + battery_power_kw
         + grid_import_kw
         + unserved_load_kw
