@@ -1,6 +1,6 @@
 # GridTwin Scientific and Software Validation Report
 
-Date: 2026-12-14
+Date: 2026-12-16
 
 ## Scope
 
@@ -9,8 +9,9 @@ This report validates the repository implementation against its documented model
 ## Environment and Benchmark Assumptions
 
 - Python package installed editable in `.venv`.
-- Validation command: `.venv/bin/python -m pytest -q`.
-- Result: 44 tests passed.
+- Validation command: `.venv/bin/pytest -q`.
+- Pre-change baseline on `fa809e0`: 215 tests passed in 509.73 seconds. Final
+  post-change validation is recorded in the experiment-suite section below.
 - The IEEE model uses pandapower's standard `case33bw` network with a fresh network instance per simulation.
 - Base reference: 10 MVA, 12.66 kV, Newton-Raphson, flat start, 20 iterations, `1e-8` MVA tolerance.
 - Unit conventions: kW/kvar/kWh/kV-arh; SOC is a fraction in `[0, 1]`; timestep values are hours.
@@ -18,15 +19,118 @@ This report validates the repository implementation against its documented model
 - Network battery sign convention: positive GridTwin injection is represented in pandapower as negative storage `p_mw`, as pandapower storage positive power is consumption.
 - AC power flow is steady-state and is evaluated independently at each configured snapshot.
 
+## Initial Capability Audit
+
+| Capability | State before this task |
+|---|---|
+| Component models, deterministic simulation engine, EMS controllers, optimizer algorithms | Implemented and covered by existing tests |
+| IEEE-33 AC snapshots and voltage/thermal reporting | Implemented and tested; source benchmark line ratings are placeholders |
+| Single-scenario simulation and matched-controller benchmark | Implemented; failures preserved, but no multi-scenario suite/resume orchestration |
+| Existing result summaries, CSV/JSON exports and per-run plots | Implemented; useful but not a common experiment-suite schema |
+| Frequency response | Separate reduced-order simulator and plots; not validated by steady-state AC results |
+| Six standardized scenarios and full-suite manifest | Partial; no complete standardized IEEE-33 scenario set or suite manifest |
+| Reusable six-scenario orchestration, safe resume, and cross-controller aggregation | Missing |
+| Normalized per-run network/load/dispatch exports and offline suite report | Missing |
+| Islanded AC power-flow operation, dynamic frequency stability from AC snapshots, validated conductor ratings | Outside current model scope / scientifically unsupported |
+
+## Experiment Suite Validation
+
+The committed one-seed smoke manifest ran all six scenarios with both EMS controllers
+using `.venv/bin/gridtwin experiment-suite --config
+/tmp/gridtwin-suite-smoke-043x15td/full-suite.yaml`. It produced 12 run records with
+zero execution failures, eight physically/network-infeasible runs, and four runs whose
+thermal assessment is incomplete because they use the benchmark's placeholder branch
+ratings. The suite report included the separate reduced-order frequency run, which
+completed with a 49.8234 Hz nadir and no frequency-limit violation. All required
+per-run artifacts were present; all 23 per-run plots were generated, and the HTML
+report embedded its images without external URLs.
+
+The battery-depletion scenario was reconfigured so a non-interruptible 200 kW load
+exceeds the 180 kW grid import cap. In its dedicated one-seed run, both controllers
+reached the 0.20 minimum SOC; unmet demand remained recorded (63.08 kWh for rule-based
+and 72.30 kWh for optimization). This verifies reserve depletion but also records the
+resulting infeasibility rather than hiding it.
+
+The islanding scenario's EMS grid-availability events and grid-forming battery are
+represented, but its AC snapshots remain diagnostic: the IEEE-33 solver does not
+reconfigure the slack bus for islanded operation. Islanding runs report active/reactive
+shortages and cannot be interpreted as validated islanded AC solutions. The network
+constraints scenario reports undervoltage against its explicit 0.95 pu sensitivity
+bound; its 0.15 kA branch values are screening assumptions, not validated ampacities.
+
+Validation commands completed so far:
+
+- `.venv/bin/pytest -q`: 219 passed, 0 failed, 0 skipped in 715.49 seconds.
+- `.venv/bin/pytest -q tests/integration/test_experiment_suite.py tests/integration/test_simulation_cli.py`:
+  17 passed in 415.11 seconds.
+- `.venv/bin/pytest -q tests/integration/test_benchmark_cli.py tests/integration/test_dispatch_network_consistency.py tests/integration/test_reactive_power_network.py`:
+  15 passed in 332.80 seconds.
+- `.venv/bin/pytest -q tests/integration/test_simulation_cli.py tests/benchmark/test_ieee33.py tests/integration/test_custom_network.py`:
+  33 passed in 265.59 seconds.
+- `.venv/bin/pytest -q tests/integration/test_experiment_suite.py::test_suite_preserves_failures_and_retries_them_on_resume`:
+  1 passed in 65.08 seconds after extending failure capture to `TypeError`/`KeyError`.
+- `.venv/bin/python -m compileall -q src/gridtwin tests` and `git diff --check`: passed.
+- Ruff was unavailable at `.venv/bin/ruff`.
+
+The committed two-seed configuration was executed with
+`.venv/bin/gridtwin experiment-suite --config configs/experiments/full-suite.yaml`.
+Suite `20261216T175620504734Z-71cae8ae` completed in 1,055.7 seconds and produced all
+24 scenario/controller/seed run records plus the frequency run. Execution failures:
+0. Feasibility classifications: 16 physically/network-infeasible and 8
+assessment-incomplete because those runs do not have valid thermal ratings.
+`completed_run_count` is 0 because that count means feasible and fully assessed, not
+that run execution failed. All AC power-flow
+snapshots converged (100%); minimum observed voltage was 0.85450 pu. The four runs with
+explicit branch ratings had a maximum loading of 74.69% and no thermal overload; the
+network-constraints scenarios were infeasible on voltage limits. The islanding runs
+remain diagnostic for the AC-model reason described above.
+
+| Scenario | Rule-based (2 seeds) | Optimization (2 seeds) |
+|---|---|---|
+| `ieee33-normal` | Assessment incomplete | Infeasible |
+| `ieee33-excess-renewable` | Assessment incomplete | Assessment incomplete |
+| `ieee33-high-demand` | Assessment incomplete | Infeasible |
+| `ieee33-grid-outage-islanding` | Infeasible | Infeasible |
+| `ieee33-battery-depletion` | Infeasible | Infeasible |
+| `ieee33-network-constraints` | Infeasible | Infeasible |
+
+All four battery-depletion runs (two seeds, two controllers) reached the configured
+0.20 minimum SOC. Unserved energy was 63.08 kWh for each rule-based run and 72.30–72.63
+kWh for optimization runs. The separate frequency result completed with a 49.8234 Hz
+nadir, maximum absolute RoCoF of 0.03918 Hz/s, and no time outside its 49.5–50.5 Hz
+limits; no settling time was reported.
+
+The final suite report is at `results/experiment_suite/report.html`, with
+`results/experiment_suite/suite_summary.json` as the latest machine-readable summary.
+The unique raw run is under
+`results/experiment_suite/20261216T175620504734Z-71cae8ae/`. The report is 45,533,724
+bytes with 568 embedded images and no external resource URLs; all 24 runs contain the
+12 required result artifacts and 23 per-run plots. The source-dispatch active balance
+identity, including network losses, was checked across 288 exported timesteps with
+maximum identity error below `5e-13` kW. Suite metadata records engine commit
+`cd9bf78e0d8790f2dc39890077bda47d915bf61d`; later commits only clarified report
+assumptions and convergence-plot legends.
+
+The final convergence plot was regenerated after limiting its legend to one entry per
+scenario, avoiding an overcrowded legend in the repeated-seed report.
+
 ## Confirmed Results
 
 ### Power balance
 
-The EMS balance is evaluated in kW at every timestep:
+The EMS balance is evaluated in kW at every timestep before network losses are added:
 
-`PV used + wind used + battery power + grid import - grid export - net load = 0`
+`PV used + wind used + conventional generation + battery power + grid import - grid export - served load = 0`
 
 with permitted absolute residual bounded by `balance_tolerance_kw`. The decoded battery sign and load-shedding demand are consistent with this equation.
+
+At an AC snapshot, the exported physical balance also includes active network losses:
+
+`PV + wind + conventional generation + battery + grid exchange - served load - P_loss = residual`
+
+The reactive snapshot residual similarly includes reactive DER/STATCOM output, served
+load reactive demand, and `Q_loss`. The active identity was independently checked
+against all exported suite timesteps.
 
 ### Battery SOC dynamics
 
@@ -63,9 +167,11 @@ The base case converged and reproduced the repository's documented reference val
 - Reactive losses: 135.1410 kvar.
 - Minimum voltage: 0.913090 pu.
 - Maximum voltage: 1.000000 pu.
-- Minimum/maximum reported loading: 0.000000% and 0.000210366%.
+- The benchmark's `99999 kA` branch values are placeholders; the resulting loading
+  percentages are not physical thermal evidence and are not reported as feasibility.
 
-All 44 pytest tests passed, including base-case power flow, three-snapshot DER simulation, voltage/thermal violation reporting, nonconvergence step reporting, reproducible optimizers, EMS constraints, exports, and plots.
+The historical 44-test count in the prior version of this report is superseded by the
+current full-suite results recorded below.
 
 ### Optimization feasibility
 
