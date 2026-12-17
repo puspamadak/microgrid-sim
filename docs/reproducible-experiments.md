@@ -138,6 +138,70 @@ IEEE-33 base topology is in `src/gridtwin/network/ieee33.py`; custom network
 support is in `src/gridtwin/network/custom.py`. Add or change typed YAML
 fields and their validation in `src/gridtwin/core/config.py`.
 
+## Multiple distributed resources and local-first dispatch
+
+Scenario YAML accepts multiple PV, wind, and battery devices through `pvs`,
+`winds`, and `batteries`. Give each device a unique `id` and its own `bus`;
+the legacy singular `pv`, `wind`, and `battery` entries remain supported and
+are combined with the plural lists. For example, add these entries to a
+scenario:
+
+```yaml
+pvs:
+  - id: roof-pv
+    bus: 18
+    capacity_kw: 250
+    profile_model: clear_sky
+  - id: field-pv
+    bus: 22
+    capacity_kw: 150
+    profile_model: clear_sky
+winds:
+  - id: north-wind
+    bus: 25
+    capacity_kw: 100
+    profile_model: weibull
+  - id: south-wind
+    bus: 32
+    capacity_kw: 100
+    profile_model: weibull
+batteries:
+  - id: west-storage
+    bus: 24
+    capacity_kwh: 250
+    max_charge_power_kw: 75
+    max_discharge_power_kw: 75
+    charge_efficiency: 0.95
+    discharge_efficiency: 0.95
+    min_soc: 0.1
+    max_soc: 0.9
+    initial_soc: 0.5
+  - id: east-storage
+    bus: 30
+    capacity_kwh: 250
+    max_charge_power_kw: 75
+    max_discharge_power_kw: 75
+    charge_efficiency: 0.95
+    discharge_efficiency: 0.95
+    min_soc: 0.1
+    max_soc: 0.9
+    initial_soc: 0.5
+rule_based_ems:
+  policy: renewable_first
+  battery_reserve_soc: 0.0
+```
+
+`battery_reserve_soc` defaults to `0.0` for the default `renewable_first`
+policy, allowing discharge down to each battery's configured `min_soc`; the
+component's SOC, power, and ramp limits still apply. The explicit
+`battery_reserve_first` policy and configured positive reserves can still
+intentionally preserve energy and import from the grid. Optimization repair
+now uses otherwise-available PV/wind and feasible battery discharge before
+grid import, and restores eligible shed load when supply permits. Grid import
+can remain necessary for network losses, limits, or insufficient local supply.
+These examples document device configuration and do not alter the capacities
+in the bundled scenarios.
+
 
 ## Configurable PSO convergence and repair diagnostics
 

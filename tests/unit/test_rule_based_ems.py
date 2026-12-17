@@ -195,13 +195,21 @@ def test_expired_load_restoration_uses_available_grid_import() -> None:
     assert decision.grid_import_kw == pytest.approx(50.0)
 
 
-def test_rule_dispatch_is_deterministic_and_does_not_discharge_at_reserve() -> None:
+def test_default_rule_dispatch_uses_battery_down_to_component_minimum_soc() -> None:
     first = RuleBasedEMS().dispatch(context(soc=0.2))
     second = RuleBasedEMS().dispatch(context(soc=0.2))
 
     assert first == second
-    assert first.dispatch.battery_active_kw == 0
-    assert first.dispatch.grid_import_kw == 100
+    assert first.dispatch.battery_active_kw == pytest.approx(10)
+    assert first.dispatch.grid_import_kw == pytest.approx(90)
+
+
+def test_rule_dispatch_avoids_grid_import_when_renewables_and_battery_cover_load() -> None:
+    decision = RuleBasedEMS().dispatch(context(pv=40.0))
+
+    assert decision.dispatch.pv_active_kw == pytest.approx(40.0)
+    assert decision.dispatch.battery_active_kw == pytest.approx(60.0)
+    assert decision.dispatch.grid_import_kw == 0.0
 
 
 def test_cost_aware_policy_uses_tariff_against_battery_wear() -> None:

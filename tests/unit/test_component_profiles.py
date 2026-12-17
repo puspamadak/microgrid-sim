@@ -1,8 +1,9 @@
+import pytest
+
 from gridtwin.components.load import HouseholdLoadSpec, household_load_profile
 from gridtwin.components.solar import SolarPVSpec, solar_generation_profile
 from gridtwin.components.wind import WindSourceSpec, wind_generation_profile
-from gridtwin.core.config import DERConfig, SimulationConfig
-import pytest
+from gridtwin.core.config import DERConfig, SimulationConfig, load_config
 from gridtwin.simulation.profiles import synthetic_profiles
 
 
@@ -213,6 +214,67 @@ def test_singular_aliases_combine_with_plural_device_lists() -> None:
     assert config.pv_device_ids == ("pv_1", "pv_2")
     assert config.battery_device_ids == ("battery_1", "second")
     assert synthetic_profiles(config)["pv_kw"] == (40.0, 60.0)
+
+
+def test_yaml_supports_multiple_der_and_battery_devices_on_distinct_buses(tmp_path) -> None:
+    config_path = tmp_path / "multiple-devices.yaml"
+    config_path.write_text(
+        """
+environment: ieee33
+duration_hours: 1
+timestep_minutes: 60
+random_seed: 3
+pvs:
+  - id: roof
+    bus: 18
+    capacity_kw: 100
+    generation_profile_kw: [60]
+  - id: field
+    bus: 22
+    capacity_kw: 80
+    generation_profile_kw: [40]
+winds:
+  - id: north
+    bus: 25
+    capacity_kw: 50
+    generation_profile_kw: [20]
+  - id: south
+    bus: 32
+    capacity_kw: 50
+    generation_profile_kw: [30]
+batteries:
+  - id: storage-west
+    bus: 24
+    capacity_kwh: 100
+    max_charge_power_kw: 25
+    max_discharge_power_kw: 25
+    charge_efficiency: 0.95
+    discharge_efficiency: 0.95
+    min_soc: 0.1
+    max_soc: 0.9
+    initial_soc: 0.5
+  - id: storage-east
+    bus: 30
+    capacity_kwh: 100
+    max_charge_power_kw: 25
+    max_discharge_power_kw: 25
+    charge_efficiency: 0.95
+    discharge_efficiency: 0.95
+    min_soc: 0.1
+    max_soc: 0.9
+    initial_soc: 0.5
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    profiles = synthetic_profiles(config)
+
+    assert tuple(device.bus for device in config.pv_devices) == (18, 22)
+    assert tuple(device.bus for device in config.wind_devices) == (25, 32)
+    assert tuple(device.bus for device in config.battery_devices) == (24, 30)
+    assert profiles["pv_kw"] == (100.0,)
+    assert profiles["wind_kw"] == (50.0,)
 
 
 def test_multiple_grid_sources_aggregate_limits_and_prices() -> None:

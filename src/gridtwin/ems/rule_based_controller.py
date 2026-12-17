@@ -26,7 +26,7 @@ class RuleBasedEMSConfig:
     """Thresholds and policy used by the shared rule-based strategy."""
 
     policy: RuleBasedPolicy = "renewable_first"
-    battery_reserve_soc: float = 0.2
+    battery_reserve_soc: float = 0.0
     voltage_support_low_pu: float = 0.95
     voltage_support_high_pu: float = 1.05
     line_loading_limit_percent: float = 100.0

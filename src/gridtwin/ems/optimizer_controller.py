@@ -499,71 +499,80 @@ class EMSOptimizationProblem:
             grid_export_index = int(self._indices[t]["grid_export"])
             vector[grid_import_index] = 0.0
             vector[grid_export_index] = 0.0
-            if net_demand >= 0:
-                restoration_floor = (
-                    t == 0
-                    and bool(inputs.load_first_step_min_served_fractions)
-                    and any(
-                        inputs.load_first_step_min_served_fractions[index]
-                        > (
-                            inputs.load_specs[index].min_served_fraction
-                            if inputs.load_specs
-                            else 0.0
-                        )
-                        for index in range(
-                            len(inputs.load_first_step_min_served_fractions)
-                        )
+            battery_index = int(self._indices[t]["battery_power"])
+            restoration_floor = (
+                t == 0
+                and bool(inputs.load_first_step_min_served_fractions)
+                and any(
+                    inputs.load_first_step_min_served_fractions[index]
+                    > (
+                        inputs.load_specs[index].min_served_fraction
+                        if inputs.load_specs
+                        else 0.0
+                    )
+                    for index in range(
+                        len(inputs.load_first_step_min_served_fractions)
                     )
                 )
-                if restoration_floor:
-                    for name in ("pv_used", "wind_used"):
-                        index = int(self._indices[t][name])
-                        addition = min(
-                            self.variables[index].upper_bound - vector[index],
-                            net_demand,
-                        )
-                        vector[index] += addition
-                        net_demand -= addition
-                        if net_demand <= inputs.balance_tolerance_kw:
-                            break
-                    if (
-                        net_demand > inputs.balance_tolerance_kw
-                        and inputs.conventional_generator is not None
-                    ):
-                        generator_index = int(
-                            self._indices[t]["conventional_generator"]
-                        )
-                        increase = min(
-                            max(0.0, generator_upper - vector[generator_index]),
-                            net_demand,
-                        )
-                        vector[generator_index] += increase
-                        net_demand -= increase
-                    battery_index = int(self._indices[t]["battery_power"])
-                    if net_demand > inputs.balance_tolerance_kw and vector[battery_index] < 0:
-                        charge_reduction = min(
-                            -vector[battery_index],
-                            net_demand,
-                        )
-                        vector[battery_index] += charge_reduction
-                        net_demand -= charge_reduction
-                    if net_demand > inputs.balance_tolerance_kw:
-                        discharge = min(
-                            max(0.0, p_max - vector[battery_index]),
-                            net_demand,
-                        )
-                        vector[battery_index] += discharge
-                        net_demand -= discharge
-                    if inputs.battery.inverter is not None:
-                        q_index = int(self._indices[t]["battery_q"])
-                        q_min, q_max = inputs.battery.inverter.reactive_bounds_kvar(
-                            vector[battery_index]
-                        )
-                        vector[q_index] = min(q_max, max(q_min, vector[q_index]))
+            )
+            if net_demand > inputs.balance_tolerance_kw:
+                # Use available renewable generation before relying on grid
+                # imports, even when the optimizer proposed a lower setpoint.
+                for name in ("pv_used", "wind_used"):
+                    index = int(self._indices[t][name])
+                    addition = min(
+                        max(0.0, self.variables[index].upper_bound - vector[index]),
+                        net_demand,
+                    )
+                    vector[index] += addition
+                    net_demand -= addition
+                    if net_demand <= inputs.balance_tolerance_kw:
+                        break
+                if (
+                    restoration_floor
+                    and net_demand > inputs.balance_tolerance_kw
+                    and inputs.conventional_generator is not None
+                ):
+                    generator_index = int(
+                        self._indices[t]["conventional_generator"]
+                    )
+                    increase = min(
+                        max(0.0, generator_upper - vector[generator_index]),
+                        net_demand,
+                    )
+                    vector[generator_index] += increase
+                    net_demand -= increase
+                # Preserve charging when it fits, but remove it before
+                # importing or shedding load to cover an avoidable deficit.
+                if net_demand > inputs.balance_tolerance_kw and vector[battery_index] < 0:
+                    charge_reduction = min(-vector[battery_index], net_demand)
+                    vector[battery_index] += charge_reduction
+                    net_demand -= charge_reduction
+                if net_demand > inputs.balance_tolerance_kw:
+                    discharge = min(
+                        max(0.0, p_max - vector[battery_index]),
+                        net_demand,
+                    )
+                    vector[battery_index] += discharge
+                    net_demand -= discharge
+                if inputs.battery.inverter is not None:
+                    q_index = int(self._indices[t]["battery_q"])
+                    q_min, q_max = inputs.battery.inverter.reactive_bounds_kvar(
+                        vector[battery_index]
+                    )
+                    vector[q_index] = min(q_max, max(q_min, vector[q_index]))
+            if net_demand >= 0:
                 import_limit = 0.0 if inputs.islanded else inputs.grid_import_limit_kw
                 # Restore previously shed load before adding new involuntary
-                # shedding whenever generation or unused grid capacity permits.
-                restore_budget = max(0.0, import_limit - net_demand)
+                # shedding whenever local generation or grid capacity permits.
+                renewable_indices = tuple(
+                    int(self._indices[t][name]) for name in ("pv_used", "wind_used")
+                )
+                restore_budget = max(0.0, import_limit - net_demand) + sum(
+                    max(0.0, self.variables[index].upper_bound - vector[index])
+                    for index in renewable_indices
+                )
+                restore_budget += max(0.0, p_max - vector[battery_index])
                 for priority in reversed(order):
                     if restore_budget <= inputs.balance_tolerance_kw:
                         break
@@ -573,14 +582,41 @@ class EMSOptimizationProblem:
                         restore_budget,
                     )
                     vector[index] -= restored
-                    restore_budget -= restored
                     net_demand += restored
+                    remaining = restored
+                    for source_index in renewable_indices:
+                        addition = min(
+                            max(
+                                0.0,
+                                self.variables[source_index].upper_bound
+                                - vector[source_index],
+                            ),
+                            remaining,
+                        )
+                        vector[source_index] += addition
+                        net_demand -= addition
+                        remaining -= addition
+                        if remaining <= inputs.balance_tolerance_kw:
+                            break
+                    if remaining > inputs.balance_tolerance_kw:
+                        discharge = min(
+                            max(0.0, p_max - vector[battery_index]),
+                            remaining,
+                        )
+                        vector[battery_index] += discharge
+                        net_demand -= discharge
+                    restore_budget -= restored
+                if inputs.battery.inverter is not None:
+                    q_index = int(self._indices[t]["battery_q"])
+                    q_min, q_max = inputs.battery.inverter.reactive_bounds_kvar(
+                        vector[battery_index]
+                    )
+                    vector[q_index] = min(q_max, max(q_min, vector[q_index]))
                 vector[grid_import_index] = min(net_demand, import_limit)
                 shortage = net_demand - vector[grid_import_index]
                 # Do not charge the battery from scarce supply while shedding
                 # load. Charging remains available when it does not create a
                 # supply shortfall.
-                battery_index = int(self._indices[t]["battery_power"])
                 if shortage > inputs.balance_tolerance_kw and vector[battery_index] < 0:
                     charge_reduction = min(-vector[battery_index], shortage)
                     vector[battery_index] += charge_reduction

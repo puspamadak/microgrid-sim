@@ -403,7 +403,7 @@ class RuleBasedEMSRunConfig(BaseModel):
         "islanded_emergency",
         "voltage_support",
     ] = "renewable_first"
-    battery_reserve_soc: float = Field(default=0.2, ge=0, le=1)
+    battery_reserve_soc: float = Field(default=0.0, ge=0, le=1)
     voltage_support_low_pu: float = Field(default=0.95, gt=0)
     voltage_support_high_pu: float = Field(default=1.05, gt=0)
     line_loading_limit_percent: float = Field(default=100.0, gt=0)

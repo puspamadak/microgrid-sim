@@ -216,7 +216,7 @@ def test_optimizer_repairs_candidates_before_scoring_and_preserves_selected_disp
     )
 
 
-def test_repair_reduces_battery_charging_before_shortage_shedding() -> None:
+def test_repair_reduces_battery_charging_and_discharges_before_shedding() -> None:
     context = replace(
         ems_context(),
         operating_mode=OperatingMode.ISLANDED,
@@ -238,8 +238,77 @@ def test_repair_reduces_battery_charging_before_shortage_shedding() -> None:
     repaired = problem.repair(candidate)
     dispatch = problem.decode(repaired)
 
-    assert dispatch.battery_power_kw[0] == pytest.approx(0.0)
-    assert sum(profile[0] for profile in dispatch.load_shed_by_priority_kw) > 0.0
+    assert dispatch.battery_power_kw[0] == pytest.approx(4.0)
+    assert sum(
+        profile[0] for profile in dispatch.load_shed_by_priority_kw
+    ) == pytest.approx(0.0)
+
+
+def test_optimizer_uses_available_renewables_and_battery_before_grid_import() -> None:
+    base = ems_context()
+    load = base.load_specs[0].model_copy(update={
+        "active_power_kw": 10.0,
+        "min_served_fraction": 0.0,
+    })
+    context = replace(
+        base,
+        loads=(LoadDispatchSetpoint("load", 10.0, 0.0),),
+        load_specs=(load,),
+        pv_available_kw=6.0,
+        wind_available_kw=1.0,
+        grid_import_limit_kw=20.0,
+    )
+    controller = OptimizationEMSController(
+        algorithm="pso",
+        random_seed=61,
+        population_size=6,
+        iterations=2,
+        horizon_steps=1,
+    )
+
+    decision = controller.dispatch(context).dispatch
+
+    assert decision.loads[0].served_fraction == pytest.approx(1.0)
+    assert decision.pv_active_kw == pytest.approx(6.0)
+    assert decision.wind_active_kw == pytest.approx(1.0)
+    assert decision.battery_active_kw == pytest.approx(3.0)
+    assert decision.grid_import_kw == 0.0
+
+
+def test_repair_restores_shed_load_from_unused_local_resources() -> None:
+    base = ems_context()
+    load = base.load_specs[0].model_copy(update={
+        "active_power_kw": 10.0,
+        "min_served_fraction": 0.0,
+    })
+    context = replace(
+        base,
+        operating_mode=OperatingMode.ISLANDED,
+        loads=(LoadDispatchSetpoint("load", 10.0, 0.0),),
+        load_specs=(load,),
+        pv_available_kw=6.0,
+        wind_available_kw=1.0,
+        grid_available=False,
+        grid_import_limit_kw=0.0,
+        grid_export_limit_kw=0.0,
+    )
+    problem = EMSOptimizationProblem(OptimizationEMSController._problem(context, 1))
+    candidate = list(problem.bounds[0])
+    shed_index = next(
+        index for index, variable in enumerate(problem.variables)
+        if variable.name == "load_shed_priority_0[0]"
+    )
+    candidate[shed_index] = 4.0
+
+    dispatch = problem.decode(problem.repair(candidate))
+
+    assert sum(
+        profile[0] for profile in dispatch.load_shed_by_priority_kw
+    ) == pytest.approx(0.0)
+    assert dispatch.pv_used_kw[0] == pytest.approx(6.0)
+    assert dispatch.wind_used_kw[0] == pytest.approx(1.0)
+    assert dispatch.battery_power_kw[0] == pytest.approx(3.0)
+    assert dispatch.grid_import_kw[0] == 0.0
 
 
 def test_optimization_controller_integrates_with_physical_simulation() -> None:
