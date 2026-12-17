@@ -3,14 +3,34 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from math import isfinite
-from typing import Protocol, TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from gridtwin.components.reactive import ReactiveDispatchResult
 from gridtwin.network.validation import _validate_bus
 
 if TYPE_CHECKING:
     from gridtwin.network.ieee33 import IEEE33Config
+
+
+class NetworkSolveStatus(str, Enum):
+    """Distinguish numerical power-flow convergence from constraint feasibility."""
+
+    CONVERGED_FEASIBLE = "CONVERGED_FEASIBLE"
+    CONVERGED_INFEASIBLE = "CONVERGED_INFEASIBLE"
+    NON_CONVERGED = "NON_CONVERGED"
+
+
+class RecoveryTerminationReason(str, Enum):
+    """Explicit outcome for AC-driven dispatch recovery."""
+
+    CONSTRAINTS_SATISFIED = "constraints_satisfied"
+    ITERATION_LIMIT_REACHED = "iteration_limit_reached"
+    NO_IMPROVING_INTERVENTION = "no_improving_intervention"
+    NO_SHEDDABLE_LOAD_REMAINING = "no_sheddable_load_remaining"
+    POWER_FLOW_NON_CONVERGENCE = "power_flow_non_convergence"
+    INTERVENTION_FAILED = "intervention_failed"
 
 
 def _finite_measurement(value: float | None, scale: float = 1.0) -> float | None:
@@ -166,8 +186,21 @@ class PowerFlowSnapshot:
     requested_grid_export_kw: float | None = None
 
     @property
+    def thermal_feasibility_evaluated(self) -> bool:
+        return any(line.rated_current_a is not None for line in self.lines)
+
+    @property
     def feasible(self) -> bool:
-        return self.topology_valid and not self.constraint_violations
+        enforced_violations = (
+            self.constraint_violations
+            if self.thermal_feasibility_evaluated
+            else tuple(
+                item
+                for item in self.constraint_violations
+                if item.kind != "thermal_overload"
+            )
+        )
+        return self.topology_valid and not enforced_violations
 
 
 @dataclass(frozen=True)
@@ -183,6 +216,16 @@ class NetworkResult:
     @property
     def feasible(self) -> bool:
         return self.converged and all(snapshot.feasible for snapshot in self.snapshots)
+
+    @property
+    def status(self) -> NetworkSolveStatus:
+        if not self.converged:
+            return NetworkSolveStatus.NON_CONVERGED
+        return (
+            NetworkSolveStatus.CONVERGED_FEASIBLE
+            if self.feasible
+            else NetworkSolveStatus.CONVERGED_INFEASIBLE
+        )
 
 
 class PowerFlowConvergenceError(RuntimeError):

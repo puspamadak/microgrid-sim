@@ -5,28 +5,36 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import platform
 import shutil
 from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
-import platform
 from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
 from gridtwin import __version__
-from gridtwin.core.config import FaultEventConfig, SimulationConfig, SwitchingEventConfig
-from gridtwin.core.provenance import git_commit_sha
 from gridtwin.components.battery import aggregate_battery_spec
 from gridtwin.components.inverter import InverterSpec
 from gridtwin.components.solar import SolarPVSpec
 from gridtwin.components.wind import WindSourceSpec
-from gridtwin.ems.rule_based_controller import RuleBasedEMS, RuleBasedEMSConfig
+from gridtwin.core.config import FaultEventConfig, SimulationConfig, SwitchingEventConfig
+from gridtwin.core.operating import (
+    FaultEvent,
+    GridModeEvent,
+    OperatingConstraintViolation,
+    OperatingModeError,
+)
+from gridtwin.core.provenance import git_commit_sha
+from gridtwin.core.types import MicrogridInput, SimulationResult
 from gridtwin.ems.optimization_controller import OptimizationEMSController
-from gridtwin.optimization.reconfiguration import (
-    NetworkReconfigurationOptimizer,
-    SwitchPlanEvaluation,
+from gridtwin.ems.rule_based_controller import RuleBasedEMS, RuleBasedEMSConfig
+from gridtwin.network.base import (
+    NetworkLoadProfile,
+    NetworkSolveStatus,
+    RecoveryTerminationReason,
 )
 from gridtwin.network.ieee33 import (
     BatteryConfig,
@@ -34,25 +42,21 @@ from gridtwin.network.ieee33 import (
     IEEE33Config,
     NetworkInput,
     PandapowerIEEE33Simulator,
-    PVConfig,
     PowerFlowConvergenceError,
+    PVConfig,
     STATCOMConfig,
-    WindConfig,
     SwitchingConfig,
     SwitchingEvent,
+    WindConfig,
 )
-from gridtwin.network.base import NetworkLoadProfile
 from gridtwin.network.topology import SwitchAction, SwitchingOperationError
-from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
-from gridtwin.core.types import MicrogridInput, SimulationResult
-from gridtwin.simulation.profiles import synthetic_profiles
-from gridtwin.reporting.report import RESULT_SCHEMA_VERSION, build_simulation_summary
-from gridtwin.core.operating import (
-    FaultEvent,
-    GridModeEvent,
-    OperatingConstraintViolation,
-    OperatingModeError,
+from gridtwin.optimization.reconfiguration import (
+    NetworkReconfigurationOptimizer,
+    SwitchPlanEvaluation,
 )
+from gridtwin.reporting.report import RESULT_SCHEMA_VERSION, build_simulation_summary
+from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
+from gridtwin.simulation.profiles import synthetic_profiles
 
 logger = logging.getLogger(__name__)
 
@@ -762,15 +766,102 @@ def _apply_ac_interventions(
     simulation: SimulationResult,
     snapshots: tuple[Any, ...],
 ) -> tuple[SimulationResult, bool]:
-    """Apply one explicit AC-driven renewable curtailment or weighted shed step."""
+    """Apply one AC-driven renewable adjustment or weighted load-shedding step."""
     unserved = list(simulation.unserved_load_kw)
-    pv = list(simulation.pv_generation_kw)
-    wind = list(simulation.wind_generation_kw)
-    pv_curtailed = list(simulation.pv_curtailed_kw)
-    wind_curtailed = list(simulation.wind_curtailed_kw)
+    pv = list(
+        simulation.pv_generation_kw or (0.0,) * config.time_steps
+    )
+    wind = list(
+        simulation.wind_generation_kw or (0.0,) * config.time_steps
+    )
+    pv_curtailed = list(
+        simulation.pv_curtailed_kw or (0.0,) * config.time_steps
+    )
+    wind_curtailed = list(
+        simulation.wind_curtailed_kw or (0.0,) * config.time_steps
+    )
     shedding = [list(row) for row in simulation.load_shedding_kw]
     served = [list(row) for row in simulation.load_served_fraction]
+    pv_by_device = [
+        list(profile)
+        for profile in (
+            simulation.pv_generation_by_device
+            or _split_profile(tuple(pv), config.pv_devices)
+        )
+    ]
+    wind_by_device = [
+        list(profile)
+        for profile in (
+            simulation.wind_generation_by_device
+            or _split_profile(tuple(wind), config.wind_devices)
+        )
+    ]
     changed = False
+
+    def adjust_renewable(
+        kind: str,
+        step: int,
+        *,
+        increase: bool,
+        amount_kw: float,
+        target_buses: tuple[int, ...] = (),
+    ) -> float:
+        output, curtailed, devices, by_device, aggregate_key, device_key = (
+            (pv, pv_curtailed, config.pv_devices, pv_by_device, "pv_kw", "pv_profiles_kw")
+            if kind == "pv"
+            else (
+                wind,
+                wind_curtailed,
+                config.wind_devices,
+                wind_by_device,
+                "wind_kw",
+                "wind_profiles_kw",
+            )
+        )
+        aggregate_available = profiles.get(aggregate_key, tuple(output))[step]
+        if not devices:
+            headroom = (
+                max(0.0, aggregate_available - output[step])
+                if increase else output[step]
+            )
+            adjustment = min(amount_kw, headroom)
+            output[step] += adjustment if increase else -adjustment
+            curtailed[step] = max(0.0, aggregate_available - output[step])
+            return adjustment
+
+        device_availability = profiles.get(device_key, ())
+        if len(device_availability) != len(devices):
+            device_availability = _split_profile(
+                profiles.get(aggregate_key, tuple(output)), devices
+            )
+        order = sorted(
+            range(len(devices)),
+            key=lambda index: (
+                0 if devices[index].bus in target_buses else 1,
+                min(
+                    (abs(devices[index].bus - bus) for bus in target_buses),
+                    default=0,
+                ),
+                index,
+            ),
+        )
+        remaining = amount_kw
+        adjusted = 0.0
+        for index in order:
+            current = by_device[index][step]
+            headroom = (
+                max(0.0, device_availability[index][step] - current)
+                if increase else current
+            )
+            delta = min(remaining, headroom)
+            by_device[index][step] += delta if increase else -delta
+            adjusted += delta
+            remaining -= delta
+            if remaining <= 1e-9:
+                break
+        output[step] += adjusted if increase else -adjusted
+        curtailed[step] = max(0.0, aggregate_available - output[step])
+        return adjusted
 
     for step, snapshot in enumerate(snapshots):
         kinds = {item.kind for item in snapshot.constraint_violations}
@@ -784,21 +875,28 @@ def _apply_ac_interventions(
                 ),
                 default=0.0,
             )
-            for output, curtailed in (
-                (wind, wind_curtailed),
-                (pv, pv_curtailed),
-            ):
-                if output[step] <= 1e-9:
-                    continue
-                reduction = (
-                    min(output[step], export_excess)
-                    if export_excess > 0
-                    else output[step] * 0.05
+            target_buses = tuple(
+                item.element
+                for item in snapshot.constraint_violations
+                if item.kind == "overvoltage"
+            )
+            for kind in ("wind", "pv"):
+                available_output = (
+                    wind[step] if kind == "wind" else pv[step]
                 )
-                if reduction <= 1e-9:
+                reduction = (
+                    min(available_output, export_excess)
+                    if export_excess > 0
+                    else available_output * 0.05
+                )
+                if adjust_renewable(
+                    kind,
+                    step,
+                    increase=False,
+                    amount_kw=reduction,
+                    target_buses=target_buses,
+                ) <= 1e-9:
                     continue
-                output[step] -= reduction
-                curtailed[step] += reduction
                 changed = True
                 break
             continue
@@ -819,6 +917,41 @@ def _apply_ac_interventions(
         )
         if not shed_relevant:
             continue
+        if kinds.intersection(
+            {"undervoltage", "thermal_overload", "grid_import_limit"}
+        ):
+            target_buses = tuple(
+                item.element
+                for item in snapshot.constraint_violations
+                if item.kind == "undervoltage"
+            )
+            renewable_redispatched = False
+            for kind in ("pv", "wind"):
+                available = profiles.get(
+                    "pv_kw" if kind == "pv" else "wind_kw",
+                    (),
+                )
+                if step >= len(available):
+                    continue
+                current = pv[step] if kind == "pv" else wind[step]
+                headroom = (
+                    max(0.0, available[step] - current)
+                )
+                if headroom <= 1e-9:
+                    continue
+                adjusted = adjust_renewable(
+                    kind,
+                    step,
+                    increase=True,
+                    amount_kw=headroom,
+                    target_buses=target_buses,
+                )
+                if adjusted > 1e-9:
+                    changed = True
+                    renewable_redispatched = True
+                    break
+            if renewable_redispatched:
+                continue
         if config.loads:
             if not shedding:
                 shedding = [[0.0 for _ in config.loads] for _ in range(config.time_steps)]
@@ -841,10 +974,28 @@ def _apply_ac_interventions(
                     - _demand_response_reduction_kw(simulation, load.id, step),
                 )
                 reduction_fraction = min(0.05, fraction - load.min_served_fraction)
+                served_after_intervention = fraction - reduction_fraction
+                maximum_duration = load.max_interruption_duration_hours
+                if (
+                    maximum_duration is not None
+                    and served_after_intervention
+                    < load.max_served_fraction - 1e-9
+                ):
+                    elapsed_hours = 0.0
+                    for prior_step in range(step - 1, -1, -1):
+                        if (
+                            served[prior_step][load_index]
+                            >= load.max_served_fraction - 1e-9
+                        ):
+                            break
+                        elapsed_hours += config.timestep_minutes / 60.0
+                    proposed_duration = elapsed_hours + config.timestep_minutes / 60.0
+                    if proposed_duration > maximum_duration + 1e-9:
+                        continue
                 reduction_kw = demand_after_dr * reduction_fraction
                 if reduction_kw <= 1e-9:
                     continue
-                served[step][load_index] -= reduction_fraction
+                served[step][load_index] = served_after_intervention
                 shedding[step][load_index] += reduction_kw
                 unserved[step] += reduction_kw
                 changed = True
@@ -866,6 +1017,14 @@ def _apply_ac_interventions(
             wind_generation_kw=tuple(wind),
             pv_curtailed_kw=tuple(pv_curtailed),
             wind_curtailed_kw=tuple(wind_curtailed),
+            pv_generation_by_device=(
+                tuple(tuple(row) for row in pv_by_device)
+                if config.pv_devices else simulation.pv_generation_by_device
+            ),
+            wind_generation_by_device=(
+                tuple(tuple(row) for row in wind_by_device)
+                if config.wind_devices else simulation.wind_generation_by_device
+            ),
             load_shedding_kw=tuple(tuple(row) for row in shedding),
             load_served_fraction=tuple(tuple(row) for row in served),
         ),
@@ -886,6 +1045,26 @@ def _synchronize_simulation_from_network(
     served_load = list(simulation.served_load_kw)
     pv = list(simulation.pv_generation_kw)
     wind = list(simulation.wind_generation_kw)
+    pv_curtailed = list(
+        simulation.pv_curtailed_kw or (0.0,) * config.time_steps
+    )
+    wind_curtailed = list(
+        simulation.wind_curtailed_kw or (0.0,) * config.time_steps
+    )
+    pv_by_device = [
+        list(profile)
+        for profile in (
+            simulation.pv_generation_by_device
+            or _split_profile(tuple(pv), config.pv_devices)
+        )
+    ]
+    wind_by_device = [
+        list(profile)
+        for profile in (
+            simulation.wind_generation_by_device
+            or _split_profile(tuple(wind), config.wind_devices)
+        )
+    ]
     battery = list(simulation.battery_power_kw)
     pv_q = list(simulation.pv_reactive_kvar)
     wind_q = list(simulation.wind_reactive_kvar)
@@ -903,6 +1082,9 @@ def _synchronize_simulation_from_network(
         dispatch_by_kind: dict[str, list[Any]] = {}
         for result in snapshot.reactive_dispatch:
             dispatch_by_kind.setdefault(result.device_kind, []).append(result)
+        dispatch_by_id = {
+            result.device_id: result for result in snapshot.reactive_dispatch
+        }
         for kind, profile in (
             ("pv", pv), ("wind", wind), ("battery", battery),
         ):
@@ -915,6 +1097,14 @@ def _synchronize_simulation_from_network(
             actual = dispatch_by_kind.get(kind, ())
             if actual:
                 profile[step] = sum(item.applied_reactive_kvar for item in actual)
+        for device_ids, values in (
+            (config.pv_device_ids, pv_by_device),
+            (config.wind_device_ids, wind_by_device),
+        ):
+            for index, device_id in enumerate(device_ids):
+                result = dispatch_by_id.get(device_id)
+                if result is not None:
+                    values[index][step] = result.active_power_kw
         if config.statcoms:
             if not statcom_q:
                 statcom_q = [[0.0] * config.time_steps for _ in config.statcoms]
@@ -965,6 +1155,14 @@ def _synchronize_simulation_from_network(
             - snapshot.total_active_losses_kw
         )
 
+    for step in range(min(config.time_steps, len(pv))):
+        pv_available = profiles.get("pv_kw", ())
+        if step < len(pv_available):
+            pv_curtailed[step] = max(0.0, pv_available[step] - pv[step])
+        wind_available = profiles.get("wind_kw", ())
+        if step < len(wind_available):
+            wind_curtailed[step] = max(0.0, wind_available[step] - wind[step])
+
     operating_violations = list(simulation.operating_constraint_violations)
     if (
         config.loads
@@ -1006,6 +1204,16 @@ def _synchronize_simulation_from_network(
         served_load_kw=tuple(served_load),
         pv_generation_kw=tuple(pv),
         wind_generation_kw=tuple(wind),
+        pv_curtailed_kw=tuple(pv_curtailed),
+        wind_curtailed_kw=tuple(wind_curtailed),
+        pv_generation_by_device=(
+            tuple(tuple(row) for row in pv_by_device)
+            if config.pv_devices else simulation.pv_generation_by_device
+        ),
+        wind_generation_by_device=(
+            tuple(tuple(row) for row in wind_by_device)
+            if config.wind_devices else simulation.wind_generation_by_device
+        ),
         battery_power_kw=tuple(battery),
         pv_reactive_kvar=tuple(pv_q),
         wind_reactive_kvar=tuple(wind_q),
@@ -1015,6 +1223,181 @@ def _synchronize_simulation_from_network(
         power_balance_error_kw=tuple(balance),
         operating_constraint_violations=tuple(operating_violations),
     )
+
+
+def _enforced_network_violations(snapshot: Any) -> tuple[Any, ...]:
+    thermal_evaluated = any(
+        line.rated_current_a is not None for line in snapshot.lines
+    )
+    return tuple(
+        item
+        for item in snapshot.constraint_violations
+        if thermal_evaluated or item.kind != "thermal_overload"
+    )
+
+
+def _network_snapshot_feasible(snapshot: Any) -> bool:
+    return snapshot.topology_valid and not _enforced_network_violations(snapshot)
+
+
+def _network_violation_score(snapshots: tuple[Any, ...]) -> float:
+    score = 0.0
+    for snapshot in snapshots:
+        if not snapshot.topology_valid:
+            score += 1.0
+        for item in _enforced_network_violations(snapshot):
+            score += max(0.0, item.excess) / max(abs(item.limit), 1.0)
+    return score
+
+
+def _violation_details(snapshot: Any) -> list[dict[str, Any]]:
+    return [
+        {
+            "kind": item.kind,
+            "element": item.element,
+            "measured": item.measured,
+            "limit": item.limit,
+            "excess": item.excess,
+        }
+        for item in _enforced_network_violations(snapshot)
+    ]
+
+
+def _recovery_intervention_details(
+    config: SimulationConfig,
+    profiles: dict[str, tuple[float, ...]],
+    before: SimulationResult,
+    after: SimulationResult,
+) -> dict[int, list[dict[str, Any]]]:
+    details: dict[int, list[dict[str, Any]]] = {}
+    for step in range(config.time_steps):
+        step_details: list[dict[str, Any]] = []
+        if config.loads and before.load_served_fraction and after.load_served_fraction:
+            for index, load in enumerate(config.loads):
+                old_fraction = before.load_served_fraction[step][index]
+                new_fraction = after.load_served_fraction[step][index]
+                if new_fraction >= old_fraction - 1e-12:
+                    continue
+                demand_after_dr = max(
+                    0.0,
+                    profiles["load_profiles_kw"][index][step]
+                    - _demand_response_reduction_kw(before, load.id, step),
+                )
+                step_details.append({
+                    "kind": "load_shedding",
+                    "load_id": load.id,
+                    "served_fraction_before": old_fraction,
+                    "served_fraction_after": new_fraction,
+                    "reduction_kw": demand_after_dr * (old_fraction - new_fraction),
+                    "outcome": "applied",
+                })
+        else:
+            reduction = after.unserved_load_kw[step] - before.unserved_load_kw[step]
+            if reduction > 1e-9:
+                step_details.append({
+                    "kind": "load_shedding",
+                    "reduction_kw": reduction,
+                    "outcome": "applied",
+                })
+        for label, old_profile, new_profile in (
+            ("pv", before.pv_generation_kw, after.pv_generation_kw),
+            ("wind", before.wind_generation_kw, after.wind_generation_kw),
+        ):
+            old_value = old_profile[step] if step < len(old_profile) else 0.0
+            new_value = new_profile[step] if step < len(new_profile) else 0.0
+            change = new_value - old_value
+            if change > 1e-9:
+                step_details.append({
+                    "kind": "renewable_redispatch",
+                    "resource": label,
+                    "increase_kw": change,
+                    "outcome": "applied",
+                })
+            elif change < -1e-9:
+                step_details.append({
+                    "kind": "renewable_curtailment",
+                    "resource": label,
+                    "reduction_kw": -change,
+                    "outcome": "applied",
+                })
+        if step_details:
+            details[step] = step_details
+    return details
+
+
+def _has_recovery_action(
+    config: SimulationConfig,
+    profiles: dict[str, tuple[float, ...]],
+    simulation: SimulationResult,
+    snapshot: Any,
+) -> tuple[bool, bool]:
+    """Return whether any action exists and whether it requires load shedding."""
+    kinds = {item.kind for item in _enforced_network_violations(snapshot)}
+    if kinds & {"overvoltage", "grid_export_limit"} and (
+        simulation.pv_generation_kw[snapshot.step] > 1e-9
+        or simulation.wind_generation_kw[snapshot.step] > 1e-9
+    ):
+        return True, False
+    shedding_kinds = {
+        "undervoltage",
+        "thermal_overload",
+        "grid_import_limit",
+        "grid_forming_reactive_limit",
+        "grid_forming_apparent_power",
+        "grid_forming_source_limit",
+    }
+    if not kinds.intersection(shedding_kinds):
+        return False, False
+    step = snapshot.step
+    for kind, current in (
+        ("pv", simulation.pv_generation_kw[step]),
+        ("wind", simulation.wind_generation_kw[step]),
+    ):
+        available = profiles.get(f"{kind}_kw", ())
+        if step < len(available) and available[step] > current + 1e-9:
+            return True, False
+    if not config.loads:
+        return (
+            profiles["load_kw"][step] - simulation.unserved_load_kw[step] > 1e-9,
+            True,
+        )
+    served = (
+        simulation.load_served_fraction[step]
+        if step < len(simulation.load_served_fraction)
+        else (1.0,) * len(config.loads)
+    )
+    available = False
+    for index, load in enumerate(config.loads):
+        if (
+            not load.interruptible
+            or served[index] <= load.min_served_fraction + 1e-9
+        ):
+            continue
+        reduction_fraction = min(
+            0.05, served[index] - load.min_served_fraction
+        )
+        if (
+            load.max_interruption_duration_hours is not None
+            and served[index] - reduction_fraction
+            < load.max_served_fraction - 1e-9
+        ):
+            elapsed_hours = 0.0
+            for prior_step in range(step - 1, -1, -1):
+                if (
+                    simulation.load_served_fraction[prior_step][index]
+                    >= load.max_served_fraction - 1e-9
+                ):
+                    break
+                elapsed_hours += config.timestep_minutes / 60.0
+            proposed_duration = elapsed_hours + config.timestep_minutes / 60.0
+            if (
+                proposed_duration
+                > load.max_interruption_duration_hours + 1e-9
+            ):
+                continue
+        available = True
+        break
+    return available, True
 
 
 def _power_flow(
@@ -1053,17 +1436,61 @@ def _power_flow(
         snapshots = error.snapshots
     else:
         snapshots = network_result.snapshots
+        if not network_result.converged:
+            failure = PowerFlowConvergenceError(
+                0, "network simulator returned a non-converged result"
+            )
+            snapshots = ()
+
+    initial_snapshots = snapshots
+    recovery_attempted_by_step = [False] * config.time_steps
+    recovery_iterations_by_step = [0] * config.time_steps
+    recovery_interventions_by_step: list[list[dict[str, Any]]] = [
+        [] for _ in range(config.time_steps)
+    ]
+    recovery_termination_reason: RecoveryTerminationReason | None = None
 
     # AC interventions change the authoritative load or generation dispatch,
     # then rerun the same network with those updated per-interval profiles.
-    for _ in range(20):
+    for iteration in range(20):
         if failure is not None:
+            recovery_termination_reason = (
+                RecoveryTerminationReason.POWER_FLOW_NON_CONVERGENCE
+            )
             break
+        if snapshots and all(_network_snapshot_feasible(item) for item in snapshots):
+            recovery_termination_reason = RecoveryTerminationReason.CONSTRAINTS_SATISFIED
+            break
+        previous_simulation = simulation
+        previous_snapshots = snapshots
         adjusted_simulation, changed = _apply_ac_interventions(
             config, profiles, simulation, snapshots
         )
         if not changed:
+            actions = [
+                _has_recovery_action(config, profiles, simulation, snapshot)
+                for snapshot in snapshots
+                if not _network_snapshot_feasible(snapshot)
+            ]
+            if any(needs_shedding for _, needs_shedding in actions) and not any(
+                available and needs_shedding
+                for available, needs_shedding in actions
+            ):
+                recovery_termination_reason = (
+                    RecoveryTerminationReason.NO_SHEDDABLE_LOAD_REMAINING
+                )
+            else:
+                recovery_termination_reason = (
+                    RecoveryTerminationReason.INTERVENTION_FAILED
+                )
             break
+        intervention_details = _recovery_intervention_details(
+            config, profiles, simulation, adjusted_simulation
+        )
+        for step, details in intervention_details.items():
+            recovery_attempted_by_step[step] = True
+            recovery_iterations_by_step[step] += 1
+            recovery_interventions_by_step[step].extend(details)
         simulation = adjusted_simulation
         network_input, adjusted_config = map_dispatch_to_ieee33(
             config, profiles, simulation
@@ -1077,18 +1504,59 @@ def _power_flow(
         ) as error:
             failure = error
             snapshots = error.snapshots
+            for details in intervention_details.values():
+                for detail in details:
+                    detail["outcome"] = "applied_power_flow_non_converged"
+            recovery_termination_reason = (
+                RecoveryTerminationReason.POWER_FLOW_NON_CONVERGENCE
+            )
             break
         snapshots = adjusted_network_result.snapshots
+        if not adjusted_network_result.converged:
+            failure = PowerFlowConvergenceError(
+                0, "network simulator returned a non-converged recovery result"
+            )
+            snapshots = ()
+            for details in intervention_details.values():
+                for detail in details:
+                    detail["outcome"] = "applied_power_flow_non_converged"
+            recovery_termination_reason = (
+                RecoveryTerminationReason.POWER_FLOW_NON_CONVERGENCE
+            )
+            break
+        if snapshots and all(_network_snapshot_feasible(item) for item in snapshots):
+            recovery_termination_reason = RecoveryTerminationReason.CONSTRAINTS_SATISFIED
+            break
+        if _network_violation_score(snapshots) >= (
+            _network_violation_score(previous_snapshots) - 1e-9
+        ):
+            simulation = previous_simulation
+            snapshots = previous_snapshots
+            for details in intervention_details.values():
+                for detail in details:
+                    detail["outcome"] = "rolled_back_no_improvement"
+            recovery_termination_reason = (
+                RecoveryTerminationReason.NO_IMPROVING_INTERVENTION
+            )
+            break
+        if iteration == 19:
+            recovery_termination_reason = (
+                RecoveryTerminationReason.ITERATION_LIMIT_REACHED
+            )
 
+    if recovery_termination_reason is None:
+        recovery_termination_reason = (
+            RecoveryTerminationReason.ITERATION_LIMIT_REACHED
+        )
+
+    initial_violations_by_step = {
+        snapshot.step: _violation_details(snapshot)
+        for snapshot in initial_snapshots
+    }
     coordinated_load_scale = (
         (1.0,)
         if config.loads
         else _served_load_scale(profiles, simulation, base_load)
-    )
-    thermal_assessment_available = any(
-        line.rated_current_a is not None
-        for snapshot in snapshots
-        for line in snapshot.lines
     )
     simulation = _synchronize_simulation_from_network(
         config, profiles, simulation, snapshots
@@ -1129,18 +1597,81 @@ def _power_flow(
             - network_load_kvar
             - snapshot.total_reactive_losses_kvar
         )
-        violations = [
-            {
-                "kind": item.kind,
-                "element": item.element,
-                "measured": item.measured,
-                "limit": item.limit,
-                "excess": item.excess,
-            }
-            for item in snapshot.constraint_violations
-            if thermal_assessment_available or item.kind != "thermal_overload"
-        ]
-        constraint_feasible = snapshot.topology_valid and not violations
+        violations = _violation_details(snapshot)
+        thermal_assessment_available = any(
+            line.rated_current_a is not None for line in snapshot.lines
+        )
+        solve_status = (
+            NetworkSolveStatus.CONVERGED_FEASIBLE
+            if _network_snapshot_feasible(snapshot)
+            else NetworkSolveStatus.CONVERGED_INFEASIBLE
+        )
+        constraint_feasible = (
+            solve_status is NetworkSolveStatus.CONVERGED_FEASIBLE
+        )
+        requested_after_dr = (
+            sum(
+                max(
+                    0.0,
+                    profiles["load_profiles_kw"][index][step]
+                    - _demand_response_reduction_kw(simulation, load.id, step),
+                )
+                for index, load in enumerate(config.loads)
+            )
+            if config.loads
+            else profiles["load_kw"][step]
+        )
+        final_served_fraction = (
+            1.0
+            if requested_after_dr <= 1e-12
+            else max(
+                0.0,
+                min(1.0, simulation.served_load_kw[step] / requested_after_dr),
+            )
+        )
+        initial_violations = initial_violations_by_step.get(step, [])
+        final_dispatch_state = {
+            "pv_active_kw": simulation.pv_generation_kw[step],
+            "pv_reactive_kvar": (
+                simulation.pv_reactive_kvar[step]
+                if simulation.pv_reactive_kvar else 0.0
+            ),
+            "wind_active_kw": simulation.wind_generation_kw[step],
+            "wind_reactive_kvar": (
+                simulation.wind_reactive_kvar[step]
+                if simulation.wind_reactive_kvar else 0.0
+            ),
+            "battery_active_kw": simulation.battery_power_kw[step],
+            "battery_reactive_kvar": (
+                simulation.battery_reactive_kvar[step]
+                if simulation.battery_reactive_kvar else 0.0
+            ),
+            "statcom_reactive_kvar": (
+                {
+                    item.id: simulation.statcom_reactive_kvar[index][step]
+                    for index, item in enumerate(config.statcoms)
+                }
+                if simulation.statcom_reactive_kvar else {}
+            ),
+            "requested_grid_import_kw": snapshot.requested_grid_import_kw,
+            "actual_grid_import_kw": simulation.grid_import_kw[step],
+            "actual_grid_export_kw": simulation.grid_export_kw[step],
+            "load_served_fraction": (
+                {
+                    load.id: simulation.load_served_fraction[step][index]
+                    for index, load in enumerate(config.loads)
+                }
+                if simulation.load_served_fraction else {}
+            ),
+            "load_shedding_kw": (
+                {
+                    load.id: simulation.load_shedding_kw[step][index]
+                    for index, load in enumerate(config.loads)
+                }
+                if simulation.load_shedding_kw else {}
+            ),
+            "unserved_load_kw": simulation.unserved_load_kw[step],
+        }
         flow_rows.append(
             {
                 "step": step,
@@ -1148,7 +1679,51 @@ def _power_flow(
                 "operating_mode": simulation.operating_mode[step].value,
                 "grid_available": simulation.grid_available[step],
                 "converged": True,
+                "network_solve_status": solve_status.value,
                 "constraint_feasible": constraint_feasible,
+                "recovery_attempted": recovery_attempted_by_step[step],
+                "recovery_iterations": recovery_iterations_by_step[step],
+                "recovery_termination_reason": (
+                    RecoveryTerminationReason.CONSTRAINTS_SATISFIED.value
+                    if constraint_feasible
+                    else recovery_termination_reason.value
+                ),
+                "recovery_interventions": json.dumps(
+                    recovery_interventions_by_step[step], sort_keys=True
+                ),
+                "thermal_feasibility_evaluated": thermal_assessment_available,
+                "initial_constraint_violations": json.dumps(
+                    initial_violations, sort_keys=True
+                ),
+                "final_constraint_violations": json.dumps(
+                    violations, sort_keys=True
+                ),
+                "initial_violation_magnitudes": json.dumps(
+                    [
+                        {
+                            "kind": item["kind"],
+                            "element": item["element"],
+                            "excess": item["excess"],
+                        }
+                        for item in initial_violations
+                    ],
+                    sort_keys=True,
+                ),
+                "final_violation_magnitudes": json.dumps(
+                    [
+                        {
+                            "kind": item["kind"],
+                            "element": item["element"],
+                            "excess": item["excess"],
+                        }
+                        for item in violations
+                    ],
+                    sort_keys=True,
+                ),
+                "final_served_load_fraction": final_served_fraction,
+                "final_dispatch_state": json.dumps(
+                    final_dispatch_state, sort_keys=True
+                ),
                 "active_losses_kw": snapshot.total_active_losses_kw,
                 "reactive_losses_kvar": snapshot.total_reactive_losses_kvar,
                 "active_power_balance_residual_kw": active_balance_residual_kw,
@@ -1244,6 +1819,37 @@ def _power_flow(
         )
     if failure is not None:
         step = failure.step
+        failed_snapshot = next(
+            (
+                item for item in getattr(failure, "snapshots", ())
+                if item.step == step
+            ),
+            None,
+        )
+        initial_violations = initial_violations_by_step.get(step, [])
+        final_violations = (
+            _violation_details(failed_snapshot) if failed_snapshot is not None else []
+        )
+        requested_after_dr = (
+            sum(
+                max(
+                    0.0,
+                    profiles["load_profiles_kw"][index][step]
+                    - _demand_response_reduction_kw(simulation, load.id, step),
+                )
+                for index, load in enumerate(config.loads)
+            )
+            if config.loads
+            else profiles["load_kw"][step]
+        )
+        final_served_fraction = (
+            1.0
+            if requested_after_dr <= 1e-12
+            else max(
+                0.0,
+                min(1.0, simulation.served_load_kw[step] / requested_after_dr),
+            )
+        )
         flow_rows.append(
             {
                 "step": step,
@@ -1251,7 +1857,76 @@ def _power_flow(
                 "operating_mode": simulation.operating_mode[step].value,
                 "grid_available": simulation.grid_available[step],
                 "converged": False,
+                "network_solve_status": NetworkSolveStatus.NON_CONVERGED.value,
                 "constraint_feasible": "unknown",
+                "recovery_attempted": recovery_attempted_by_step[step],
+                "recovery_iterations": recovery_iterations_by_step[step],
+                "recovery_termination_reason": recovery_termination_reason.value,
+                "recovery_interventions": json.dumps(
+                    recovery_interventions_by_step[step], sort_keys=True
+                ),
+                "thermal_feasibility_evaluated": (
+                    any(
+                        line.rated_current_a is not None
+                        for line in failed_snapshot.lines
+                    )
+                    if failed_snapshot is not None else False
+                ),
+                "initial_constraint_violations": json.dumps(
+                    initial_violations, sort_keys=True
+                ),
+                "final_constraint_violations": json.dumps(
+                    final_violations, sort_keys=True
+                ),
+                "initial_violation_magnitudes": json.dumps(
+                    [
+                        {
+                            "kind": item["kind"],
+                            "element": item["element"],
+                            "excess": item["excess"],
+                        }
+                        for item in initial_violations
+                    ],
+                    sort_keys=True,
+                ),
+                "final_violation_magnitudes": json.dumps(
+                    [
+                        {
+                            "kind": item["kind"],
+                            "element": item["element"],
+                            "excess": item["excess"],
+                        }
+                        for item in final_violations
+                    ],
+                    sort_keys=True,
+                ),
+                "final_served_load_fraction": final_served_fraction,
+                "final_dispatch_state": json.dumps(
+                    {
+                        "pv_active_kw": simulation.pv_generation_kw[step],
+                        "wind_active_kw": simulation.wind_generation_kw[step],
+                        "battery_active_kw": simulation.battery_power_kw[step],
+                        "requested_grid_import_kw": simulation.grid_import_kw[step],
+                        "actual_grid_import_kw": None,
+                        "actual_grid_export_kw": None,
+                        "load_served_fraction": (
+                            {
+                                load.id: simulation.load_served_fraction[step][index]
+                                for index, load in enumerate(config.loads)
+                            }
+                            if simulation.load_served_fraction else {}
+                        ),
+                        "load_shedding_kw": (
+                            {
+                                load.id: simulation.load_shedding_kw[step][index]
+                                for index, load in enumerate(config.loads)
+                            }
+                            if simulation.load_shedding_kw else {}
+                        ),
+                        "unserved_load_kw": simulation.unserved_load_kw[step],
+                    },
+                    sort_keys=True,
+                ),
                 "active_losses_kw": None,
                 "reactive_losses_kvar": None,
                 "active_power_balance_residual_kw": None,
@@ -1720,7 +2395,12 @@ def run_simulation(
     )
     flow_fields = (
         "step", "time_hours", "operating_mode", "grid_available", "converged",
-        "constraint_feasible", "active_losses_kw",
+        "network_solve_status", "constraint_feasible", "recovery_attempted",
+        "recovery_iterations", "recovery_termination_reason",
+        "recovery_interventions", "thermal_feasibility_evaluated",
+        "initial_constraint_violations", "final_constraint_violations",
+        "initial_violation_magnitudes", "final_violation_magnitudes",
+        "final_served_load_fraction", "final_dispatch_state", "active_losses_kw",
         "reactive_losses_kvar", "active_power_balance_residual_kw",
         "reactive_power_balance_residual_kvar",
         "grid_active_exchange_kw", "grid_reactive_exchange_kvar",
@@ -1798,6 +2478,38 @@ def run_simulation(
         voltages = [row["voltage_pu"] for row in bus_rows if row["in_service"]]
         summary["power_flow"]["minimum_voltage_pu"] = min(voltages, default=None)
         summary["power_flow"]["maximum_voltage_pu"] = max(voltages, default=None)
+    if flow_rows:
+        status_counts: dict[str, int] = {}
+        termination_counts: dict[str, int] = {}
+        for row in flow_rows:
+            status = row.get("network_solve_status")
+            if status:
+                status_counts[status] = status_counts.get(status, 0) + 1
+            reason = row.get("recovery_termination_reason")
+            if reason:
+                termination_counts[reason] = termination_counts.get(reason, 0) + 1
+        summary["power_flow"]["network_solve_status_counts"] = status_counts
+        summary["power_flow"]["recovery_termination_reason_counts"] = (
+            termination_counts
+        )
+        summary["power_flow"]["recovery_attempted_intervals"] = sum(
+            bool(row.get("recovery_attempted")) for row in flow_rows
+        )
+        summary["power_flow"]["recovery_iterations_total"] = sum(
+            int(row.get("recovery_iterations") or 0) for row in flow_rows
+        )
+        summary["power_flow"]["infeasible_steps"] = [
+            int(row["step"])
+            for row in flow_rows
+            if row.get("network_solve_status")
+            == NetworkSolveStatus.CONVERGED_INFEASIBLE.value
+        ]
+        summary["power_flow"]["non_converged_steps"] = [
+            int(row["step"])
+            for row in flow_rows
+            if row.get("network_solve_status")
+            == NetworkSolveStatus.NON_CONVERGED.value
+        ]
     thermal_assessment_available = any(
         row.get("rated_current_a") is not None for row in line_rows
     )

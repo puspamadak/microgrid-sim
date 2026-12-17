@@ -1,17 +1,21 @@
-import pytest
 from dataclasses import replace
 
+import pytest
+
 from gridtwin.components.battery import BatterySpec
-from gridtwin.components.load import PriorityLoadSpec
 from gridtwin.components.inverter import InverterSpec
+from gridtwin.components.load import PriorityLoadSpec
 from gridtwin.core.config import SimulationConfig
 from gridtwin.core.operating import OperatingMode
 from gridtwin.core.types import MicrogridInput
 from gridtwin.ems.base import EMSContext
 from gridtwin.ems.coordinated_dispatch import LoadDispatchSetpoint
 from gridtwin.ems.optimization_controller import OptimizationEMSController, make_optimizer
-from gridtwin.ems.optimizer_controller import EMSOptimizationInputs, EMSOptimizationProblem
-from gridtwin.ems.optimizer_controller import ParetoEMSOptimizationProblem
+from gridtwin.ems.optimizer_controller import (
+    EMSOptimizationInputs,
+    EMSOptimizationProblem,
+    ParetoEMSOptimizationProblem,
+)
 from gridtwin.ems.rule_based_controller import RuleBasedEMS
 from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
 
@@ -165,6 +169,77 @@ def test_ac_network_evaluator_constraints_enter_the_common_ems_problem() -> None
 
     assert evaluation.inequality_constraints[-2:] == (0.125, 0.0)
     assert not evaluation.feasible
+
+
+def test_optimizer_repairs_candidates_before_scoring_and_preserves_selected_dispatch() -> None:
+    load = PriorityLoadSpec(
+        id="industrial",
+        bus=25,
+        active_power_kw=4500.0,
+        priority_weight=5.0,
+        min_served_fraction=0.0,
+        interruptible=True,
+    )
+    context = replace(
+        ems_context(),
+        loads=(LoadDispatchSetpoint("industrial", 4500.0, 0.0),),
+        load_specs=(load,),
+        pv_available_kw=500.0,
+        wind_available_kw=250.0,
+        grid_import_limit_kw=10000.0,
+        grid_export_limit_kw=10000.0,
+    )
+    controller = OptimizationEMSController(
+        algorithm="pso",
+        random_seed=83,
+        population_size=6,
+        iterations=2,
+        horizon_steps=1,
+    )
+
+    decision = controller.dispatch(context)
+
+    record = controller.records[0]
+    diagnostics = controller.records_as_dicts()[0]["candidate_diagnostics"]
+    base = EMSOptimizationProblem(OptimizationEMSController._problem(context, 1))
+    assert diagnostics["total_candidates_evaluated"] == record.result.evaluations
+    assert diagnostics["feasible_before_repair"] < diagnostics["feasible_after_repair"]
+    assert diagnostics["modified_by_repair"] > 0
+    assert diagnostics["selected_candidate"]["repaired_candidate"] == list(
+        record.selected_candidate.decision
+    )
+    assert diagnostics["selected_candidate"]["feasible"]
+    assert decision.dispatch.loads[0].served_fraction == pytest.approx(1.0)
+    assert all(
+        candidate.evaluation == base.evaluate(candidate.decision)
+        for candidate in record.result.candidates
+    )
+
+
+def test_repair_reduces_battery_charging_before_shortage_shedding() -> None:
+    context = replace(
+        ems_context(),
+        operating_mode=OperatingMode.ISLANDED,
+        loads=(LoadDispatchSetpoint("load", 4.0, 0.0),),
+        grid_available=False,
+        grid_import_limit_kw=0.0,
+        grid_export_limit_kw=0.0,
+        pv_available_kw=0.0,
+        wind_available_kw=0.0,
+    )
+    problem = EMSOptimizationProblem(OptimizationEMSController._problem(context, 1))
+    candidate = list(problem.bounds[0])
+    battery_index = next(
+        index for index, variable in enumerate(problem.variables)
+        if variable.name == "battery_power[0]"
+    )
+    candidate[battery_index] = -5.0
+
+    repaired = problem.repair(candidate)
+    dispatch = problem.decode(repaired)
+
+    assert dispatch.battery_power_kw[0] == pytest.approx(0.0)
+    assert sum(profile[0] for profile in dispatch.load_shed_by_priority_kw) > 0.0
 
 
 def test_optimization_controller_integrates_with_physical_simulation() -> None:

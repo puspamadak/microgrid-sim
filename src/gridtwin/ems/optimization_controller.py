@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from typing import Any
 
@@ -14,7 +14,13 @@ from gridtwin.ems.optimizer_controller import (
     EMSOptimizationProblem,
     ParetoEMSOptimizationProblem,
 )
-from gridtwin.optimization.problem import CandidateSolution, OptimizationProblem, OptimizationResult
+from gridtwin.optimization.problem import (
+    CandidateSolution,
+    Evaluation,
+    OptimizationProblem,
+    OptimizationResult,
+    evaluate_candidate,
+)
 
 
 def _evaluate_network_candidate(context: EMSContext, dispatch: object) -> EMSNetworkMetrics:
@@ -86,6 +92,59 @@ class OptimizationStepRecord:
     algorithm: str
     constraint_names: tuple[str, ...] = ()
     repaired_candidate_count: int = 0
+    candidate_diagnostics: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class _CandidateEvaluation:
+    original_decision: tuple[float, ...]
+    original_evaluation: Evaluation
+    repaired_decision: tuple[float, ...]
+    repaired_evaluation: Evaluation
+
+
+class _RepairingOptimizationProblem:
+    """Evaluate every optimizer position through the EMS repair projection."""
+
+    def __init__(self, problem: OptimizationProblem) -> None:
+        self.problem = problem
+        self.dimension = problem.dimension
+        self.bounds = problem.bounds
+        self._repair = getattr(problem, "repair", None)
+        self.evaluations: list[_CandidateEvaluation] = []
+        self.repair_failure_count = 0
+        self.invalid_candidate_count = 0
+        self._by_original: dict[tuple[float, ...], _CandidateEvaluation] = {}
+
+    def evaluate(self, decision: tuple[float, ...]) -> Evaluation:
+        original = tuple(float(value) for value in decision)
+        try:
+            original_evaluation = evaluate_candidate(self.problem, original).evaluation
+        except (TypeError, ValueError):
+            self.invalid_candidate_count += 1
+            raise
+
+        try:
+            repaired = (
+                tuple(float(value) for value in self._repair(original))
+                if callable(self._repair)
+                else original
+            )
+            repaired_evaluation = evaluate_candidate(
+                self.problem, repaired
+            ).evaluation
+        except (ArithmeticError, TypeError, ValueError) as error:
+            self.repair_failure_count += 1
+            raise RuntimeError(
+                f"candidate repair or repaired evaluation failed for {original!r}"
+            ) from error
+
+        evaluated = _CandidateEvaluation(
+            original, original_evaluation, repaired, repaired_evaluation
+        )
+        self.evaluations.append(evaluated)
+        self._by_original[original] = evaluated
+        return repaired_evaluation
 
 
 def make_optimizer(
@@ -269,47 +328,187 @@ class OptimizationEMSController:
         )
         step = len(self.records)
         seed = self.random_seed + step
-        result: OptimizationResult = optimizer.optimize(problem, seed)
+        repairing_problem = _RepairingOptimizationProblem(problem)
+        result: OptimizationResult = optimizer.optimize(repairing_problem, seed)
         if not result.candidates:
             raise RuntimeError(f"{self.algorithm} returned no candidates at simulation step {step}")
         repaired_candidates: list[CandidateSolution] = []
-        repaired_count = 0
-        repair = getattr(problem, "repair", None)
+        selected_originals: list[tuple[float, ...]] = []
         for candidate in result.candidates:
-            decision = tuple(repair(candidate.decision)) if callable(repair) else candidate.decision
-            repaired_count += decision != candidate.decision
-            repaired_candidates.append(CandidateSolution(decision, problem.evaluate(decision)))
-        selected = min(
-            repaired_candidates,
-            key=lambda candidate: (
-                self._rank(candidate)[:2],
-                sum(
+            evaluated = repairing_problem._by_original.get(candidate.decision)
+            if evaluated is None:
+                raise RuntimeError(
+                    "optimizer returned a candidate without a matching repaired evaluation"
+                )
+            repaired_candidates.append(
+                CandidateSolution(
+                    evaluated.repaired_decision,
+                    evaluated.repaired_evaluation,
+                )
+            )
+            selected_originals.append(evaluated.original_decision)
+
+        def selection_key(candidate: CandidateSolution) -> tuple[Any, ...]:
+            objective_score: float | tuple[float, ...]
+            if len(candidate.evaluation.objectives) == 4:
+                objective_score = sum(
                     weight * value
-                    for weight, value in zip(self.objective_weights, candidate.evaluation.objectives)
-                ) if len(candidate.evaluation.objectives) == 4 else candidate.evaluation.objectives,
-            ),
+                    for weight, value in zip(
+                        self.objective_weights, candidate.evaluation.objectives
+                    )
+                )
+            else:
+                objective_score = candidate.evaluation.objectives
+            return self._rank(candidate)[:2], objective_score
+
+        selected_index = min(
+            range(len(repaired_candidates)),
+            key=lambda index: selection_key(repaired_candidates[index]),
         )
+        selected = repaired_candidates[selected_index]
+        selected_original = selected_originals[selected_index]
+        result = replace(result, candidates=tuple(repaired_candidates))
         violation = sum(max(0.0, value) for value in selected.evaluation.inequality_constraints)
-        feasibility_rate = sum(item.evaluation.feasible for item in repaired_candidates) / len(repaired_candidates)
+        evaluated_candidates = repairing_problem.evaluations
+        total_evaluations = len(evaluated_candidates)
+        feasible_before = sum(
+            item.original_evaluation.feasible for item in evaluated_candidates
+        )
+        feasible_after = sum(
+            item.repaired_evaluation.feasible for item in evaluated_candidates
+        )
+        repaired_count = sum(
+            item.original_decision != item.repaired_decision
+            for item in evaluated_candidates
+        )
+        infeasible_after = total_evaluations - feasible_after
+        feasibility_rate = (
+            feasible_after / total_evaluations if total_evaluations else 0.0
+        )
+
+        known_network_constraints = (
+            "ac_power_flow_convergence",
+            "ac_topology_valid",
+            "ac_undervoltage_pu",
+            "ac_overvoltage_pu",
+            "ac_thermal_overload_fraction",
+            "ac_grid_exchange_overload_fraction",
+        )
+        constraint_names = tuple(item.name for item in base.constraints)
+        additional_constraints = (
+            len(selected.evaluation.inequality_constraints) - len(constraint_names)
+        )
+        if additional_constraints > 0:
+            network_names = (
+                known_network_constraints
+                if additional_constraints == len(known_network_constraints)
+                else tuple(
+                    f"ac_constraint_{index}"
+                    for index in range(additional_constraints)
+                )
+            )
+            constraint_names += network_names
+
+        def violation_metrics(
+            evaluations: tuple[Evaluation, ...],
+        ) -> dict[str, dict[str, float | int]]:
+            counts = {name: 0 for name in constraint_names}
+            magnitudes = {name: 0.0 for name in constraint_names}
+            for evaluation in evaluations:
+                for name, value in zip(
+                    constraint_names, evaluation.inequality_constraints
+                ):
+                    if value > 0:
+                        counts[name] += 1
+                        magnitudes[name] += value
+            return {
+                name: {
+                    "count": counts[name],
+                    "total_excess": magnitudes[name],
+                }
+                for name in constraint_names
+            }
+
+        original_candidates = tuple(
+            CandidateSolution(item.original_decision, item.original_evaluation)
+            for item in evaluated_candidates
+        )
+        repaired_evaluations = tuple(
+            item.repaired_evaluation for item in evaluated_candidates
+        )
+        best_before = (
+            min(original_candidates, key=selection_key)
+            if original_candidates else None
+        )
+        feasible_repaired = tuple(
+            CandidateSolution(item.repaired_decision, item.repaired_evaluation)
+            for item in evaluated_candidates
+            if item.repaired_evaluation.feasible
+        )
+        best_feasible = (
+            min(feasible_repaired, key=selection_key)
+            if feasible_repaired else None
+        )
+        variable_names = tuple(variable.name for variable in base.variables)
+        repair_changes = [
+            {
+                "index": index,
+                "variable": variable_names[index],
+                "before": before,
+                "after": after,
+            }
+            for index, (before, after) in enumerate(
+                zip(selected_original, selected.decision)
+            )
+            if before != after
+        ]
+        candidate_diagnostics = {
+            "total_candidates_evaluated": total_evaluations,
+            "feasible_before_repair": feasible_before,
+            "feasible_after_repair": feasible_after,
+            "modified_by_repair": repaired_count,
+            "remain_infeasible_after_repair": infeasible_after,
+            "repair_failure_count": repairing_problem.repair_failure_count,
+            "invalid_candidate_count": repairing_problem.invalid_candidate_count,
+            "constraint_violations": {
+                "before_repair": violation_metrics(tuple(
+                    item.original_evaluation for item in evaluated_candidates
+                )),
+                "after_repair": violation_metrics(repaired_evaluations),
+            },
+            "best_objective_before_repair": (
+                list(best_before.evaluation.objectives) if best_before else None
+            ),
+            "best_objective_after_repair": (
+                list(min(
+                    (
+                        CandidateSolution(
+                            item.repaired_decision, item.repaired_evaluation
+                        )
+                        for item in evaluated_candidates
+                    ),
+                    key=selection_key,
+                ).evaluation.objectives)
+                if evaluated_candidates else None
+            ),
+            "best_feasible_candidate": (
+                list(best_feasible.decision) if best_feasible else None
+            ),
+            "selected_candidate": {
+                "original_candidate": list(selected_original),
+                "repaired_candidate": list(selected.decision),
+                "repair_changes": repair_changes,
+                "constraint_values": list(
+                    selected.evaluation.inequality_constraints
+                ),
+                "objective_values": list(selected.evaluation.objectives),
+                "feasible": selected.evaluation.feasible,
+            },
+        }
         self.records.append(
             OptimizationStepRecord(
                 step, result, selected, feasibility_rate, self.algorithm,
-                (
-                    tuple(item.name for item in base.constraints)
-                    + (
-                        (
-                            "ac_power_flow_convergence",
-                            "ac_topology_valid",
-                            "ac_undervoltage_pu",
-                            "ac_overvoltage_pu",
-                            "ac_thermal_overload_fraction",
-                            "ac_grid_exchange_overload_fraction",
-                        )
-                        if context.network_constraint_evaluator is not None
-                        else ()
-                    )
-                ),
-                repaired_count,
+                constraint_names, repaired_count, candidate_diagnostics,
             )
         )
         dispatch = base.decode(selected.decision)
@@ -393,7 +592,16 @@ class OptimizationEMSController:
             "runtime_seconds": item.result.runtime_seconds,
             "evaluations": item.result.evaluations,
             "feasibility_rate": item.feasibility_rate,
+            "feasibility_rate_before_repair": (
+                item.candidate_diagnostics["feasible_before_repair"]
+                / item.candidate_diagnostics["total_candidates_evaluated"]
+                if item.candidate_diagnostics
+                and item.candidate_diagnostics["total_candidates_evaluated"]
+                else 0.0
+            ),
+            "feasibility_rate_after_repair": item.feasibility_rate,
             "repaired_candidate_count": item.repaired_candidate_count,
+            "candidate_diagnostics": item.candidate_diagnostics,
             "objectives": list(item.selected_candidate.evaluation.objectives),
             "objective_names": (
                 ["economic_cost", "weighted_unserved_energy", "renewable_curtailment", "battery_throughput"]

@@ -16,7 +16,7 @@ from gridtwin.optimization.framework import (
     FunctionalObjective,
     VectorOptimizationProblem,
 )
-from gridtwin.optimization.problem import Evaluation, evaluate_candidate
+from gridtwin.optimization.problem import Evaluation
 
 
 @dataclass(frozen=True)
@@ -396,7 +396,17 @@ class EMSOptimizationProblem:
         boundary. If generation, grid capacity and interruptible loads cannot
         balance, the remaining signed balance violation stays visible.
         """
-        vector = list(evaluate_candidate(self, decision).decision)
+        vector = [float(value) for value in decision]
+        lower_bounds, upper_bounds = self.bounds
+        if (
+            len(vector) != self.dimension
+            or any(not isfinite(value) for value in vector)
+            or any(
+                value < lower or value > upper
+                for value, lower, upper in zip(vector, lower_bounds, upper_bounds)
+            )
+        ):
+            raise ValueError("repair decision must be finite and within problem bounds")
         inputs = self.inputs
         soc = inputs.initial_soc
         previous_battery_power = inputs.initial_battery_power_kw
@@ -551,8 +561,39 @@ class EMSOptimizationProblem:
                         )
                         vector[q_index] = min(q_max, max(q_min, vector[q_index]))
                 import_limit = 0.0 if inputs.islanded else inputs.grid_import_limit_kw
+                # Restore previously shed load before adding new involuntary
+                # shedding whenever generation or unused grid capacity permits.
+                restore_budget = max(0.0, import_limit - net_demand)
+                for priority in reversed(order):
+                    if restore_budget <= inputs.balance_tolerance_kw:
+                        break
+                    index = shed_indices[priority]  # type: ignore[index]
+                    restored = min(
+                        max(0.0, vector[index] - self.variables[index].lower_bound),
+                        restore_budget,
+                    )
+                    vector[index] -= restored
+                    restore_budget -= restored
+                    net_demand += restored
                 vector[grid_import_index] = min(net_demand, import_limit)
                 shortage = net_demand - vector[grid_import_index]
+                # Do not charge the battery from scarce supply while shedding
+                # load. Charging remains available when it does not create a
+                # supply shortfall.
+                battery_index = int(self._indices[t]["battery_power"])
+                if shortage > inputs.balance_tolerance_kw and vector[battery_index] < 0:
+                    charge_reduction = min(-vector[battery_index], shortage)
+                    vector[battery_index] += charge_reduction
+                    shortage -= charge_reduction
+                    net_demand -= charge_reduction
+                    vector[grid_import_index] = min(net_demand, import_limit)
+                    shortage = net_demand - vector[grid_import_index]
+                    if inputs.battery.inverter is not None:
+                        q_index = int(self._indices[t]["battery_q"])
+                        q_min, q_max = inputs.battery.inverter.reactive_bounds_kvar(
+                            vector[battery_index]
+                        )
+                        vector[q_index] = min(q_max, max(q_min, vector[q_index]))
                 for priority in order:
                     if shortage <= inputs.balance_tolerance_kw:
                         break
@@ -563,6 +604,16 @@ class EMSOptimizationProblem:
                     shortage -= added
             else:
                 surplus = -net_demand
+                for priority in reversed(order):
+                    if surplus <= inputs.balance_tolerance_kw:
+                        break
+                    index = shed_indices[priority]  # type: ignore[index]
+                    restored = min(
+                        max(0.0, vector[index] - self.variables[index].lower_bound),
+                        surplus,
+                    )
+                    vector[index] -= restored
+                    surplus -= restored
                 export_limit = 0.0 if inputs.islanded else inputs.grid_export_limit_kw
                 vector[grid_export_index] = min(surplus, export_limit)
                 surplus -= vector[grid_export_index]
