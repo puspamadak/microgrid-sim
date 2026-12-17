@@ -2,12 +2,12 @@ from dataclasses import replace
 
 import pytest
 
-from gridtwin.components.battery import BatterySpec
+from gridtwin.components.battery import BatterySpec, aggregate_battery_spec
 from gridtwin.components.generator import ConventionalGeneratorSpec
 from gridtwin.components.inverter import InverterSpec
 from gridtwin.components.load import PriorityLoadSpec
 from gridtwin.components.statcom import STATCOMSpec
-from gridtwin.core.operating import GridModeEvent, OperatingMode
+from gridtwin.core.operating import FaultEvent, GridModeEvent, OperatingMode
 from gridtwin.core.types import MicrogridInput
 from gridtwin.ems.base import EMSContext, EMSNetworkMeasurements
 from gridtwin.ems.coordinated_dispatch import (
@@ -210,6 +210,52 @@ def test_rule_dispatch_avoids_grid_import_when_renewables_and_battery_cover_load
     assert decision.dispatch.pv_active_kw == pytest.approx(40.0)
     assert decision.dispatch.battery_active_kw == pytest.approx(60.0)
     assert decision.dispatch.grid_import_kw == 0.0
+
+
+def test_grid_import_covers_fleet_shortfall_after_battery_outage() -> None:
+    first_battery = battery()
+    second_battery = battery()
+    aggregate = aggregate_battery_spec((first_battery, second_battery))
+    assert aggregate is not None
+    load = PriorityLoadSpec(
+        id="clinic",
+        bus=5,
+        active_power_kw=200.0,
+        priority_weight=100.0,
+        min_served_fraction=0.0,
+        interruptible=True,
+    )
+    result = TimeSeriesMicrogridSimulator(
+        ems_controller=RuleBasedEMS()
+    ).simulate(
+        MicrogridInput(
+            load_kw=(200.0,),
+            renewable_generation_kw=(100.0,),
+            pv_generation_kw=(100.0,),
+            timestep_hours=1.0,
+            battery=aggregate,
+            batteries=(first_battery, second_battery),
+            battery_ids=("battery-west", "battery-east"),
+            initial_soc=0.8,
+            grid_import_limit_kw=100.0,
+            load_specs=(load,),
+            load_profiles_kw=((200.0,),),
+            fault_events=(
+                FaultEvent(
+                    step=0,
+                    kind="generator_outage",
+                    target_id="battery-west",
+                ),
+            ),
+        )
+    )
+
+    assert result.battery_power_by_device[0] == pytest.approx((0.0,))
+    assert result.battery_power_by_device[1] == pytest.approx((70.0,))
+    assert result.grid_import_kw == pytest.approx((30.0,))
+    assert result.served_load_kw == pytest.approx((200.0,))
+    assert result.unserved_load_kw == pytest.approx((0.0,))
+    assert result.power_balance_error_kw == pytest.approx((0.0,))
 
 
 def test_cost_aware_policy_uses_tariff_against_battery_wear() -> None:

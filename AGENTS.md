@@ -11,6 +11,7 @@
 
 - This environment may not provide a `python` command, and system Python may reject global pip installs under PEP 668. Use `.venv` and its explicit executable paths.
 - This repository uses a `src/` layout. Install it editable (`.venv/bin/pip install -e '.[dev]'`) before running package-importing tests.
+- Run the CLI through `.venv/bin/gridtwin`; the package does not provide `python -m gridtwin`.
 - Anchor generated-output ignore patterns at the repository root (for example, `/results/`) so they do not hide the source package `src/gridtwin/results/`.
 - In a shared worktree, concurrent files can be untracked and concurrent edits can exist in files touched by this task. Review status and stage explicit owned paths only.
 

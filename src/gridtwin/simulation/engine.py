@@ -835,6 +835,7 @@ class TimeSeriesMicrogridSimulator:
                 )
                 grid_import_kw = min(max(0.0, net_load_kw), step_grid_import_limit)
                 residual_kw = max(0.0, net_load_kw - grid_import_kw)
+                coordinated_grid_import_kw = grid_import_kw
                 if inputs.load_specs:
                     load_setpoints = controller_dispatch.loads if controller_dispatch is not None else tuple(
                         LoadDispatchSetpoint(
@@ -853,6 +854,21 @@ class TimeSeriesMicrogridSimulator:
                         controller_dispatch.grid_import_kw
                         if controller_dispatch is not None
                         else grid_import_kw
+                    )
+                    served_demand_kw = sum(
+                        load.demand_active_kw * load.served_fraction
+                        for load in load_setpoints
+                    )
+                    net_load_kw = (
+                        served_demand_kw
+                        - pv_kw
+                        - wind_kw
+                        - battery_kw
+                        - conventional_generator_kw
+                    )
+                    coordinated_grid_import_kw = min(
+                        max(requested_grid_import, max(0.0, net_load_kw)),
+                        step_grid_import_limit,
                     )
                     requested_grid_export = (
                         controller_dispatch.grid_export_kw
@@ -1024,7 +1040,7 @@ class TimeSeriesMicrogridSimulator:
                         conventional_generator_kw=conventional_generator_kw,
                         conventional_generator_available_kw=generator_available_kw,
                         conventional_generator_reactive_kvar=generator_q,
-                        grid_import_kw=requested_grid_import,
+                        grid_import_kw=coordinated_grid_import_kw,
                         grid_export_kw=requested_grid_export,
                         grid_import_limit_kw=step_grid_import_limit,
                         grid_export_limit_kw=step_grid_export_limit,
