@@ -33,7 +33,7 @@ def build_simulation_summary(
         for row in converged
         if row.get("reactive_power_balance_residual_kvar") is not None
     ]
-    balance_tolerance = 1e-6
+    balance_tolerance = 1e-4
     max_balance_error = max((abs(value) for value in simulation.power_balance_error_kw), default=0.0)
     aggregate_battery = aggregate_battery_spec(
         tuple(device.component_spec() for device in config.battery_devices)

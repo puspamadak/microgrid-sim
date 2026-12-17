@@ -14,13 +14,23 @@ from gridtwin.components.reactive import (
     ReactiveDispatchResult,
     STATCOMReactiveDevice,
 )
+from gridtwin.core.operating import (
+    FaultEvent,
+    GridModeEvent,
+    OperatingConstraintViolation,
+    OperatingMode,
+    OperatingModeError,
+    OperatingStateMachine,
+    ReconnectionCheck,
+)
+from gridtwin.core.types import MicrogridInput, SimulationResult
 from gridtwin.ems.base import (
     Dispatch,
     EMSContext,
     EMSController,
+    EMSNetworkMeasurements,
     EnergyManagementInput,
     EnergyManager,
-    EMSNetworkMeasurements,
 )
 from gridtwin.ems.coordinated_dispatch import (
     CoordinatedDispatchPipeline,
@@ -29,16 +39,6 @@ from gridtwin.ems.coordinated_dispatch import (
 )
 from gridtwin.ems.reactive_power import RuleBasedReactivePowerManager
 from gridtwin.ems.rule_based import RuleBasedEnergyManager
-from gridtwin.core.types import MicrogridInput, SimulationResult
-from gridtwin.core.operating import (
-    FaultEvent,
-    GridModeEvent,
-    OperatingMode,
-    OperatingConstraintViolation,
-    OperatingModeError,
-    OperatingStateMachine,
-    ReconnectionCheck,
-)
 from gridtwin.simulation.power_balance import balance_error_kw
 
 
@@ -333,6 +333,75 @@ class TimeSeriesMicrogridSimulator:
             battery_soc_by_device[0].append(soc)
             return outcome.applied_power_kw
 
+        def reapply_battery_power(
+            requested_kw: float,
+            *,
+            socs_before: tuple[float, ...],
+            previous_powers_before: tuple[float | None, ...],
+            available: tuple[bool, ...],
+            step_index: int,
+            intervention_start: int,
+        ) -> float:
+            nonlocal soc, previous_battery_kw
+            if not battery_specs:
+                return 0.0
+            del battery_interventions[intervention_start:]
+            if fleet_dispatch:
+                (
+                    applied,
+                    socs_after,
+                    powers,
+                    interventions,
+                    self_discharge,
+                    degradation,
+                ) = _step_battery_fleet(
+                    battery_specs,
+                    list(socs_before),
+                    list(previous_powers_before),
+                    requested_kw,
+                    timestep_hours=inputs.timestep_hours,
+                    step=step_index,
+                    policy=inputs.battery_dispatch_policy,
+                    available=available,
+                )
+                battery_socs[:] = socs_after
+                previous_battery_powers[:] = powers
+                battery_interventions.extend(interventions)
+                for index, power in enumerate(powers):
+                    battery_power_by_device[index][step_index] = power
+                for index, value in enumerate(socs_after):
+                    battery_soc_by_device[index][step_index] = value
+                total_capacity = sum(spec.capacity_kwh for spec in battery_specs)
+                soc = sum(
+                    spec.capacity_kwh * value
+                    for spec, value in zip(battery_specs, socs_after)
+                ) / total_capacity
+                battery_sd_losses[step_index] = self_discharge
+                battery_deg_costs[step_index] = degradation
+            else:
+                outcome = step_battery(
+                    battery_specs[0],
+                    soc=socs_before[0],
+                    requested_power_kw=requested_kw,
+                    timestep_hours=inputs.timestep_hours,
+                    step=step_index,
+                    previous_power_kw=previous_powers_before[0],
+                    policy=inputs.battery_dispatch_policy,
+                )
+                applied = outcome.applied_power_kw
+                battery_socs[0] = outcome.soc_after
+                previous_battery_powers[0] = applied
+                battery_power_by_device[0][step_index] = applied
+                battery_soc_by_device[0][step_index] = outcome.soc_after
+                soc = outcome.soc_after
+                battery_sd_losses[step_index] = outcome.self_discharge_loss_kwh
+                battery_deg_costs[step_index] = outcome.degradation_cost
+                if outcome.intervention is not None:
+                    battery_interventions.append(outcome.intervention)
+            previous_battery_kw = applied
+            battery_soc_values[step_index] = soc
+            return applied
+
         previous_statcom_q: dict[str, float] = {}
         state_machine = OperatingStateMachine(
             grid_available=inputs.grid_available_at_start,
@@ -361,6 +430,9 @@ class TimeSeriesMicrogridSimulator:
         reconnection_checks: list[ReconnectionCheck] = []
 
         for step, load_kw in enumerate(inputs.load_kw):
+            battery_socs_before_step = tuple(battery_socs)
+            previous_battery_powers_before_step = tuple(previous_battery_powers)
+            battery_intervention_start = len(battery_interventions)
             step_demand_response = ()
             effective_load_kw = load_kw
             current_faults = faults_by_step.get(step, ())
@@ -642,12 +714,12 @@ class TimeSeriesMicrogridSimulator:
                     battery_kw = 0.0
 
                 pv_raw_kw = (
-                    min(pv_step_available, controller_dispatch.pv_active_kw)
+                    max(0.0, min(pv_step_available, controller_dispatch.pv_active_kw))
                     if controller_dispatch is not None
                     else pv_step_available
                 )
                 wind_raw_kw = (
-                    min(wind_step_available, controller_dispatch.wind_active_kw)
+                    max(0.0, min(wind_step_available, controller_dispatch.wind_active_kw))
                     if controller_dispatch is not None
                     else wind_step_available
                 )
@@ -900,6 +972,7 @@ class TimeSeriesMicrogridSimulator:
                 pv_curtailment_kw = max(0.0, pv_available[step] - pv_used_kw)
                 wind_curtailment_kw = max(0.0, wind_available[step] - wind_used_kw)
 
+            battery_q_intervention = None
             if battery_device is not None:
                 batt_q_res = battery_device.dispatch_reactive(
                     active_power_kw=battery_kw,
@@ -908,6 +981,7 @@ class TimeSeriesMicrogridSimulator:
                 batt_q = batt_q_res.applied_reactive_kvar
                 if batt_q_res.clipped:
                     reactive_interventions.append(batt_q_res)
+                    battery_q_intervention = batt_q_res
             else:
                 batt_q = 0.0
 
@@ -1004,9 +1078,70 @@ class TimeSeriesMicrogridSimulator:
                     unserved_kw = shed_kw + max(0.0, net_load_kw - grid_import_kw)
                     grid_export_kw = min(max(0.0, -net_load_kw), step_grid_export_limit)
                     curtailment_kw = max(0.0, -net_load_kw - grid_export_kw)
-                    renewable_kw = pv_used_kw + wind_used_kw
-                    pv_curtailment_step = curtailment_kw * pv_used_kw / renewable_kw if renewable_kw else 0.0
-                    wind_curtailment_step = curtailment_kw - pv_curtailment_step
+                    battery_reduction = min(curtailment_kw, max(0.0, battery_kw))
+                    if battery_reduction > 1e-9:
+                        battery_power_before_rebalance = battery_kw
+                        battery_kw = reapply_battery_power(
+                            battery_kw - battery_reduction,
+                            socs_before=battery_socs_before_step,
+                            previous_powers_before=previous_battery_powers_before_step,
+                            available=battery_device_available,
+                            step_index=step,
+                            intervention_start=battery_intervention_start,
+                        )
+                        if battery_power_before_rebalance - battery_kw > 1e-9:
+                            soc_before_rebalance = (
+                                sum(
+                                    spec.capacity_kwh * value
+                                    for spec, value in zip(
+                                        battery_specs, battery_socs_before_step
+                                    )
+                                )
+                                / sum(spec.capacity_kwh for spec in battery_specs)
+                            )
+                            battery_interventions.append(
+                                BatteryIntervention(
+                                    step,
+                                    battery_power_before_rebalance,
+                                    battery_kw,
+                                    soc_before_rebalance,
+                                    soc,
+                                    "reduced discharge to avoid surplus after load shedding",
+                                )
+                            )
+                        curtailment_kw = max(
+                            0.0,
+                            curtailment_kw
+                            - max(0.0, battery_power_before_rebalance - battery_kw),
+                        )
+                        if battery_device is not None:
+                            if battery_q_intervention is not None:
+                                reactive_interventions[:] = [
+                                    item
+                                    for item in reactive_interventions
+                                    if item is not battery_q_intervention
+                                ]
+                            batt_q_res = battery_device.dispatch_reactive(
+                                active_power_kw=battery_kw,
+                                requested_q_kvar=battery_req_q,
+                            )
+                            batt_q = batt_q_res.applied_reactive_kvar
+                            if batt_q_res.clipped:
+                                reactive_interventions.append(batt_q_res)
+                        if previous_controller_dispatch is not None:
+                            previous_controller_dispatch = replace(
+                                previous_controller_dispatch,
+                                battery_active_kw=battery_kw,
+                                battery_reactive_kvar=batt_q,
+                            )
+                    renewable_kw = max(0.0, pv_used_kw) + max(0.0, wind_used_kw)
+                    renewable_curtailment = min(curtailment_kw, renewable_kw)
+                    pv_curtailment_step = (
+                        renewable_curtailment * max(0.0, pv_used_kw) / renewable_kw
+                        if renewable_kw
+                        else 0.0
+                    )
+                    wind_curtailment_step = renewable_curtailment - pv_curtailment_step
                     pv_used_kw -= pv_curtailment_step
                     wind_used_kw -= wind_curtailment_step
                     pv_curtailment_kw = max(0.0, pv_raw_kw - pv_used_kw)
@@ -1035,6 +1170,23 @@ class TimeSeriesMicrogridSimulator:
                 grid_export_kw=grid_export_kw,
                 load_kw=physical_served_load_kw,
             )
+            operating_violations = [
+                violation
+                for violation in operating_violations
+                if not (
+                    violation.step == step and violation.kind == "active_balance"
+                )
+            ]
+            if abs(balance_error) > 1e-6:
+                operating_violations.append(
+                    OperatingConstraintViolation(
+                        step,
+                        "active_balance",
+                        physical_served_load_kw,
+                        0.0,
+                        abs(balance_error),
+                    )
+                )
 
             imports.append(grid_import_kw)
             exports.append(grid_export_kw)

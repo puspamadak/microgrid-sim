@@ -15,7 +15,7 @@ controllers:
   - rule-based
   - optimization
 optimization_algorithm: pso
-runs: 2
+runs: 3
 seed_start: 1729
 output_directory: results/experiment_suite
 value_of_lost_load_per_kwh: 1.0

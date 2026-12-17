@@ -14,6 +14,10 @@ from gridtwin.ems.optimizer_controller import (
     EMSOptimizationProblem,
     ParetoEMSOptimizationProblem,
 )
+from gridtwin.optimization.common import (
+    count_unique_decisions,
+    normalised_distance,
+)
 from gridtwin.optimization.problem import (
     CandidateSolution,
     Evaluation,
@@ -101,6 +105,7 @@ class _CandidateEvaluation:
     original_evaluation: Evaluation
     repaired_decision: tuple[float, ...]
     repaired_evaluation: Evaluation
+    generation: int = 0
 
 
 class _RepairingOptimizationProblem:
@@ -114,7 +119,14 @@ class _RepairingOptimizationProblem:
         self.evaluations: list[_CandidateEvaluation] = []
         self.repair_failure_count = 0
         self.invalid_candidate_count = 0
+        self.current_generation = 0
         self._by_original: dict[tuple[float, ...], _CandidateEvaluation] = {}
+
+    def begin_generation(self, generation: int) -> None:
+        """Record the optimizer generation that subsequent evaluations belong to."""
+        if generation < 0:
+            raise ValueError("generation must be nonnegative")
+        self.current_generation = generation
 
     def evaluate(self, decision: tuple[float, ...]) -> Evaluation:
         original = tuple(float(value) for value in decision)
@@ -140,7 +152,11 @@ class _RepairingOptimizationProblem:
             ) from error
 
         evaluated = _CandidateEvaluation(
-            original, original_evaluation, repaired, repaired_evaluation
+            original,
+            original_evaluation,
+            repaired,
+            repaired_evaluation,
+            self.current_generation,
         )
         self.evaluations.append(evaluated)
         self._by_original[original] = evaluated
@@ -152,11 +168,24 @@ def make_optimizer(
     *,
     population_size: int,
     iterations: int,
+    convergence_patience: int | None = None,
+    convergence_tolerance: float = 0.0,
+    convergence_min_generations: int = 1,
+    objective_direction: str = "min",
+    diversity_tolerance: float = 1e-6,
 ) -> Any:
-    """Build an existing optimizer with explicit common computational limits."""
+    """Build an optimizer with explicit computational and convergence limits."""
     if algorithm == "pso":
         from gridtwin.optimization.pso import ParticleSwarmOptimizer
-        return ParticleSwarmOptimizer(population_size=population_size, iterations=iterations)
+        return ParticleSwarmOptimizer(
+            population_size=population_size,
+            iterations=iterations,
+            convergence_patience=convergence_patience,
+            convergence_tolerance=convergence_tolerance,
+            convergence_min_generations=convergence_min_generations,
+            objective_direction=objective_direction,
+            diversity_tolerance=diversity_tolerance,
+        )
     if algorithm == "ga":
         from gridtwin.optimization.ga import GeneticAlgorithm
         return GeneticAlgorithm(population_size=population_size, iterations=iterations)
@@ -195,6 +224,11 @@ class OptimizationEMSController:
         objective_mode: str = "economic",
         objective_scales: tuple[float, float, float, float] = (1000.0, 100.0, 100.0, 100.0),
         objective_weights: tuple[float, float, float, float] = (0.4, 0.3, 0.2, 0.1),
+        convergence_patience: int | None = None,
+        convergence_tolerance: float = 0.0,
+        convergence_min_generations: int = 1,
+        objective_direction: str = "min",
+        diversity_tolerance: float = 1e-6,
     ) -> None:
         if population_size < 2 or iterations <= 0 or horizon_steps <= 0:
             raise ValueError("population_size, iterations and horizon_steps must be positive")
@@ -208,6 +242,16 @@ class OptimizationEMSController:
             raise ValueError("objective_weights must sum to one")
         if random_seed < 0:
             raise ValueError("random_seed must be nonnegative")
+        if convergence_patience is not None and convergence_patience < 1:
+            raise ValueError("convergence_patience must be at least one generation")
+        if not isfinite(convergence_tolerance) or convergence_tolerance < 0:
+            raise ValueError("convergence_tolerance must be finite and nonnegative")
+        if convergence_min_generations < 1:
+            raise ValueError("convergence_min_generations must be at least one")
+        if objective_direction not in ("min", "max"):
+            raise ValueError("objective_direction must be 'min' or 'max'")
+        if not isfinite(diversity_tolerance) or diversity_tolerance < 0:
+            raise ValueError("diversity_tolerance must be finite and nonnegative")
         self.algorithm = algorithm
         self.random_seed = random_seed
         self.population_size = population_size
@@ -216,6 +260,11 @@ class OptimizationEMSController:
         self.objective_mode = objective_mode
         self.objective_scales = objective_scales
         self.objective_weights = objective_weights
+        self.convergence_patience = convergence_patience
+        self.convergence_tolerance = convergence_tolerance
+        self.convergence_min_generations = convergence_min_generations
+        self.objective_direction = objective_direction
+        self.diversity_tolerance = diversity_tolerance
         self.records: list[OptimizationStepRecord] = []
 
     @staticmethod
@@ -309,9 +358,19 @@ class OptimizationEMSController:
         )
 
     @staticmethod
-    def _rank(candidate: CandidateSolution) -> tuple[float, ...]:
-        violation = sum(max(0.0, value) for value in candidate.evaluation.inequality_constraints)
-        return (0.0 if violation <= 1e-9 else 1.0, violation, *candidate.evaluation.objectives)
+    def _rank(
+        candidate: CandidateSolution,
+        objective_direction: str = "min",
+    ) -> tuple[float, ...]:
+        violation = sum(
+            max(0.0, value) for value in candidate.evaluation.inequality_constraints
+        )
+        sign = 1.0 if objective_direction == "min" else -1.0
+        return (
+            0.0 if violation <= 1e-9 else 1.0,
+            violation,
+            *(sign * value for value in candidate.evaluation.objectives),
+        )
 
     def dispatch(self, context: EMSContext) -> EMSDecision:
         inputs = self._problem(context, self.horizon_steps)
@@ -325,15 +384,21 @@ class OptimizationEMSController:
             self.algorithm,
             population_size=self.population_size,
             iterations=self.iterations,
+            convergence_patience=self.convergence_patience,
+            convergence_tolerance=self.convergence_tolerance,
+            convergence_min_generations=self.convergence_min_generations,
+            objective_direction=self.objective_direction,
+            diversity_tolerance=self.diversity_tolerance,
         )
         step = len(self.records)
         seed = self.random_seed + step
         repairing_problem = _RepairingOptimizationProblem(problem)
         result: OptimizationResult = optimizer.optimize(repairing_problem, seed)
         if not result.candidates:
-            raise RuntimeError(f"{self.algorithm} returned no candidates at simulation step {step}")
+            raise RuntimeError(
+                f"{self.algorithm} returned no candidates at simulation step {step}"
+            )
         repaired_candidates: list[CandidateSolution] = []
-        selected_originals: list[tuple[float, ...]] = []
         for candidate in result.candidates:
             evaluated = repairing_problem._by_original.get(candidate.decision)
             if evaluated is None:
@@ -346,30 +411,86 @@ class OptimizationEMSController:
                     evaluated.repaired_evaluation,
                 )
             )
-            selected_originals.append(evaluated.original_decision)
+        sign = 1.0 if self.objective_direction == "min" else -1.0
 
-        def selection_key(candidate: CandidateSolution) -> tuple[Any, ...]:
-            objective_score: float | tuple[float, ...]
-            if len(candidate.evaluation.objectives) == 4:
-                objective_score = sum(
-                    weight * value
-                    for weight, value in zip(
-                        self.objective_weights, candidate.evaluation.objectives
+        def raw_objective_score(candidate: CandidateSolution) -> float:
+            objectives = candidate.evaluation.objectives
+            if len(objectives) == 4:
+                return float(
+                    sum(
+                        weight * value
+                        for weight, value in zip(
+                            self.objective_weights, objectives
+                        )
                     )
                 )
-            else:
-                objective_score = candidate.evaluation.objectives
-            return self._rank(candidate)[:2], objective_score
+            return float(objectives[0]) if objectives else 0.0
 
-        selected_index = min(
-            range(len(repaired_candidates)),
-            key=lambda index: selection_key(repaired_candidates[index]),
-        )
-        selected = repaired_candidates[selected_index]
-        selected_original = selected_originals[selected_index]
-        result = replace(result, candidates=tuple(repaired_candidates))
-        violation = sum(max(0.0, value) for value in selected.evaluation.inequality_constraints)
+        def selection_key(candidate: CandidateSolution) -> tuple[Any, ...]:
+            return (
+                self._rank(candidate, self.objective_direction)[:2],
+                sign * raw_objective_score(candidate),
+            )
+
         evaluated_candidates = repairing_problem.evaluations
+
+        def candidate_for(item: _CandidateEvaluation) -> CandidateSolution:
+            return CandidateSolution(
+                item.repaired_decision, item.repaired_evaluation
+            )
+
+        best_feasible_item: _CandidateEvaluation | None = None
+        for item in evaluated_candidates:
+            candidate = candidate_for(item)
+            if not candidate.evaluation.feasible:
+                continue
+            if (
+                best_feasible_item is None
+                or selection_key(candidate)
+                < selection_key(candidate_for(best_feasible_item))
+            ):
+                best_feasible_item = item
+
+        if best_feasible_item is not None:
+            selected = candidate_for(best_feasible_item)
+            selected_original = best_feasible_item.original_decision
+            if not any(
+                normalised_distance(
+                    candidate.decision,
+                    selected.decision,
+                    repairing_problem.bounds,
+                )
+                <= self.diversity_tolerance
+                for candidate in repaired_candidates
+            ):
+                repaired_candidates.append(selected)
+        else:
+            selected_index = min(
+                range(len(repaired_candidates)),
+                key=lambda index: selection_key(repaired_candidates[index]),
+            )
+            selected = repaired_candidates[selected_index]
+            original_matches = [
+                item
+                for item in evaluated_candidates
+                if normalised_distance(
+                    item.repaired_decision,
+                    selected.decision,
+                    repairing_problem.bounds,
+                )
+                <= self.diversity_tolerance
+                and item.repaired_evaluation == selected.evaluation
+            ]
+            if not original_matches:
+                raise RuntimeError(
+                    "selected repaired candidate lacks a matching original decision"
+                )
+            selected_original = original_matches[-1].original_decision
+        result = replace(result, candidates=tuple(repaired_candidates))
+        violation = sum(
+            max(0.0, value)
+            for value in selected.evaluation.inequality_constraints
+        )
         total_evaluations = len(evaluated_candidates)
         feasible_before = sum(
             item.original_evaluation.feasible for item in evaluated_candidates
@@ -378,7 +499,12 @@ class OptimizationEMSController:
             item.repaired_evaluation.feasible for item in evaluated_candidates
         )
         repaired_count = sum(
-            item.original_decision != item.repaired_decision
+            normalised_distance(
+                item.original_decision,
+                item.repaired_decision,
+                repairing_problem.bounds,
+            )
+            > self.diversity_tolerance
             for item in evaluated_candidates
         )
         infeasible_after = total_evaluations - feasible_after
@@ -436,18 +562,15 @@ class OptimizationEMSController:
         repaired_evaluations = tuple(
             item.repaired_evaluation for item in evaluated_candidates
         )
-        best_before = (
+        best_before_candidate = (
             min(original_candidates, key=selection_key)
-            if original_candidates else None
-        )
-        feasible_repaired = tuple(
-            CandidateSolution(item.repaired_decision, item.repaired_evaluation)
-            for item in evaluated_candidates
-            if item.repaired_evaluation.feasible
+            if original_candidates
+            else None
         )
         best_feasible = (
-            min(feasible_repaired, key=selection_key)
-            if feasible_repaired else None
+            candidate_for(best_feasible_item)
+            if best_feasible_item is not None
+            else None
         )
         variable_names = tuple(variable.name for variable in base.variables)
         repair_changes = [
@@ -460,8 +583,209 @@ class OptimizationEMSController:
             for index, (before, after) in enumerate(
                 zip(selected_original, selected.decision)
             )
-            if before != after
+            if normalised_distance(
+                (before,),
+                (after,),
+                (
+                    (base.bounds[0][index],),
+                    (base.bounds[1][index],),
+                ),
+            )
+            > self.diversity_tolerance
         ]
+
+        def objective_summary(
+            items: list[_CandidateEvaluation],
+            *,
+            repaired: bool,
+        ) -> tuple[float | None, float | None, float | None]:
+            if not items:
+                return None, None, None
+            if repaired:
+                values = [
+                    raw_objective_score(candidate_for(item))
+                    for item in items
+                ]
+            else:
+                values = [
+                    raw_objective_score(
+                        CandidateSolution(
+                            item.original_decision,
+                            item.original_evaluation,
+                        )
+                    )
+                    for item in items
+                ]
+            best_index = min(
+                range(len(values)), key=lambda index: sign * values[index]
+            )
+            worst_index = max(
+                range(len(values)), key=lambda index: sign * values[index]
+            )
+            return (
+                values[best_index],
+                sum(values) / len(values),
+                values[worst_index],
+            )
+
+        grouped: dict[int, list[_CandidateEvaluation]] = {}
+        for item in evaluated_candidates:
+            grouped.setdefault(item.generation, []).append(item)
+        per_generation: list[dict[str, Any]] = []
+        previous_feasible_signed: float | None = None
+        global_best_feasible_signed: float | None = None
+        global_best_feasible_raw: float | None = None
+        for generation in sorted(grouped):
+            items = grouped[generation]
+            count = len(items)
+            raw_decisions = [item.original_decision for item in items]
+            repaired_decisions = [item.repaired_decision for item in items]
+            unique_raw = count_unique_decisions(
+                raw_decisions,
+                repairing_problem.bounds,
+                self.diversity_tolerance,
+            )
+            unique_repaired = count_unique_decisions(
+                repaired_decisions,
+                repairing_problem.bounds,
+                self.diversity_tolerance,
+            )
+            modified_count = sum(
+                normalised_distance(
+                    item.original_decision,
+                    item.repaired_decision,
+                    repairing_problem.bounds,
+                )
+                > self.diversity_tolerance
+                for item in items
+            )
+            generation_feasible_before = sum(
+                item.original_evaluation.feasible for item in items
+            )
+            generation_feasible_after = sum(
+                item.repaired_evaluation.feasible for item in items
+            )
+            generation_best_before, mean_before, worst_before = objective_summary(
+                items, repaired=False
+            )
+            best_after, mean_after, worst_after = objective_summary(
+                items, repaired=True
+            )
+            feasible_items = [
+                (item, raw_objective_score(candidate_for(item)))
+                for item in items
+                if item.repaired_evaluation.feasible
+            ]
+            feasible_raw: float | None
+            if feasible_items:
+                feasible_item, feasible_raw = min(
+                    feasible_items, key=lambda pair: sign * pair[1]
+                )
+                feasible_signed: float | None = sign * feasible_raw
+                feasible_objectives: list[float] | None = list(
+                    feasible_item.repaired_evaluation.objectives
+                )
+            else:
+                feasible_raw = None
+                feasible_signed = None
+                feasible_objectives = None
+            improvement = (
+                previous_feasible_signed - feasible_signed
+                if previous_feasible_signed is not None
+                and feasible_signed is not None
+                else None
+            )
+            previous_feasible_signed = feasible_signed
+            previous_global_signed = global_best_feasible_signed
+            if (
+                feasible_signed is not None
+                and (
+                    global_best_feasible_signed is None
+                    or feasible_signed < global_best_feasible_signed
+                )
+            ):
+                global_best_feasible_signed = feasible_signed
+                global_best_feasible_raw = feasible_raw
+            global_improvement = (
+                previous_global_signed - global_best_feasible_signed
+                if previous_global_signed is not None
+                and global_best_feasible_signed is not None
+                else None
+            )
+            collapse_count = max(0, unique_raw - unique_repaired)
+            per_generation.append(
+                {
+                    "generation": generation,
+                    "candidate_count": count,
+                    "unique_raw_candidates": unique_raw,
+                    "unique_repaired_candidates": unique_repaired,
+                    "raw_diversity_ratio": unique_raw / count if count else 0.0,
+                    "repaired_diversity_ratio": (
+                        unique_repaired / count if count else 0.0
+                    ),
+                    "repair_modified_count": modified_count,
+                    "repair_modified_fraction": (
+                        modified_count / count if count else 0.0
+                    ),
+                    "repair_modified_percent": (
+                        100.0 * modified_count / count if count else 0.0
+                    ),
+                    "feasible_before_repair": generation_feasible_before,
+                    "feasible_before_repair_fraction": (
+                        generation_feasible_before / count if count else 0.0
+                    ),
+                    "feasible_after_repair": generation_feasible_after,
+                    "feasible_after_repair_fraction": (
+                        generation_feasible_after / count if count else 0.0
+                    ),
+                    "feasible_candidate_count": generation_feasible_after,
+                    "best_objective_before_repair": generation_best_before,
+                    "mean_objective_before_repair": mean_before,
+                    "worst_objective_before_repair": worst_before,
+                    "best_objective_after_repair": best_after,
+                    "mean_objective_after_repair": mean_after,
+                    "worst_objective_after_repair": worst_after,
+                    "best_objective": best_after,
+                    "mean_objective": mean_after,
+                    "worst_objective": worst_after,
+                    "best_feasible_objective_after_repair": feasible_raw,
+                    "best_feasible_objectives_after_repair": feasible_objectives,
+                    "objective_improvement": improvement,
+                    "global_best_feasible_objective_so_far": (
+                        global_best_feasible_raw
+                    ),
+                    "global_best_feasible_improvement": global_improvement,
+                    "repair_induced_collapse_count": collapse_count,
+                    "repair_induced_collapse_fraction": (
+                        collapse_count / unique_raw if unique_raw else 0.0
+                    ),
+                    "repair_induced_candidate_collapse": collapse_count > 0,
+                    "objective_definition": (
+                        "weighted_sum_of_four_objectives"
+                        if items
+                        and len(items[0].repaired_evaluation.objectives) == 4
+                        else "first_objective"
+                    ),
+                }
+            )
+
+        best_feasible_details: dict[str, Any] | None = None
+        if best_feasible is not None:
+            best_feasible_details = {
+                "decision": list(best_feasible.decision),
+                "objectives": list(best_feasible.evaluation.objectives),
+                "objective_score": raw_objective_score(best_feasible),
+                "constraint_values": list(
+                    best_feasible.evaluation.inequality_constraints
+                ),
+                "feasible": best_feasible.evaluation.feasible,
+                "generation": (
+                    best_feasible_item.generation
+                    if best_feasible_item is not None
+                    else None
+                ),
+                "dispatch": asdict(base.decode(best_feasible.decision)),
+            }
         candidate_diagnostics = {
             "total_candidates_evaluated": total_evaluations,
             "feasible_before_repair": feasible_before,
@@ -470,6 +794,7 @@ class OptimizationEMSController:
             "remain_infeasible_after_repair": infeasible_after,
             "repair_failure_count": repairing_problem.repair_failure_count,
             "invalid_candidate_count": repairing_problem.invalid_candidate_count,
+            "no_feasible_candidate": feasible_after == 0,
             "constraint_violations": {
                 "before_repair": violation_metrics(tuple(
                     item.original_evaluation for item in evaluated_candidates
@@ -477,23 +802,25 @@ class OptimizationEMSController:
                 "after_repair": violation_metrics(repaired_evaluations),
             },
             "best_objective_before_repair": (
-                list(best_before.evaluation.objectives) if best_before else None
+                list(best_before_candidate.evaluation.objectives)
+                if best_before_candidate
+                else None
             ),
             "best_objective_after_repair": (
-                list(min(
-                    (
-                        CandidateSolution(
-                            item.repaired_decision, item.repaired_evaluation
-                        )
-                        for item in evaluated_candidates
-                    ),
-                    key=selection_key,
-                ).evaluation.objectives)
-                if evaluated_candidates else None
+                list(
+                    min(
+                        (candidate_for(item) for item in evaluated_candidates),
+                        key=selection_key,
+                    ).evaluation.objectives
+                )
+                if evaluated_candidates
+                else None
             ),
             "best_feasible_candidate": (
                 list(best_feasible.decision) if best_feasible else None
             ),
+            "best_feasible_candidate_details": best_feasible_details,
+            "per_generation": per_generation,
             "selected_candidate": {
                 "original_candidate": list(selected_original),
                 "repaired_candidate": list(selected.decision),
@@ -580,17 +907,35 @@ class OptimizationEMSController:
                 "objective_mode": self.objective_mode,
                 "objective_scales": list(self.objective_scales),
                 "objective_weights": list(self.objective_weights),
+                "convergence_patience": self.convergence_patience,
+                "convergence_tolerance": self.convergence_tolerance,
+                "convergence_min_generations": self.convergence_min_generations,
+                "objective_direction": self.objective_direction,
+                "diversity_tolerance": self.diversity_tolerance,
             },
             "optimizer_parameters": asdict(
                 make_optimizer(
                     self.algorithm,
                     population_size=self.population_size,
                     iterations=self.iterations,
+                    convergence_patience=self.convergence_patience,
+                    convergence_tolerance=self.convergence_tolerance,
+                    convergence_min_generations=(
+                        self.convergence_min_generations
+                    ),
+                    objective_direction=self.objective_direction,
+                    diversity_tolerance=self.diversity_tolerance,
                 )
             ),
             "seed": item.result.random_seed,
             "runtime_seconds": item.result.runtime_seconds,
             "evaluations": item.result.evaluations,
+            "max_iterations": item.result.max_iterations,
+            "iterations_executed": item.result.iterations_executed,
+            "stopping_generation": item.result.stopping_generation,
+            "termination_reason": item.result.termination_reason,
+            "converged": item.result.converged,
+            "feasible_candidate_found": item.result.feasible_candidate_found,
             "feasibility_rate": item.feasibility_rate,
             "feasibility_rate_before_repair": (
                 item.candidate_diagnostics["feasible_before_repair"]

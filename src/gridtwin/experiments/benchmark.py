@@ -20,6 +20,7 @@ from gridtwin import __version__
 from gridtwin.core.config import SimulationConfig, load_config
 from gridtwin.core.provenance import git_commit_sha
 from gridtwin.core.random import validate_seed
+from gridtwin.evaluation.validation import summarize_validation_runs
 from gridtwin.experiments.simulation import run_simulation
 
 BenchmarkStrategy = Literal["rule-based", "pso", "ga", "gwo", "fa", "nsga2"]
@@ -106,12 +107,47 @@ def _run_metrics(
     optimization_records = (
         _read_json_array(optimization_path) if optimization_path.is_file() else []
     )
+    validation_path = run_directory / "validation.json"
+    validation = (
+        _read_json(validation_path) if validation_path.is_file() else None
+    )
     optimization_steps = len(optimization_records)
     selected_objectives = [
         float(record["objectives"][0])
         for record in optimization_records
         if record.get("objectives")
     ]
+    optimization_last = optimization_records[-1] if optimization_records else {}
+    last_diagnostics = (
+        optimization_last.get("candidate_diagnostics")
+        if isinstance(optimization_last, dict)
+        else {}
+    ) or {}
+    last_generations = last_diagnostics.get("per_generation") or []
+    last_generation = last_generations[-1] if last_generations else {}
+    all_generations = [
+        generation
+        for record in optimization_records
+        if isinstance(record, dict)
+        for generation in (
+            (record.get("candidate_diagnostics") or {}).get("per_generation") or []
+        )
+    ]
+    executed_iterations = [
+        float(record["iterations_executed"])
+        for record in optimization_records
+        if isinstance(record, dict)
+        and isinstance(record.get("iterations_executed"), (int, float))
+    ]
+    repair_fractions = [
+        float(generation["repair_modified_fraction"])
+        for generation in all_generations
+        if isinstance(generation, dict)
+        and isinstance(generation.get("repair_modified_fraction"), (int, float))
+    ]
+    last_feasible_details = last_diagnostics.get(
+        "best_feasible_candidate_details"
+    ) or {}
     power_flow = summary["power_flow"]
     energy = summary["energy_kwh"]
     priority = summary["load_priority"]
@@ -231,6 +267,87 @@ def _run_metrics(
             len(record.get("constraint_violations", []))
             for record in optimization_records
         ),
+        "optimization_diagnostics_file": (
+            str(run_directory / "optimization.json")
+            if optimization_records
+            else None
+        ),
+        "optimization_termination_reason_last": (
+            optimization_last.get("termination_reason")
+            if optimization_records
+            else None
+        ),
+        "optimization_termination_reasons": sorted(
+            {
+                str(record.get("termination_reason"))
+                for record in optimization_records
+                if isinstance(record, dict) and record.get("termination_reason")
+            }
+        ),
+        "optimization_converged_step_count": sum(
+            record.get("converged") is True
+            for record in optimization_records
+            if isinstance(record, dict)
+        ),
+        "optimization_iterations_executed_total": (
+            int(sum(executed_iterations)) if executed_iterations else None
+        ),
+        "optimization_iterations_executed_mean": (
+            mean(executed_iterations) if executed_iterations else None
+        ),
+        "optimization_best_feasible_objective_last": (
+            last_feasible_details.get("objective_score")
+            if last_feasible_details
+            else None
+        ),
+        "optimization_best_feasible_objectives_last": (
+            last_feasible_details.get("objectives")
+            if last_feasible_details
+            else None
+        ),
+        "optimization_best_feasible_candidate_last": (
+            last_diagnostics.get("best_feasible_candidate")
+            if optimization_records
+            else None
+        ),
+        "optimization_best_feasible_dispatch_last": (
+            last_feasible_details.get("dispatch")
+            if last_feasible_details
+            else None
+        ),
+        "optimization_feasible_candidate_count_last_generation": (
+            last_generation.get("feasible_candidate_count")
+            if last_generation
+            else None
+        ),
+        "optimization_unique_repaired_candidates_last_generation": (
+            last_generation.get("unique_repaired_candidates")
+            if last_generation
+            else None
+        ),
+        "optimization_unique_raw_candidates_last_generation": (
+            last_generation.get("unique_raw_candidates")
+            if last_generation
+            else None
+        ),
+        "optimization_repair_modified_fraction_mean": (
+            mean(repair_fractions) if repair_fractions else None
+        ),
+        "optimization_feasible_counts_by_generation_last_step": [
+            generation.get("feasible_candidate_count")
+            for generation in last_generations
+            if isinstance(generation, dict)
+        ],
+        "optimization_repaired_diversity_by_generation_last_step": [
+            generation.get("unique_repaired_candidates")
+            for generation in last_generations
+            if isinstance(generation, dict)
+        ],
+        "optimization_repair_modified_fraction_by_generation_last_step": [
+            generation.get("repair_modified_fraction")
+            for generation in last_generations
+            if isinstance(generation, dict)
+        ],
         "network_analysis_enabled": power_flow["enabled"],
         "thermal_assessment_available": metadata.get(
             "thermal_limit_assessment_available", False
@@ -241,6 +358,17 @@ def _run_metrics(
         "analysis_mode": metadata["simulation_scope"],
         "seed": metadata["random_seed"],
         "timestep_hours": config.timestep_minutes / 60,
+        "validation_status": (
+            validation.get("status") if isinstance(validation, dict) else "missing"
+        ),
+        "validation_failed_checks": (
+            validation.get("failed_checks", [])
+            if isinstance(validation, dict)
+            else []
+        ),
+        "validation_summary": (
+            validation.get("summary") if isinstance(validation, dict) else None
+        ),
     }
 
 
@@ -547,6 +675,7 @@ def run_benchmark(
         strategy: _aggregate_metrics(records)
         for strategy, records in raw_runs.items()
     }
+    validation_summary = summarize_validation_runs(run_manifest)
     comparison = {
         "schema_version": "gridtwin.benchmark.v1",
         "analysis_mode": "quasi_static_ems_comparison",
@@ -554,6 +683,7 @@ def run_benchmark(
         "run_count_per_strategy": run_count,
         "strategies": summaries,
         "paired_significance_tests": _paired_significance_tests(raw_runs),
+        "validation": validation_summary,
         "limitations": [
             "Dynamic-frequency results are stored and evaluated separately.",
             "A deterministic LP/MILP reference is not available in this repository.",
@@ -602,6 +732,15 @@ def run_benchmark(
         ),
         "analysis_mode": "quasi_static_ems_comparison",
         "dynamic_frequency_included": False,
+        "validation": {
+            "status_counts": validation_summary["validation_status_counts"],
+            "failed_check_run_counts": validation_summary[
+                "failed_check_run_counts"
+            ],
+            "failed_check_run_counts_by_category": validation_summary[
+                "failed_check_run_counts_by_category"
+            ],
+        },
     }
     (benchmark_directory / "metadata.json").write_text(
         json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n",

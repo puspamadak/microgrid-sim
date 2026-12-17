@@ -16,7 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 from gridtwin import __version__
-from gridtwin.components.battery import aggregate_battery_spec
+from gridtwin.components.battery import BatteryIntervention, aggregate_battery_spec
 from gridtwin.components.inverter import InverterSpec
 from gridtwin.components.solar import SolarPVSpec
 from gridtwin.components.wind import WindSourceSpec
@@ -1066,6 +1066,13 @@ def _synchronize_simulation_from_network(
         )
     ]
     battery = list(simulation.battery_power_kw)
+    battery_by_device = [
+        list(profile)
+        for profile in (
+            simulation.battery_power_by_device
+            or _split_profile(tuple(battery), config.battery_devices)
+        )
+    ]
     pv_q = list(simulation.pv_reactive_kvar)
     wind_q = list(simulation.wind_reactive_kvar)
     battery_q = list(simulation.battery_reactive_kvar)
@@ -1105,6 +1112,17 @@ def _synchronize_simulation_from_network(
                 result = dispatch_by_id.get(device_id)
                 if result is not None:
                     values[index][step] = result.active_power_kw
+        battery_dispatch_by_id = {
+            item.device_id: item
+            for item in snapshot.reactive_dispatch
+            if item.device_kind == "battery"
+        }
+        for index, device_id in enumerate(config.battery_device_ids):
+            result = battery_dispatch_by_id.get(device_id)
+            if result is not None and index < len(battery_by_device):
+                battery_by_device[index][step] = result.active_power_kw
+        if battery_by_device:
+            battery[step] = sum(profile[step] for profile in battery_by_device)
         if config.statcoms:
             if not statcom_q:
                 statcom_q = [[0.0] * config.time_steps for _ in config.statcoms]
@@ -1155,6 +1173,99 @@ def _synchronize_simulation_from_network(
             - snapshot.total_active_losses_kw
         )
 
+    battery_soc_by_device: list[list[float]] = []
+    battery_soc: list[float] = []
+    battery_self_discharge: list[float] = [0.0] * config.time_steps
+    battery_degradation_cost: list[float] = [0.0] * config.time_steps
+    battery_soc_violations: list[OperatingConstraintViolation] = []
+    battery_interventions = list(simulation.battery_interventions)
+    if config.battery_devices and len(battery_by_device) == len(config.battery_devices):
+        timestep_hours = config.timestep_minutes / 60
+        battery_specs = tuple(
+            device.component_spec() for device in config.battery_devices
+        )
+        battery_soc_by_device = [[] for _ in battery_specs]
+        battery_soc_before_by_device = [[] for _ in battery_specs]
+        for index, (_, spec) in enumerate(
+            zip(config.battery_devices, battery_specs)
+        ):
+            soc = spec.resolved_initial_soc()
+            for step, power_kw in enumerate(battery_by_device[index]):
+                battery_soc_before_by_device[index].append(soc)
+                energy_before_kwh = soc * spec.capacity_kwh
+                energy_after_self_discharge_kwh = spec.energy_after_self_discharge_kwh(
+                    energy_before_kwh, timestep_hours
+                )
+                battery_self_discharge[step] += (
+                    energy_before_kwh - energy_after_self_discharge_kwh
+                )
+                if power_kw >= 0:
+                    energy_after_kwh = (
+                        energy_after_self_discharge_kwh
+                        - power_kw * timestep_hours / spec.discharge_efficiency
+                    )
+                else:
+                    energy_after_kwh = (
+                        energy_after_self_discharge_kwh
+                        + spec.charge_efficiency * abs(power_kw) * timestep_hours
+                    )
+                soc = energy_after_kwh / spec.capacity_kwh
+                if (
+                    soc < spec.min_soc - 1e-9
+                    or soc > spec.max_soc + 1e-9
+                ):
+                    limit = spec.min_soc if soc < spec.min_soc else spec.max_soc
+                    battery_soc_violations.append(
+                        OperatingConstraintViolation(
+                            step,
+                            "battery_soc",
+                            soc,
+                            limit,
+                            abs(soc - limit),
+                        )
+                    )
+                elif soc < spec.min_soc:
+                    soc = spec.min_soc
+                elif soc > spec.max_soc:
+                    soc = spec.max_soc
+                battery_soc_by_device[index].append(soc)
+                battery_degradation_cost[step] += (
+                    abs(power_kw)
+                    * timestep_hours
+                    * spec.degradation_cost_per_kwh
+                )
+        total_capacity = sum(spec.capacity_kwh for spec in battery_specs)
+        battery_soc = [
+            sum(
+                spec.capacity_kwh * battery_soc_by_device[index][step]
+                for index, spec in enumerate(battery_specs)
+            )
+            / total_capacity
+            for step in range(config.time_steps)
+        ]
+        for step, applied_power_kw in enumerate(battery):
+            requested_power_kw = (
+                simulation.battery_power_kw[step]
+                if step < len(simulation.battery_power_kw)
+                else applied_power_kw
+            )
+            if abs(applied_power_kw - requested_power_kw) <= 1e-6:
+                continue
+            soc_before = sum(
+                spec.capacity_kwh * battery_soc_before_by_device[index][step]
+                for index, spec in enumerate(battery_specs)
+            ) / total_capacity
+            battery_interventions.append(
+                BatteryIntervention(
+                    step,
+                    requested_power_kw,
+                    applied_power_kw,
+                    soc_before,
+                    battery_soc[step],
+                    "AC network dispatch adjusted battery active power",
+                )
+            )
+
     for step in range(min(config.time_steps, len(pv))):
         pv_available = profiles.get("pv_kw", ())
         if step < len(pv_available):
@@ -1163,7 +1274,10 @@ def _synchronize_simulation_from_network(
         if step < len(wind_available):
             wind_curtailed[step] = max(0.0, wind_available[step] - wind[step])
 
-    operating_violations = list(simulation.operating_constraint_violations)
+    operating_violations = [
+        *simulation.operating_constraint_violations,
+        *battery_soc_violations,
+    ]
     if (
         config.loads
         and len(simulation.load_served_fraction) == config.time_steps
@@ -1215,6 +1329,28 @@ def _synchronize_simulation_from_network(
             if config.wind_devices else simulation.wind_generation_by_device
         ),
         battery_power_kw=tuple(battery),
+        battery_power_by_device=(
+            tuple(tuple(row) for row in battery_by_device)
+            if battery_by_device
+            else simulation.battery_power_by_device
+        ),
+        battery_soc=(tuple(battery_soc) if battery_soc else simulation.battery_soc),
+        battery_soc_by_device=(
+            tuple(tuple(row) for row in battery_soc_by_device)
+            if battery_soc_by_device
+            else simulation.battery_soc_by_device
+        ),
+        battery_self_discharge_kwh=(
+            tuple(battery_self_discharge)
+            if battery_soc_by_device
+            else simulation.battery_self_discharge_kwh
+        ),
+        battery_degradation_cost=(
+            tuple(battery_degradation_cost)
+            if battery_soc_by_device
+            else simulation.battery_degradation_cost
+        ),
+        battery_interventions=tuple(battery_interventions),
         pv_reactive_kvar=tuple(pv_q),
         wind_reactive_kvar=tuple(wind_q),
         battery_reactive_kvar=tuple(battery_q),
@@ -2131,6 +2267,13 @@ def run_simulation(
                 objective_mode=config.optimization_objective_mode,
                 objective_scales=config.optimization_objective_scales,
                 objective_weights=config.optimization_objective_weights,
+                convergence_patience=config.optimization_convergence_patience,
+                convergence_tolerance=config.optimization_convergence_tolerance,
+                convergence_min_generations=(
+                    config.optimization_convergence_min_generations
+                ),
+                objective_direction=config.optimization_objective_direction,
+                diversity_tolerance=config.optimization_diversity_tolerance,
             )
         )
         simulation = TimeSeriesMicrogridSimulator(ems_controller=controller).simulate(inputs)
@@ -2584,6 +2727,11 @@ def run_simulation(
             "population_size": config.optimization_population_size if config.ems == "optimization" else None,
             "iterations": config.optimization_iterations if config.ems == "optimization" else None,
             "horizon_steps": config.optimization_horizon_steps if config.ems == "optimization" else None,
+            "convergence_patience": config.optimization_convergence_patience if config.ems == "optimization" else None,
+            "convergence_tolerance": config.optimization_convergence_tolerance if config.ems == "optimization" else None,
+            "convergence_min_generations": config.optimization_convergence_min_generations if config.ems == "optimization" else None,
+            "objective_direction": config.optimization_objective_direction if config.ems == "optimization" else None,
+            "diversity_tolerance": config.optimization_diversity_tolerance if config.ems == "optimization" else None,
             "profile_assumption": "persistence" if config.ems == "optimization" else None,
             "optimization_steps": len(optimization_records),
             "optimization_records_file": "optimization.json" if optimization_records else None,
@@ -2634,6 +2782,58 @@ def run_simulation(
         shutil.copyfile(run_directory / "execution.log", run_directory / "simulation.log")
         raise
     shutil.copyfile(run_directory / "execution.log", run_directory / "simulation.log")
+    from gridtwin.evaluation.validation import (
+        VALIDATION_SCHEMA_VERSION,
+        write_validation_report,
+    )
+
+    try:
+        _, validation_payload = write_validation_report(run_directory, config=config)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RuntimeError,
+        AssertionError,
+    ) as error:
+        validation_payload = {
+            "schema_version": VALIDATION_SCHEMA_VERSION,
+            "run_directory": str(run_directory),
+            "status": "fail",
+            "failed_checks": ["validator_internal_error"],
+            "summary": {
+                "check_count": 0,
+                "passed_check_count": 0,
+                "failed_check_count": 1,
+                "not_applicable_check_count": 0,
+                "accounting_failed_check_count": 0,
+                "constraint_failed_check_count": 0,
+                "consistency_failed_check_count": 1,
+                "internal_error": {
+                    "type": type(error).__name__,
+                    "message": str(error),
+                },
+            },
+            "checks": [],
+        }
+        (run_directory / "validation.json").write_text(
+            json.dumps(validation_payload, indent=2, sort_keys=True, allow_nan=False)
+            + "\n",
+            encoding="utf-8",
+        )
+    if "validation.json" not in metadata["result_exports"]:
+        metadata["result_exports"].append("validation.json")
+    metadata["validation"] = {
+        "file": "validation.json",
+        "status": validation_payload["status"],
+        "failed_checks": validation_payload["failed_checks"],
+        "summary": validation_payload["summary"],
+    }
+    (run_directory / "metadata.json").write_text(
+        json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
     return run_directory
 
 

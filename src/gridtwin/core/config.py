@@ -451,6 +451,11 @@ class SimulationConfig(BaseModel):
     optimization_ac_network_constraints: bool = False
     optimization_objective_scales: tuple[float, float, float, float] = (1000.0, 100.0, 100.0, 100.0)
     optimization_objective_weights: tuple[float, float, float, float] = (0.4, 0.3, 0.2, 0.1)
+    optimization_convergence_patience: int | None = Field(default=None, ge=1)
+    optimization_convergence_tolerance: float = Field(default=0.0, ge=0)
+    optimization_convergence_min_generations: int = Field(default=1, ge=1)
+    optimization_objective_direction: Literal["min", "max"] = "min"
+    optimization_diversity_tolerance: float = Field(default=1e-6, ge=0)
     grid_import_limit_kw: float = Field(default=10000.0, ge=0)
     grid_export_limit_kw: float = Field(default=10000.0, ge=0)
     unserved_energy_cost_per_kwh: float | None = Field(default=None, ge=0)
@@ -684,6 +689,16 @@ class SimulationConfig(BaseModel):
             raise ValueError("optimization_objective_weights must be nonnegative and sum to one")
         if self.ems == "optimization" and not self.battery_devices:
             raise ValueError("optimization EMS requires a configured battery")
+        if (
+            not isfinite(self.optimization_convergence_tolerance)
+            or self.optimization_convergence_tolerance < 0
+        ):
+            raise ValueError("optimization_convergence_tolerance must be finite and nonnegative")
+        if (
+            not isfinite(self.optimization_diversity_tolerance)
+            or self.optimization_diversity_tolerance < 0
+        ):
+            raise ValueError("optimization_diversity_tolerance must be finite and nonnegative")
         generator_ids = (
             {"pv", "wind", "battery"}
             | set(self.pv_device_ids)

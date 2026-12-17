@@ -21,6 +21,7 @@ from uuid import uuid4
 import pandas as pd
 
 from gridtwin.core.config import STATCOMRunConfig, SimulationConfig
+from gridtwin.evaluation.validation import summarize_validation_runs
 from gridtwin.experiments.simulation import run_simulation
 
 logger = logging.getLogger(__name__)
@@ -645,6 +646,12 @@ def run_statcom_comparison(
         else "completed"
         if set(case_frames) == {"statcom_off", "statcom_on"}
         else "failed"
+    )
+    metadata["validation"] = summarize_validation_runs(
+        [
+            {"case": case, "run_directory": str(path)}
+            for case, path in run_directories.items()
+        ]
     )
     metadata["elapsed_seconds"] = perf_counter() - started
     (experiment_directory / "metadata.json").write_text(

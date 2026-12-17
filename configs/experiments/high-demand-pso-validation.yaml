@@ -1,0 +1,7 @@
+scenario_config: scenarios/ieee33-high-demand.yaml
+strategies:
+  - pso
+runs: 3
+seed_start: 1729
+output_directory: results/high-demand-pso-validation
+value_of_lost_load_per_kwh: 1.0

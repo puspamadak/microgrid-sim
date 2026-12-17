@@ -47,6 +47,26 @@ def _build_parser() -> argparse.ArgumentParser:
     simulate.add_argument("--iterations", type=int, help="optimizer generation/iteration limit")
     simulate.add_argument("--horizon-steps", type=int, help="receding-horizon lookahead length")
     simulate.add_argument("--seed", type=int, help="override the random seed")
+    simulate.add_argument(
+        "--convergence-patience", type=int,
+        help="consecutive stagnant generations before PSO early stopping",
+    )
+    simulate.add_argument(
+        "--convergence-tolerance", type=float,
+        help="nonnegative PSO primary-objective improvement tolerance",
+    )
+    simulate.add_argument(
+        "--convergence-min-generations", type=int,
+        help="minimum generations before PSO early stopping is permitted",
+    )
+    simulate.add_argument(
+        "--objective-direction", choices=("min", "max"),
+        help="optimization objective direction",
+    )
+    simulate.add_argument(
+        "--diversity-tolerance", type=float,
+        help="normalized max-norm tolerance for candidate diversity counts",
+    )
     simulate.add_argument("--output-dir", help="override the root directory for unique run outputs")
 
     benchmark = commands.add_parser(
@@ -192,6 +212,18 @@ def _simulate(args: argparse.Namespace) -> int:
             values["optimization_horizon_steps"] = args.horizon_steps
         if args.seed is not None:
             values["random_seed"] = args.seed
+        if args.convergence_patience is not None:
+            values["optimization_convergence_patience"] = args.convergence_patience
+        if args.convergence_tolerance is not None:
+            values["optimization_convergence_tolerance"] = args.convergence_tolerance
+        if args.convergence_min_generations is not None:
+            values["optimization_convergence_min_generations"] = (
+                args.convergence_min_generations
+            )
+        if args.objective_direction is not None:
+            values["optimization_objective_direction"] = args.objective_direction
+        if args.diversity_tolerance is not None:
+            values["optimization_diversity_tolerance"] = args.diversity_tolerance
         if args.output_dir is not None:
             values["output_directory"] = args.output_dir
         resolved = SimulationConfig.model_validate(values)

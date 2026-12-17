@@ -69,3 +69,57 @@ contribution rather than a positive loss sink.
 The STATCOM in this simulation is a steady-state/quasi-static network element. It
 does not model converter switching, electromagnetic transients, or dynamic
 frequency stability.
+
+
+## Configurable PSO convergence and repair diagnostics
+
+The PSO implementation accepts optional convergence settings through both
+`SimulationConfig` YAML fields and the `simulate` CLI:
+
+- `optimization_convergence_patience` (default `null` disables early stopping),
+- `optimization_convergence_tolerance` (default `0.0`, nonnegative),
+- `optimization_convergence_min_generations` (default `1`, minimum generation
+  guard before stopping),
+- `optimization_objective_direction` (`min` or `max`, default `min`),
+- `optimization_diversity_tolerance` (default `1e-6`, normalized max-norm
+  tolerance used for deterministic dispatch equality and diversity counts).
+
+CLI equivalents are `--convergence-patience`, `--convergence-tolerance`,
+`--convergence-min-generations`, `--objective-direction`, and
+`--diversity-tolerance`. Early stopping requires the best feasible primary
+objective improvement to remain at or below tolerance for the configured
+number of consecutive generations and at or after the minimum-generation
+guard. Hitting the iteration limit is reported as `max_iterations` (or
+`max_iterations_no_feasible_candidate`) and is never labeled converged.
+
+Every optimization step in `optimization.json` records termination reason,
+iterations executed, stopping generation, feasible-candidate existence,
+per-generation raw/repaired unique-candidate counts, repair modification
+rates, feasible-before/after counts, objective summaries, improvement from the
+previous generation, repair-induced collapse counts, and the best feasible
+repaired candidate/dispatch. The bundled six-scenario suite uses population 12,
+at most 20 iterations, patience 5, tolerance 0.01, minimum 10 generations, and
+three seeds starting at 1729.
+
+Run the committed three-seed full suite with:
+
+```sh
+.venv/bin/gridtwin experiment-suite --config configs/experiments/full-suite.yaml
+```
+
+Run the dedicated three-seed high-demand PSO validation export with:
+
+```sh
+.venv/bin/gridtwin benchmark --config configs/experiments/high-demand-pso-validation.yaml
+```
+
+Run the matched STATCOM off/on comparison for normal and high reactive demand:
+
+```sh
+.venv/bin/gridtwin statcom-comparison \
+  --scenario ieee33-reactive-support \
+  --output-dir results/statcom-comparison
+.venv/bin/gridtwin statcom-comparison \
+  --scenario ieee33-reactive-support-high-demand \
+  --output-dir results/statcom-comparison
+```

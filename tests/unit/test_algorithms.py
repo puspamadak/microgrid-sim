@@ -224,3 +224,90 @@ def test_nsga2_optimizes_four_objective_ems_problem() -> None:
     assert all(candidate.evaluation.inequality_constraints[-1] == -1.0 for candidate in result.candidates)
     assert len(result.convergence_history) == 5
     assert all(record.pareto_front_size is not None for record in result.convergence_history)
+
+
+def _constant_problem(constraint_value: float = -1.0) -> VectorOptimizationProblem:
+    return VectorOptimizationProblem(
+        variables=(DecisionVariable("x", -1.0, 1.0),),
+        objectives=(FunctionalObjective("constant", lambda decision: 3.0),),
+        constraints=(
+            FunctionalConstraint("bound", lambda decision: constraint_value),
+        ),
+    )
+
+
+def test_pso_early_stopping_uses_patience_tolerance_and_min_generations() -> None:
+    optimizer = ParticleSwarmOptimizer(
+        population_size=4,
+        iterations=10,
+        convergence_patience=2,
+        convergence_tolerance=0.0,
+        convergence_min_generations=3,
+    )
+    result = optimizer.optimize(_constant_problem(), 7)
+    assert result.termination_reason == "convergence_tolerance_reached"
+    assert result.converged is True
+    assert result.feasible_candidate_found is True
+    assert result.stopping_generation == 3
+    assert result.iterations_executed == 3
+    assert result.max_iterations == 10
+    assert len(result.convergence_history) == 4
+    assert all(
+        record.objective_improvement in {None, 0.0}
+        for record in result.convergence_history[1:]
+    )
+
+
+def test_pso_max_iterations_is_not_labeled_convergence() -> None:
+    optimizer = ParticleSwarmOptimizer(
+        population_size=4,
+        iterations=3,
+        convergence_patience=5,
+        convergence_tolerance=0.0,
+    )
+    result = optimizer.optimize(benchmark_problem("sphere"), 11)
+    assert result.termination_reason == "max_iterations"
+    assert result.converged is False
+    assert result.feasible_candidate_found is True
+    assert result.iterations_executed == 3
+    assert result.stopping_generation == 3
+
+
+def test_pso_explicitly_reports_no_feasible_candidate() -> None:
+    optimizer = ParticleSwarmOptimizer(
+        population_size=4,
+        iterations=3,
+        convergence_patience=1,
+        convergence_tolerance=1.0,
+    )
+    result = optimizer.optimize(_constant_problem(constraint_value=1.0), 13)
+    assert result.termination_reason == "max_iterations_no_feasible_candidate"
+    assert result.feasible_candidate_found is False
+    assert result.converged is False
+    assert all(
+        record.best_feasible_objectives is None
+        for record in result.convergence_history
+    )
+    assert all(record.feasible_count == 0 for record in result.convergence_history)
+
+
+def test_pso_supports_max_objective_direction() -> None:
+    variables = (DecisionVariable("x", 0.0, 1.0),)
+    problem = VectorOptimizationProblem(
+        variables=variables,
+        objectives=(FunctionalObjective("x", lambda decision: decision[0]),),
+    )
+    maximizer = ParticleSwarmOptimizer(population_size=8, iterations=8, objective_direction="max")
+    minimizer = ParticleSwarmOptimizer(population_size=8, iterations=8, objective_direction="min")
+    maximum = maximizer.optimize(problem, 21)
+    minimum = minimizer.optimize(problem, 21)
+    assert maximum.candidates[0].evaluation.objectives[0] > minimum.candidates[0].evaluation.objectives[0]
+
+
+def test_normalised_diversity_tolerance_is_scale_independent() -> None:
+    from gridtwin.optimization.common import count_unique_decisions
+
+    bounds = ((0.0, 0.0), (100.0, 1.0))
+    decisions = ((0.0, 0.0), (0.00001, 0.0), (50.0, 0.5), (50.001, 0.5))
+    assert count_unique_decisions(decisions, bounds, tolerance=1e-4) == 2
+    assert count_unique_decisions(decisions, bounds, tolerance=1e-12) == 4

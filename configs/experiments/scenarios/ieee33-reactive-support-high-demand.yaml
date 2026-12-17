@@ -1,0 +1,62 @@
+# High reactive-demand variant of the reactive-support STATCOM comparison.
+# Loads total 4.5 MW at 0.90 power factor (reactive demand about 47% higher
+# than the 0.95 power-factor high-demand case). The 200 kvar STATCOM at bus
+# 18 is enabled only in the statcom_on comparison case; all other inputs are
+# identical between the off/on runs.
+environment: ieee33
+duration_hours: 1
+timestep_minutes: 15
+random_seed: 1729
+load_model: constant
+load_base_kw: 4500
+profile_start_hour: 12
+grid_import_limit_kw: 10000
+grid_export_limit_kw: 10000
+min_voltage_pu: 0.9
+max_voltage_pu: 1.1
+max_line_loading_pct: 100
+loads:
+  - id: hospital
+    bus: 18
+    active_power_kw: 1200
+    power_factor: 0.9
+    priority_weight: 100
+    min_served_fraction: 1
+    interruptible: false
+  - id: residential
+    bus: 22
+    active_power_kw: 1500
+    power_factor: 0.9
+    priority_weight: 20
+    min_served_fraction: 0.2
+  - id: industrial
+    bus: 25
+    active_power_kw: 1800
+    power_factor: 0.9
+    priority_weight: 5
+    min_served_fraction: 0
+pv:
+  bus: 18
+  capacity_kw: 500
+  profile_model: constant
+wind:
+  bus: 25
+  capacity_kw: 250
+  profile_model: constant
+battery:
+  bus: 30
+  capacity_kwh: 500
+  max_charge_power_kw: 100
+  max_discharge_power_kw: 100
+  charge_efficiency: 0.95
+  discharge_efficiency: 0.95
+  min_soc: 0.1
+  max_soc: 0.9
+  initial_soc: 0.8
+statcoms:
+  - id: statcom_bus18
+    bus: 18
+    rated_reactive_power_kvar: 200
+    min_reactive_power_kvar: -150
+    max_reactive_power_kvar: 200
+    mode: volt_var_droop

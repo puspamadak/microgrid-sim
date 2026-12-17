@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from gridtwin import __version__
 from gridtwin.core.config import SimulationConfig, load_config
 from gridtwin.core.provenance import git_commit_sha
+from gridtwin.evaluation.validation import summarize_validation_runs
 from gridtwin.experiments.benchmark import _run_metrics
 from gridtwin.experiments.simulation import run_simulation
 
@@ -328,6 +329,12 @@ def _aggregate_suite(attempts: list[dict[str, Any]]) -> dict[str, Any]:
         if status_counts["assessment_incomplete"]
         else "completed"
     )
+    validation_entries = [
+        item
+        for item in latest
+        if item.get("run_directory")
+        and item.get("status") in {"completed", "infeasible", "assessment_incomplete"}
+    ]
     return {
         "schema_version": "gridtwin.experiment-suite.v1",
         "analysis_mode": "matched_quasi_static_ems_suite",
@@ -336,6 +343,7 @@ def _aggregate_suite(attempts: list[dict[str, Any]]) -> dict[str, Any]:
         "controller_count": 2,
         "run_count": len(latest),
         "status_counts": status_counts,
+        "validation": summarize_validation_runs(validation_entries),
         "results_by_scenario_controller": groups,
         "limitations": [
             "AC power flow is steady-state and does not establish dynamic frequency stability.",
@@ -636,6 +644,19 @@ def run_experiment_suite(
     _write_json(suite_directory / "summary.json", summary)
     _write_json(suite_directory / "run_manifest.json", state["attempts"])
     _write_progress(suite_directory, state)
+    suite_metadata = json.loads(
+        (suite_directory / "metadata.json").read_text(encoding="utf-8")
+    )
+    suite_metadata["validation"] = {
+        "status_counts": summary["validation"]["validation_status_counts"],
+        "failed_check_run_counts": summary["validation"][
+            "failed_check_run_counts"
+        ],
+        "failed_check_run_counts_by_category": summary["validation"][
+            "failed_check_run_counts_by_category"
+        ],
+    }
+    _write_json(suite_directory / "metadata.json", suite_metadata)
 
     from gridtwin.reporting.experiment_suite_plots import generate_suite_plots
     from gridtwin.reporting.experiment_suite_report import generate_suite_report

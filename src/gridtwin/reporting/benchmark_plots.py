@@ -101,6 +101,23 @@ def generate_benchmark_plots(benchmark_directory: str | Path) -> tuple[Path, ...
     plt.close(figure)
     paths.append(path)
 
+    from gridtwin.reporting.experiment_suite_plots import (
+        _plot_candidate_diversity,
+    )
+
+    paths.append(
+        _plot_candidate_diversity(
+            manifest,
+            output,
+            group_key="strategy",
+            filename="algorithm_candidate_diversity.png",
+            title=(
+                "Per-generation candidate diversity and repair diagnostics "
+                "(mean across seeds; descriptive)"
+            ),
+        )
+    )
+
     if "nsga2" in strategies:
         figure, axis = plt.subplots(figsize=(7, 5))
         plotted = False

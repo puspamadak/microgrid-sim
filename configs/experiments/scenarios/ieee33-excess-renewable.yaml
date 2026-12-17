@@ -14,9 +14,14 @@ grid_export_limit_kw: 0
 min_voltage_pu: 0.95
 max_voltage_pu: 1.05
 max_line_loading_pct: 100
-optimization_population_size: 4
-optimization_iterations: 1
+optimization_population_size: 12
+optimization_iterations: 20
 optimization_horizon_steps: 1
+optimization_convergence_patience: 5
+optimization_convergence_tolerance: 0.01
+optimization_convergence_min_generations: 10
+optimization_objective_direction: min
+optimization_diversity_tolerance: 1.0e-6
 loads:
   - id: hospital
     bus: 18

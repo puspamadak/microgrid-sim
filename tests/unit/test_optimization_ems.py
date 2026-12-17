@@ -410,3 +410,58 @@ def test_battery_reactive_power_is_decision_with_inverter_constraints() -> None:
     decision[2] = 1.0  # battery active discharge
     decision[q_index] = 5.0  # violates minimum power-factor capability at 1 kW
     assert any(value > 0 for value in problem.evaluate(decision).inequality_constraints)
+
+
+def test_optimization_records_per_generation_diagnostics_and_termination_fields() -> None:
+    controller = OptimizationEMSController(
+        algorithm="pso",
+        random_seed=83,
+        population_size=5,
+        iterations=3,
+        horizon_steps=1,
+        convergence_patience=2,
+        convergence_tolerance=1e6,
+        convergence_min_generations=2,
+        diversity_tolerance=1e-6,
+    )
+    controller.dispatch(ems_context())
+    record = controller.records_as_dicts()[0]
+    diagnostics = record["candidate_diagnostics"]
+    generations = diagnostics["per_generation"]
+    assert [item["generation"] for item in generations] == [0, 1, 2]
+    assert all(
+        item["candidate_count"] == 5
+        and 0 <= item["unique_raw_candidates"] <= item["candidate_count"]
+        and 0 <= item["unique_repaired_candidates"] <= item["candidate_count"]
+        and 0.0 <= item["repair_modified_fraction"] <= 1.0
+        and 0 <= item["feasible_before_repair"] <= item["candidate_count"]
+        and 0 <= item["feasible_after_repair"] <= item["candidate_count"]
+        and item["best_objective_after_repair"] is not None
+        and item["mean_objective_after_repair"] is not None
+        and item["worst_objective_after_repair"] is not None
+        and (
+            item["objective_improvement"] is None
+            if item["generation"] == 0
+            else item["objective_improvement"] is not None
+        )
+        and item["repair_induced_collapse_count"]
+        == max(0, item["unique_raw_candidates"] - item["unique_repaired_candidates"])
+        for item in generations
+    )
+    assert record["iterations_executed"] == len(generations) - 1
+    assert record["termination_reason"] in {
+        "convergence_tolerance_reached",
+        "max_iterations",
+        "max_iterations_no_feasible_candidate",
+    }
+    assert record["converged"] is (
+        record["termination_reason"] == "convergence_tolerance_reached"
+    )
+    assert record["optimizer_parameters"]["convergence_patience"] == 2
+    assert record["optimizer_parameters"]["convergence_min_generations"] == 2
+    assert diagnostics["best_feasible_candidate"] == diagnostics[
+        "selected_candidate"
+    ]["repaired_candidate"]
+    assert diagnostics["best_feasible_candidate_details"]["decision"] == diagnostics[
+        "best_feasible_candidate"
+    ]

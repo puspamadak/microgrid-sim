@@ -225,6 +225,149 @@ def _plot_optimizer_convergence(suite_directory: Path, output: Path) -> Path:
     return path
 
 
+def _numeric_mean(records: list[dict[str, Any]], field: str) -> float | None:
+    values = [
+        float(record[field])
+        for record in records
+        if isinstance(record.get(field), (int, float))
+        and not isinstance(record.get(field), bool)
+    ]
+    return sum(values) / len(values) if values else None
+
+
+def _plot_candidate_diversity(
+    manifest: list[dict[str, Any]],
+    output: Path,
+    *,
+    group_key: str,
+    filename: str,
+    title: str,
+) -> Path:
+    """Plot per-generation diversity, repair, and feasibility diagnostics."""
+
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    grouped: dict[str, dict[int, list[dict[str, Any]]]] = {}
+    for item in manifest:
+        if item.get("status") is not None and item.get("status") not in {
+            "completed",
+            "infeasible",
+            "assessment_incomplete",
+        }:
+            continue
+        run_directory = item.get("run_directory")
+        if not run_directory:
+            continue
+        optimization_path = Path(str(run_directory)) / "optimization.json"
+        if not optimization_path.is_file():
+            continue
+        group = str(item.get(group_key, "unclassified"))
+        for record in _read_json(optimization_path):
+            if not isinstance(record, dict):
+                continue
+            diagnostics = record.get("candidate_diagnostics") or {}
+            for generation in diagnostics.get("per_generation") or []:
+                if not isinstance(generation, dict):
+                    continue
+                generation_index = generation.get("generation")
+                if not isinstance(generation_index, (int, float)) or isinstance(
+                    generation_index, bool
+                ):
+                    continue
+                grouped.setdefault(group, {}).setdefault(
+                    int(generation_index), []
+                ).append(generation)
+
+    figure, axes = plt.subplots(2, 2, figsize=(12, 8))
+    flat_axes = list(axes.flat)
+    plotted = False
+    if grouped:
+        colors = plt.get_cmap("tab10")
+        handles: list[Any] = []
+        for index, group in enumerate(sorted(grouped)):
+            color = colors(index % 10)
+            handles.append(Line2D([0], [0], color=color, label=group))
+            generations = sorted(grouped[group])
+            series = {
+                field: [
+                    _numeric_mean(grouped[group][generation], field)
+                    for generation in generations
+                ]
+                for field in (
+                    "unique_raw_candidates",
+                    "unique_repaired_candidates",
+                    "feasible_before_repair",
+                    "feasible_after_repair",
+                    "repair_modified_fraction",
+                    "repair_induced_collapse_fraction",
+                )
+            }
+
+            def draw(axis: Any, field: str, **kwargs: Any) -> None:
+                nonlocal plotted
+                points = [
+                    (generation, value)
+                    for generation, value in zip(generations, series[field])
+                    if value is not None
+                ]
+                if points:
+                    axis.plot(
+                        [item[0] for item in points],
+                        [item[1] for item in points],
+                        color=color,
+                        marker=".",
+                        **kwargs,
+                    )
+                    plotted = True
+
+            draw(flat_axes[0], "unique_repaired_candidates", linestyle="-")
+            draw(flat_axes[0], "unique_raw_candidates", linestyle="--")
+            draw(flat_axes[1], "feasible_after_repair", linestyle="-")
+            draw(flat_axes[1], "feasible_before_repair", linestyle="--")
+            draw(flat_axes[2], "repair_modified_fraction", linestyle="-")
+            draw(flat_axes[3], "repair_induced_collapse_fraction", linestyle="-")
+        if plotted:
+            figure.legend(
+                handles=handles,
+                loc="lower center",
+                ncol=min(4, len(handles)),
+                fontsize=7,
+            )
+    if not plotted:
+        for axis in flat_axes:
+            axis.text(
+                0.5,
+                0.5,
+                "No per-generation candidate diagnostics available",
+                ha="center",
+                va="center",
+                transform=axis.transAxes,
+            )
+    flat_axes[0].set_title(
+        "Unique candidates (solid: repaired, dashed: raw)"
+    )
+    flat_axes[1].set_title(
+        "Feasible candidates (solid: after repair, dashed: before)"
+    )
+    flat_axes[2].set_title("Repair-modified candidate fraction")
+    flat_axes[3].set_title("Repair-induced candidate collapse fraction")
+    for axis in flat_axes:
+        axis.set_xlabel("Optimizer generation")
+    flat_axes[0].set_ylabel("Unique candidates (count)")
+    flat_axes[1].set_ylabel("Feasible candidates (count)")
+    flat_axes[2].set_ylabel("Modified fraction (0-1)")
+    flat_axes[3].set_ylabel("Collapsed fraction (0-1)")
+    for axis in flat_axes[2:]:
+        axis.set_ylim(bottom=0.0, top=1.05)
+    figure.suptitle(title)
+    figure.tight_layout(rect=(0, 0.06 if plotted else 0, 1, 0.96))
+    path = output / filename
+    figure.savefig(path, dpi=140)
+    plt.close(figure)
+    return path
+
+
 def generate_suite_plots(suite_directory: str | Path) -> tuple[Path, ...]:
     """Generate labelled suite comparisons from persisted result metrics."""
     root = Path(suite_directory)
@@ -302,4 +445,16 @@ def generate_suite_plots(suite_directory: str | Path) -> tuple[Path, ...]:
     ]
     paths.append(_plot_network_topology(root, output))
     paths.append(_plot_optimizer_convergence(root, output))
+    paths.append(
+        _plot_candidate_diversity(
+            _read_json(root / "run_manifest.json"),
+            output,
+            group_key="scenario",
+            filename="optimizer_candidate_diversity.png",
+            title=(
+                "Per-generation candidate diversity and repair diagnostics "
+                "(mean across matched runs; descriptive)"
+            ),
+        )
+    )
     return tuple(paths)

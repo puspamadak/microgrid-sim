@@ -807,4 +807,89 @@ def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
     plt.close(figure)
     saved.append(path)
 
+    optimization_path = run_path / "optimization.json"
+    if optimization_path.is_file():
+        optimization_records = json.loads(
+            optimization_path.read_text(encoding="utf-8")
+        )
+        figure, axis = plt.subplots(figsize=(10, 5))
+        plotted = False
+        for index, record in enumerate(optimization_records):
+            if not isinstance(record, dict):
+                continue
+            step = record.get("step", index)
+            diagnostics = record.get("candidate_diagnostics") or {}
+            points: list[tuple[float, float]] = []
+            for generation in diagnostics.get("per_generation") or []:
+                if not isinstance(generation, dict):
+                    continue
+                generation_index = generation.get("generation")
+                value = generation.get("global_best_feasible_objective_so_far")
+                if value is None:
+                    value = generation.get("best_feasible_objective_after_repair")
+                if (
+                    isinstance(generation_index, (int, float))
+                    and not isinstance(generation_index, bool)
+                    and isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                ):
+                    points.append((float(generation_index), float(value)))
+            if not points:
+                for entry in record.get("convergence_history") or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    objectives = entry.get("best_feasible_objectives")
+                    generation_index = entry.get("generation")
+                    if (
+                        objectives
+                        and isinstance(generation_index, (int, float))
+                        and not isinstance(generation_index, bool)
+                    ):
+                        points.append((float(generation_index), float(objectives[0])))
+            if points:
+                axis.plot(
+                    [item[0] for item in points],
+                    [item[1] for item in points],
+                    marker=".",
+                    label=f"step {step}",
+                )
+                plotted = True
+        if plotted:
+            axis.legend(fontsize=7, ncol=2)
+        else:
+            _empty_note(axis, "No optimizer convergence history available")
+        axis.set(
+            xlabel="Optimizer generation",
+            ylabel="Best feasible objective (configured objective units)",
+            title="Optimizer convergence (descriptive; not an optimality proof)",
+        )
+        figure.tight_layout()
+        path = output / "optimizer_convergence.png"
+        figure.savefig(path, dpi=150)
+        plt.close(figure)
+        saved.append(path)
+
+        from gridtwin.reporting.experiment_suite_plots import (
+            _plot_candidate_diversity,
+        )
+
+        saved.append(
+            _plot_candidate_diversity(
+                [
+                    {
+                        "scenario": "this run",
+                        "status": "completed",
+                        "run_directory": str(run_path),
+                    }
+                ],
+                output,
+                group_key="scenario",
+                filename="optimizer_candidate_diversity.png",
+                title=(
+                    "Per-generation candidate diversity and repair diagnostics "
+                    "(this run; descriptive)"
+                ),
+            )
+        )
+
     return tuple(saved)

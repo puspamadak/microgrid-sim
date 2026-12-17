@@ -36,6 +36,10 @@ class ConvergenceRecord:
     pareto_front_size: int | None = None
     hypervolume: float | None = None
     mean_objectives: tuple[float, ...] | None = None
+    worst_objectives: tuple[float, ...] | None = None
+    best_feasible_objectives: tuple[float, ...] | None = None
+    objective_improvement: float | None = None
+    unique_candidates: int | None = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,12 @@ class OptimizationResult:
     runtime_seconds: float
     random_seed: int
     convergence_history: tuple[ConvergenceRecord, ...] = ()
+    termination_reason: str = "not_recorded"
+    stopping_generation: int | None = None
+    iterations_executed: int | None = None
+    max_iterations: int | None = None
+    converged: bool = False
+    feasible_candidate_found: bool | None = None
 
 
 def evaluate_candidate(problem: OptimizationProblem, decision: Sequence[float]) -> CandidateSolution:

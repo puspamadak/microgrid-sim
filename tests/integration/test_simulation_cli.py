@@ -18,13 +18,14 @@ from gridtwin.core.config import (
     parse_duration,
     parse_timestep,
 )
+from gridtwin.core.types import MicrogridInput
+from gridtwin.evaluation.validation import validate_simulation_run
 from gridtwin.experiments.simulation import resolve_run, run_simulation
-from gridtwin.network.ieee33 import PowerFlowConvergenceError, PandapowerIEEE33Simulator
+from gridtwin.network.ieee33 import PandapowerIEEE33Simulator, PowerFlowConvergenceError
 from gridtwin.reporting.simulation_plots import generate_simulation_plots
 from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
-from gridtwin.simulation.profiles import synthetic_profiles
 from gridtwin.simulation.operating import OperatingModeError
-from gridtwin.core.types import MicrogridInput
+from gridtwin.simulation.profiles import synthetic_profiles
 
 
 def _read_rows(path: Path) -> list[dict[str, str]]:
@@ -70,6 +71,18 @@ def test_configuration_validates_components_and_ems_compatibility() -> None:
         SimulationConfig.model_validate(
             {**smoke.model_dump(), "optimization_algorithm": "pso"}
         )
+    with pytest.raises(ValidationError):
+        SimulationConfig.model_validate(
+            {**smoke.model_dump(), "optimization_convergence_tolerance": -0.1}
+        )
+    with pytest.raises(ValidationError):
+        SimulationConfig.model_validate(
+            {**smoke.model_dump(), "optimization_convergence_min_generations": 0}
+        )
+    with pytest.raises(ValidationError):
+        SimulationConfig.model_validate(
+            {**smoke.model_dump(), "optimization_diversity_tolerance": -1.0}
+        )
 
 
 def test_import_emissions_and_carbon_price_are_reported_and_used(tmp_path: Path) -> None:
@@ -94,6 +107,70 @@ def test_import_emissions_and_carbon_price_are_reported_and_used(tmp_path: Path)
     assert summary["grid_import_emissions_kg_co2e"] == pytest.approx(4.0)
     assert summary["carbon_cost"] == pytest.approx(200.0)
     assert summary["total_operating_cost"] == pytest.approx(202.0)
+
+
+def test_standalone_result_validation_accepts_unexported_ac_fields(
+    tmp_path: Path,
+) -> None:
+    config = SimulationConfig(
+        environment="standalone",
+        duration_hours=1,
+        timestep_minutes=60,
+        random_seed=13,
+        output_directory=str(tmp_path),
+        load_base_kw=10,
+        load_model="constant",
+    )
+
+    run_directory = run_simulation(config)
+    validation = validate_simulation_run(run_directory)
+
+    assert validation["status"] == "pass"
+    assert not validation["failed_checks"]
+    checks = {item["id"]: item for item in validation["checks"]}
+    assert checks["reactive_power_balance"]["status"] == "not_applicable"
+    assert checks["thermal_constraints_valid_ratings_only"]["status"] == "not_applicable"
+
+
+def test_islanding_results_keep_renewable_and_battery_dispatch_consistent(
+    tmp_path: Path,
+) -> None:
+    config = load_config(
+        "configs/experiments/scenarios/ieee33-grid-outage-islanding.yaml"
+    ).model_copy(update={"output_directory": str(tmp_path)})
+
+    run_directory = run_simulation(config)
+    dispatch_rows = _read_rows(run_directory / "source_dispatch.csv")
+    timeseries_rows = _read_rows(run_directory / "timeseries.csv")
+    validation = json.loads((run_directory / "validation.json").read_text())
+
+    for row in dispatch_rows:
+        for source in ("pv", "wind"):
+            available = float(row[f"{source}_available_kw"])
+            used = float(row[f"{source}_used_kw"])
+            curtailed = float(row[f"{source}_curtailed_kw"])
+            assert 0.0 <= used <= available
+            assert used + curtailed == pytest.approx(available)
+
+    battery = config.battery_devices[0].component_spec()
+    soc = battery.resolved_initial_soc()
+    timestep_hours = config.timestep_minutes / 60
+    for row in timeseries_rows:
+        power_kw = float(row["battery_power_kw"])
+        energy_kwh = battery.energy_after_self_discharge_kwh(
+            soc * battery.capacity_kwh, timestep_hours
+        )
+        if power_kw >= 0:
+            energy_kwh -= power_kw * timestep_hours / battery.discharge_efficiency
+        else:
+            energy_kwh += battery.charge_efficiency * abs(power_kw) * timestep_hours
+        soc = energy_kwh / battery.capacity_kwh
+        assert float(row["battery_soc"]) == pytest.approx(soc)
+
+    checks = {item["id"]: item for item in validation["checks"]}
+    assert checks["active_power_balance"]["status"] == "pass"
+    assert checks["renewable_availability_curtailment"]["status"] == "pass"
+    assert checks["battery_soc_energy_balance"]["status"] == "pass"
 
 
 def test_optimizer_evaluates_dispatch_candidates_with_ieee33_ac_constraints(tmp_path: Path) -> None:
@@ -351,6 +428,14 @@ def test_optimizer_algorithm_override_is_executed_and_recorded(tmp_path: Path) -
             "optimization",
             "--algorithm",
             "pso",
+            "--convergence-patience",
+            "2",
+            "--convergence-tolerance",
+            "1e12",
+            "--convergence-min-generations",
+            "2",
+            "--diversity-tolerance",
+            "1e-6",
             "--output-dir",
             str(tmp_path),
         ]
@@ -361,6 +446,10 @@ def test_optimizer_algorithm_override_is_executed_and_recorded(tmp_path: Path) -
     assert metadata["ems"]["algorithm"] == "pso"
     assert metadata["ems"]["population_size"] == 12
     assert metadata["ems"]["horizon_steps"] == 3
+    assert metadata["ems"]["convergence_patience"] == 2
+    assert metadata["ems"]["convergence_tolerance"] == 1e12
+    assert metadata["ems"]["convergence_min_generations"] == 2
+    assert metadata["ems"]["diversity_tolerance"] == 1e-6
     assert metadata["ems"]["profile_assumption"] == "persistence"
     optimization = json.loads((run_directory / "optimization.json").read_text(encoding="utf-8"))
     assert len(optimization) == 1
@@ -369,6 +458,11 @@ def test_optimizer_algorithm_override_is_executed_and_recorded(tmp_path: Path) -
     assert optimization[0]["optimizer_parameters"]["population_size"] == 12
     assert optimization[0]["convergence_history"]
     assert optimization[0]["feasibility_rate"] == 1.0
+    assert optimization[0]["termination_reason"] == "convergence_tolerance_reached"
+    assert optimization[0]["converged"] is True
+    assert optimization[0]["iterations_executed"] == 2
+    assert optimization[0]["stopping_generation"] == 2
+    assert optimization[0]["candidate_diagnostics"]["per_generation"]
 
 
 def test_islanding_without_grid_former_writes_failure_record(tmp_path: Path) -> None:
