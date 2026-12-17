@@ -1085,13 +1085,22 @@ def _power_flow(
         if config.loads
         else _served_load_scale(profiles, simulation, base_load)
     )
-    thermal_assessment_available = bool(config.line_ratings_ka)
+    thermal_assessment_available = any(
+        line.rated_current_a is not None
+        for snapshot in snapshots
+        for line in snapshot.lines
+    )
     simulation = _synchronize_simulation_from_network(
         config, profiles, simulation, snapshots
     )
 
     for step, snapshot in enumerate(snapshots):
         time_hours = step * timestep_hours
+        maximum_current_line = max(
+            (line for line in snapshot.lines if line.current_a is not None),
+            key=lambda line: line.current_a,
+            default=None,
+        )
         network_load_kw = sum(bus.active_load_kw for bus in snapshot.buses)
         network_load_kvar = sum(bus.reactive_load_kvar for bus in snapshot.buses)
         active_balance_residual_kw = (
@@ -1151,7 +1160,13 @@ def _power_flow(
                 "maximum_line_loading_percent": max(
                     (line.loading_percent for line in snapshot.lines if line.loading_percent is not None),
                     default=None,
-                ) if thermal_assessment_available else None,
+                ),
+                "maximum_branch_current_a": (
+                    maximum_current_line.current_a if maximum_current_line else None
+                ),
+                "maximum_current_branch_id": (
+                    maximum_current_line.branch_id if maximum_current_line else None
+                ),
                 "constraint_violations": json.dumps(violations, sort_keys=True),
                 "topology_valid": snapshot.topology_valid,
                 "topology_errors": json.dumps(snapshot.topology_errors),
@@ -1201,6 +1216,7 @@ def _power_flow(
                 "step": step,
                 "time_hours": time_hours,
                 "line": line.line,
+                "branch_id": line.branch_id,
                 "from_bus": line.from_bus,
                 "to_bus": line.to_bus,
                 "in_service": line.in_service,
@@ -1212,8 +1228,13 @@ def _power_flow(
                 "active_power_to_kw": line.active_power_to_kw,
                 "reactive_power_to_kvar": line.reactive_power_to_kvar,
                 "current_to_ka": line.current_to_ka,
-                "loading_percent": (
-                    line.loading_percent if thermal_assessment_available else None
+                "current_a": line.current_a,
+                "rated_current_a": line.rated_current_a,
+                "rating_unavailable_reason": line.rating_unavailable_reason,
+                "loading_unavailable_reason": line.loading_unavailable_reason,
+                "loading_percent": line.loading_percent,
+                "relative_current_utilization_percent": (
+                    line.relative_current_utilization_percent
                 ),
             }
             for line in snapshot.lines
@@ -1236,6 +1257,8 @@ def _power_flow(
                 "active_power_balance_residual_kw": None,
                 "reactive_power_balance_residual_kvar": None,
                 "maximum_line_loading_percent": None,
+                "maximum_branch_current_a": None,
+                "maximum_current_branch_id": None,
                 "constraint_violations": "[]",
                 "topology_valid": (
                     False
@@ -1702,7 +1725,8 @@ def run_simulation(
         "reactive_power_balance_residual_kvar",
         "grid_active_exchange_kw", "grid_reactive_exchange_kvar",
         "requested_grid_import_kw", "requested_grid_export_kw",
-        "maximum_line_loading_percent", "constraint_violations",
+        "maximum_line_loading_percent", "maximum_branch_current_a",
+        "maximum_current_branch_id", "constraint_violations",
         "topology_valid", "topology_errors", "switch_states", "switch_optimizer_actions", "switching_cost",
         "connected_buses", "isolated_buses", "island_count", "radial",
         "reactive_dispatch", "coordinated_load_scale", "failure_reason",
@@ -1720,10 +1744,12 @@ def run_simulation(
         run_directory / "line_loadings.csv",
         line_rows,
         (
-            "step", "time_hours", "line", "from_bus", "to_bus", "in_service",
+            "step", "time_hours", "line", "branch_id", "from_bus", "to_bus", "in_service",
             "active_loss_kw", "reactive_loss_kvar", "loading_percent",
             "active_power_from_kw", "reactive_power_from_kvar", "current_from_ka",
             "active_power_to_kw", "reactive_power_to_kvar", "current_to_ka",
+            "current_a", "rated_current_a", "rating_unavailable_reason",
+            "loading_unavailable_reason", "relative_current_utilization_percent",
         ),
     )
     from gridtwin.reporting.simulation_exports import write_standard_simulation_exports
@@ -1772,6 +1798,9 @@ def run_simulation(
         voltages = [row["voltage_pu"] for row in bus_rows if row["in_service"]]
         summary["power_flow"]["minimum_voltage_pu"] = min(voltages, default=None)
         summary["power_flow"]["maximum_voltage_pu"] = max(voltages, default=None)
+    thermal_assessment_available = any(
+        row.get("rated_current_a") is not None for row in line_rows
+    )
     (run_directory / "summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
     )
@@ -1783,7 +1812,7 @@ def run_simulation(
         "source_config": str(source_config) if source_config is not None else None,
         "random_seed": config.random_seed,
         "git_commit_sha": git_commit_sha(),
-        "thermal_limit_assessment_available": bool(config.line_ratings_ka),
+        "thermal_limit_assessment_available": thermal_assessment_available,
         "result_exports": [
             "configuration.json",
             "metadata.json",
@@ -1821,7 +1850,7 @@ def run_simulation(
                 "tolerance_mva": config.power_flow_tolerance_mva,
                 "base_load_kw": config.load_base_kw,
                 "line_ratings_ka": [list(item) for item in config.line_ratings_ka],
-                "thermal_assessment_available": bool(config.line_ratings_ka),
+                "thermal_assessment_available": thermal_assessment_available,
             }
             if config.environment == "ieee33"
             else None

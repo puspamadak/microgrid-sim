@@ -57,6 +57,38 @@ def build_simulation_summary(
             )
         )
     enabled = config.environment == "ieee33"
+    all_line_rows = line_rows or []
+    valid_rating_lines = {
+        row.get("branch_id", row.get("line"))
+        for row in all_line_rows
+        if row.get("rated_current_a") is not None
+    }
+    all_branch_ids = {
+        row.get("branch_id", row.get("line"))
+        for row in all_line_rows
+    }
+    measured_currents = [
+        row for row in all_line_rows if row.get("current_a") is not None
+    ]
+    maximum_current_row = max(
+        measured_currents,
+        key=lambda row: row["current_a"],
+        default=None,
+    )
+    thermal_overload_rows = [
+        row for row in all_line_rows
+        if row.get("loading_percent") is not None
+        and row["loading_percent"] > config.max_line_loading_pct
+    ]
+    thermal_assessment_available = bool(valid_rating_lines)
+    branch_metrics_snapshot_step = max(
+        (row.get("step") for row in all_line_rows if row.get("step") is not None),
+        default=None,
+    )
+    final_branch_rows = [
+        row for row in all_line_rows
+        if row.get("step") == branch_metrics_snapshot_step
+    ]
     load_metrics: dict[str, dict[str, Any]] = {}
     if config.loads and simulation.load_shedding_kw:
         for index, load in enumerate(config.loads):
@@ -375,12 +407,62 @@ def build_simulation_summary(
                 if valid_constraint_results
                 else None
             ),
-            "thermal_limit_assessment_available": bool(config.line_ratings_ka),
+            "thermal_limit_assessment_available": thermal_assessment_available,
             "constraint_assessment_scope": (
                 "voltage, topology, grid exchange, and configured branch thermal limits"
-                if config.line_ratings_ka
+                if thermal_assessment_available
                 else "voltage, topology, and grid exchange; branch thermal limits unavailable"
             ),
+            "bus_count": len({row.get("bus") for row in (bus_rows or [])}),
+            "branch_count": len(all_branch_ids),
+            "branches_with_valid_thermal_ratings": len(valid_rating_lines),
+            "branches_without_valid_thermal_ratings": len(all_branch_ids - valid_rating_lines),
+            "maximum_branch_current_a": (
+                maximum_current_row.get("current_a") if maximum_current_row else None
+            ),
+            "maximum_current_branch_id": (
+                maximum_current_row.get("branch_id", maximum_current_row.get("line"))
+                if maximum_current_row else None
+            ),
+            "thermal_overload_events": (
+                len(thermal_overload_rows) if thermal_assessment_available else None
+            ),
+            "thermal_overload_branches": (
+                len(
+                    {
+                        row.get("branch_id", row.get("line"))
+                        for row in thermal_overload_rows
+                    }
+                )
+                if thermal_assessment_available
+                else None
+            ),
+            "branch_metrics_snapshot_step": branch_metrics_snapshot_step,
+            "branch_metrics": [
+                {
+                    "branch_id": row.get("branch_id", f"line_{int(row['line']):02d}"),
+                    "from_bus": row.get("from_bus"),
+                    "to_bus": row.get("to_bus"),
+                    "active_power_from_kw": row.get("active_power_from_kw"),
+                    "reactive_power_from_kvar": row.get("reactive_power_from_kvar"),
+                    "current_from_ka": row.get("current_from_ka"),
+                    "active_power_to_kw": row.get("active_power_to_kw"),
+                    "reactive_power_to_kvar": row.get("reactive_power_to_kvar"),
+                    "current_to_ka": row.get("current_to_ka"),
+                    "current_a": row.get("current_a"),
+                    "rated_current_a": row.get("rated_current_a"),
+                    "loading_percent": row.get("loading_percent"),
+                    "rating_unavailable_reason": row.get("rating_unavailable_reason"),
+                    "loading_unavailable_reason": row.get("loading_unavailable_reason"),
+                    "relative_current_utilization_percent": row.get(
+                        "relative_current_utilization_percent"
+                    ),
+                    "active_loss_kw": row.get("active_loss_kw"),
+                    "reactive_loss_kvar": row.get("reactive_loss_kvar"),
+                    "in_service": row.get("in_service"),
+                }
+                for row in final_branch_rows
+            ],
             "all_intervals_assessed": len(converged) == config.time_steps if enabled else None,
             "maximum_active_balance_residual_kw": max(ac_active_residuals, default=None),
             "maximum_reactive_balance_residual_kvar": max(
@@ -427,23 +509,31 @@ def build_simulation_summary(
                 }
             )
             * timestep_hours,
-            "line_overload_intervals": len(
-                {
-                    row["step"]
-                    for row in line_rows or []
-                    if row["loading_percent"] is not None
-                    and row["loading_percent"] > config.max_line_loading_pct
-                }
+            "line_overload_intervals": (
+                len(
+                    {
+                        row["step"]
+                        for row in all_line_rows
+                        if row["loading_percent"] is not None
+                        and row["loading_percent"] > config.max_line_loading_pct
+                    }
+                )
+                if thermal_assessment_available
+                else None
             ),
-            "line_overload_duration_hours": len(
-                {
-                    row["step"]
-                    for row in line_rows or []
-                    if row["loading_percent"] is not None
-                    and row["loading_percent"] > config.max_line_loading_pct
-                }
-            )
-            * timestep_hours,
+            "line_overload_duration_hours": (
+                len(
+                    {
+                        row["step"]
+                        for row in all_line_rows
+                        if row["loading_percent"] is not None
+                        and row["loading_percent"] > config.max_line_loading_pct
+                    }
+                )
+                * timestep_hours
+                if thermal_assessment_available
+                else None
+            ),
             "topology_changes": _topology_change_count(flow_rows),
             "rejected_switching_operations": sum(
                 bool(row.get("failure_reason"))

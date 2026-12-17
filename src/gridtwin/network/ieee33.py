@@ -123,7 +123,10 @@ class IEEE33Config:
             for line in rating_lines
         ):
             raise ValueError("line rating identifiers must be between 1 and 37")
-        if any(not isfinite(rating) or rating <= 0 for _, rating in self.line_ratings_ka):
+        if any(
+            isinstance(rating, bool) or not isfinite(rating) or rating <= 0
+            for _, rating in self.line_ratings_ka
+        ):
             raise ValueError("line ratings must be finite and positive kA")
         _validate_profile(self.load_scale, "load_scale", nonnegative=True)
         if not self.grid_available:

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import base64
+import csv
 import html
 import json
+from math import isfinite
 from pathlib import Path
 from typing import Any
+
+from gridtwin.network.branch_metrics import validate_branch_rating_ka
 
 
 def _read_json(path: Path) -> Any:
@@ -30,6 +34,39 @@ def _table(headers: tuple[str, ...], rows: list[tuple[Any, ...]]) -> str:
         for row in rows
     )
     return f"<div class='table-wrap'><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>"
+
+
+def _read_csv(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
+    with path.open(encoding="utf-8", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def _number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if isfinite(number) else None
+
+
+def _line_rating_summary(config: dict[str, Any]) -> str:
+    ratings = config.get("line_ratings_ka") or []
+    if not ratings:
+        return "not configured"
+    parts = []
+    for entry in ratings:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            parts.append("invalid rating entry")
+            continue
+        line_id, rating_ka = entry
+        valid_rating, reason = validate_branch_rating_ka(rating_ka)
+        if valid_rating is None:
+            parts.append(f"line {line_id}: N/A ({reason})")
+        else:
+            parts.append(f"line {line_id}: {valid_rating:g} kA")
+    return "; ".join(parts)
 
 
 def _image(path: Path, title: str) -> str:
@@ -64,10 +101,17 @@ def _scenario_description(identifier: str, config: dict[str, Any]) -> str:
         if battery
         else "none configured"
     )
+    ratings = config.get("line_ratings_ka") or []
+    valid_rating_count = sum(
+        validate_branch_rating_ka(item[1])[0] is not None
+        for item in ratings
+        if isinstance(item, (list, tuple)) and len(item) == 2
+    )
     limit_text = (
-        "explicit line ratings configured"
-        if config.get("line_ratings_ka")
-        else "thermal limits not assessed (benchmark ratings are placeholders)"
+        f"thermal ratings configured for {valid_rating_count} branches; "
+        "other branches remain unassessed"
+        if valid_rating_count
+        else "thermal limits not assessed (benchmark ratings are placeholders or unavailable)"
     )
     return (
         f"{identifier}: {config['duration_hours']:g} h at "
@@ -96,7 +140,7 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
             scenario_config.get("min_voltage_pu"),
             scenario_config.get("max_voltage_pu"),
             scenario_config.get("max_line_loading_pct"),
-            scenario_config.get("line_ratings_ka") or "not configured",
+            _line_rating_summary(scenario_config),
         )
         for identifier, scenario_config in sorted(scenario_configs.items())
     ]
@@ -168,6 +212,125 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
                     path,
                     f"{item['scenario']} / {item['controller']} / seed "
                     f"{item['random_seed']}: {path.stem.replace('_', ' ')}",
+                )
+            )
+
+    network_summary_rows: list[tuple[Any, ...]] = []
+    branch_details_rows: list[tuple[Any, ...]] = []
+    for item in manifest:
+        if item.get("status") not in {
+            "completed", "infeasible", "assessment_incomplete"
+        }:
+            continue
+        run_directory = Path(item.get("run_directory", ""))
+        bus_rows = _read_csv(run_directory / "bus_voltages.csv")
+        branch_rows = _read_csv(run_directory / "line_loadings.csv")
+        flow_rows = _read_csv(run_directory / "power_flow.csv")
+        if not bus_rows or not branch_rows:
+            continue
+        run_label = (
+            item.get("scenario"),
+            item.get("controller"),
+            item.get("random_seed"),
+        )
+        bus_ids = {row.get("bus") for row in bus_rows if row.get("bus")}
+        branch_ids = {
+            row.get("branch_id") or row.get("line")
+            for row in branch_rows
+            if row.get("branch_id") or row.get("line")
+        }
+        voltages = [
+            value for row in bus_rows
+            if row.get("in_service", "").lower() == "true"
+            and (value := _number(row.get("voltage_pu"))) is not None
+        ]
+        measured_currents = [
+            (row, value)
+            for row in branch_rows
+            if (value := _number(row.get("current_a"))) is not None
+        ]
+        maximum_current = max(measured_currents, key=lambda pair: pair[1], default=None)
+        rated_branches = {
+            row.get("branch_id") or row.get("line")
+            for row in branch_rows
+            if (_number(row.get("rated_current_a")) or 0) > 0
+        }
+        config_for_run = _read_json(run_directory / "configuration.json")
+        power_flow_summary = _read_json(run_directory / "summary.json").get(
+            "power_flow", {}
+        )
+        loading_limit = _number(config_for_run.get("max_line_loading_pct"))
+        overload_rows = [
+            row for row in branch_rows
+            if loading_limit is not None
+            and (loading := _number(row.get("loading_percent"))) is not None
+            and loading > loading_limit
+        ]
+        loss_rows = [
+            row for row in flow_rows
+            if row.get("converged", "").lower() == "true"
+        ]
+        active_losses_kw = [
+            value for row in loss_rows
+            if (value := _number(row.get("active_losses_kw"))) is not None
+        ]
+        reactive_losses_kvar = [
+            value for row in loss_rows
+            if (value := _number(row.get("reactive_losses_kvar"))) is not None
+        ]
+        network_summary_rows.append(
+            (
+                *run_label,
+                len(bus_ids),
+                len(branch_ids),
+                min(voltages) if voltages else None,
+                max(voltages) if voltages else None,
+                sum(active_losses_kw) / len(active_losses_kw) if active_losses_kw else None,
+                sum(reactive_losses_kvar) / len(reactive_losses_kvar) if reactive_losses_kvar else None,
+                power_flow_summary.get("active_losses_kwh"),
+                power_flow_summary.get("reactive_losses_kvarh"),
+                maximum_current[1] if maximum_current else None,
+                (
+                    maximum_current[0].get("branch_id")
+                    or maximum_current[0].get("line")
+                    if maximum_current else None
+                ),
+                len(rated_branches),
+                len(branch_ids - rated_branches),
+                len(overload_rows) if rated_branches else "N/A",
+            )
+        )
+        final_step = max(
+            (_number(row.get("step")) for row in branch_rows if _number(row.get("step")) is not None),
+            default=None,
+        )
+        for row in sorted(
+            (
+                branch for branch in branch_rows
+                if final_step is not None and _number(branch.get("step")) == final_step
+            ),
+            key=lambda branch: int(branch.get("line") or 0),
+        ):
+            branch_details_rows.append(
+                (
+                    *run_label,
+                    row.get("branch_id") or f"line_{int(row.get('line') or 0):02d}",
+                    row.get("from_bus"),
+                    row.get("to_bus"),
+                    _number(row.get("active_power_from_kw")),
+                    _number(row.get("reactive_power_from_kvar")),
+                    _number(row.get("current_a")),
+                    _number(row.get("rated_current_a")),
+                    (
+                        f"{_number(row.get('loading_percent')):.4g}"
+                        if _number(row.get("loading_percent")) is not None
+                        else "N/A"
+                    ),
+                    _number(row.get("relative_current_utilization_percent")),
+                    _number(row.get("active_loss_kw")),
+                    _number(row.get("reactive_loss_kvar")),
+                    "In service" if row.get("in_service", "").lower() == "true" else "Out of service",
+                    row.get("rating_unavailable_reason") or "",
                 )
             )
 
@@ -265,6 +428,24 @@ standard deviation are available in <code>suite_summary.json</code> for each met
 per-load results, network snapshots, power-flow snapshots, bus voltages, branch results,
 constraint violations, and simulation log. Per-run plots below are generated from these saved
 measurements; unavailable measurements remain explicit.</p>
+<h3>Network summary</h3>
+{_table(("Scenario", "Controller", "Seed", "Buses", "Branches", "Minimum voltage (p.u.)",
+         "Maximum voltage (p.u.)", "Mean active losses (kW)", "Mean reactive losses (kvar)",
+         "Active loss energy (kWh)", "Reactive loss energy (kvarh)",
+         "Maximum branch current (A)", "Branch with maximum current",
+         "Branches with valid ratings", "Branches without valid ratings",
+         "Genuine thermal overload events"), network_summary_rows)}
+<h3>Branch details at each run's final converged snapshot</h3>
+<p>Thermal loading percentages are reported only when valid branch current ratings are available.
+Relative current utilization is a visualization metric normalized against the maximum observed
+branch current in the selected snapshot or simulation and does not represent thermal capacity or
+overload status.</p>
+{_table(("Scenario", "Controller", "Seed", "Branch ID", "From bus", "To bus",
+         "Active power (kW)", "Reactive power (kvar)", "Current (A)",
+         "Rated current (A)", "Thermal loading (%)",
+         "Relative Current Utilization (%)", "Active losses (kW)",
+         "Reactive losses (kvar)", "Status",
+         "Thermal rating note"), branch_details_rows)}
 <div class="gallery">{''.join(run_images)}</div>
 </section>
 

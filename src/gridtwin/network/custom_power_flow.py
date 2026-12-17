@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import isfinite, pi, sqrt
+from math import pi, sqrt
 
 from gridtwin.components.reactive import InverterReactiveDevice
 from gridtwin.network.base import (
@@ -13,6 +13,10 @@ from gridtwin.network.base import (
     PowerFlowConvergenceError,
     PowerFlowSnapshot,
     _finite_measurement,
+)
+from gridtwin.network.branch_metrics import (
+    branch_current_metrics,
+    with_relative_current_utilization,
 )
 from gridtwin.network.custom import CustomNetwork
 from gridtwin.network.reactive_solver import (
@@ -229,7 +233,7 @@ class CustomNetworkSimulator:
                 )
                 for index, row in network.res_bus.iterrows()
             )
-            lines = tuple(
+            lines = with_relative_current_utilization(tuple(
                 LineResult(
                     line=position + 1,
                     from_bus=config.lines[position].from_bus,
@@ -237,8 +241,10 @@ class CustomNetworkSimulator:
                     in_service=bool(network.line.at[index, "in_service"]),
                     active_loss_kw=float(row.pl_mw) * 1000,
                     reactive_loss_kvar=float(row.ql_mvar) * 1000,
-                    loading_percent=(
-                        float(row.loading_percent) if isfinite(float(row.loading_percent)) else None
+                    **branch_current_metrics(
+                        _finite_measurement(row.i_from_ka),
+                        _finite_measurement(row.i_to_ka),
+                        config.lines[position].max_current_ka,
                     ),
                     active_power_from_kw=_finite_measurement(row.p_from_mw, 1000),
                     reactive_power_from_kvar=_finite_measurement(
@@ -252,7 +258,7 @@ class CustomNetworkSimulator:
                     current_to_ka=_finite_measurement(row.i_to_ka),
                 )
                 for position, (index, row) in enumerate(network.res_line.iterrows())
-            )
+            ))
             violations = []
             for bus in buses:
                 if bus.voltage_pu < config.min_voltage_pu:

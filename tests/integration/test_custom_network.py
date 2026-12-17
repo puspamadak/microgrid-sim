@@ -41,6 +41,13 @@ def test_code_built_network_runs_time_varying_power_flow() -> None:
     assert [len(snapshot.lines) for snapshot in result.snapshots] == [1, 1]
     assert result.snapshots[0].total_active_losses_kw != result.snapshots[1].total_active_losses_kw
     assert all(snapshot.lines[0].from_bus == source for snapshot in result.snapshots)
+    line = result.snapshots[0].lines[0]
+    assert line.current_a is not None and line.current_a > 0
+    assert line.rated_current_a == pytest.approx(200.0)
+    assert line.loading_percent == pytest.approx(
+        line.current_a / line.rated_current_a * 100.0
+    )
+    assert line.relative_current_utilization_percent == pytest.approx(100.0)
     assert result.converged
 
 

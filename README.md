@@ -660,12 +660,29 @@ AC solver, losses, topology, convergence, and constraint status. Measurements un
 from a model remain blank rather than being fabricated.
 
 The unmodified pandapower case33bw has placeholder `99999 kA` branch ratings.
-Runs without explicit `line_ratings_ka` assess voltage, topology, and grid exchange but
-do not claim thermal feasibility; loading percentages are left unavailable in those run
-exports. The `ieee33-network-constraints` scenario supplies explicit 0.15 kA screening
-limits for this sensitivity study. Those limits are stated assumptions, not verified
-conductor ampacities. The independent dynamic-frequency scenario is included in the
-suite report when configured, but its reduced-order results remain separate from AC
-power-flow analysis. The cases use unity-power-factor DER defaults except for the
-grid-forming battery's volt-var inverter in the islanding scenario; no STATCOM is
-configured. Load reactive demand follows configured load power factors.
+Runs without documented valid `line_ratings_ka` assess voltage, topology, and grid
+exchange but do not claim thermal feasibility; thermal loading is exported as unavailable.
+Actual branch current remains available from the AC result at both line terminals; the
+reported branch magnitude is the larger terminal current in A. When a supported rating
+exists, thermal loading is calculated as `current_a / rated_current_a * 100`. Missing,
+non-finite, non-positive, and benchmark sentinel ratings are not used to calculate
+loading or overload constraints.
+
+The optional **Relative Current Utilization (%)** is each branch current normalized
+against the maximum measured branch current in the same snapshot. It compares current
+distribution only; it is not thermal loading, equipment capacity, or an overload test.
+The run plots distinguish branch current, relative current utilization, and rated
+thermal loading, and include a bus-voltage/branch-current topology map. Configure
+`line_ratings_ka` only from documented equipment data, using 1-based line IDs and kA;
+do not treat the `ieee33-network-constraints` scenario's 0.15 kA screening assumptions
+as verified conductor ampacities.
+The per-run `branch_currents.png`, `relative_current_utilization.png`,
+`branch_loading.png`, and `network_branch_current_map.png` plots keep those measures
+separate; the offline suite report includes network summaries and final-snapshot branch
+details.
+
+The independent dynamic-frequency scenario is included in the suite report when
+configured, but its reduced-order results remain separate from AC power-flow analysis.
+The cases use unity-power-factor DER defaults except for the grid-forming battery's
+volt-var inverter in the islanding scenario; no STATCOM is configured. Load reactive
+demand follows configured load power factors.

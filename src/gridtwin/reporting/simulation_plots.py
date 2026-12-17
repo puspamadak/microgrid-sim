@@ -7,6 +7,9 @@ from pathlib import Path
 
 import matplotlib
 import pandas as pd
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
+from matplotlib.lines import Line2D
 
 matplotlib.use("Agg")
 
@@ -32,6 +35,39 @@ def _failure_note(axis: object, power_flow: pd.DataFrame) -> None:
 
 def _empty_note(axis: object, message: str) -> None:
     axis.text(0.5, 0.5, message, transform=axis.transAxes, ha="center", va="center")
+
+
+def _network_positions(bus_ids: list[int], line_rows: pd.DataFrame) -> dict[int, tuple[float, float]]:
+    adjacency = {bus: set() for bus in bus_ids}
+    for row in line_rows.itertuples(index=False):
+        left, right = int(row.from_bus), int(row.to_bus)
+        if left in adjacency and right in adjacency:
+            adjacency[left].add(right)
+            adjacency[right].add(left)
+    depths: dict[int, int] = {}
+    for root in ([1] if 1 in adjacency else []) + [
+        bus for bus in bus_ids if bus != 1
+    ]:
+        if root in depths:
+            continue
+        depths[root] = 0
+        queue = [root]
+        while queue:
+            current = queue.pop(0)
+            for neighbor in sorted(adjacency[current]):
+                if neighbor not in depths:
+                    depths[neighbor] = depths[current] + 1
+                    queue.append(neighbor)
+    levels: dict[int, list[int]] = {}
+    for bus, depth in depths.items():
+        levels.setdefault(depth, []).append(bus)
+    positions: dict[int, tuple[float, float]] = {}
+    for depth, level_buses in levels.items():
+        ordered = sorted(level_buses)
+        center = (len(ordered) - 1) / 2
+        for index, bus in enumerate(ordered):
+            positions[bus] = (float(depth), center - index)
+    return positions
 
 
 def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
@@ -152,23 +188,27 @@ def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
     saved.append(path)
 
     figure, axis = plt.subplots(figsize=(10, 4))
-    if not power_flow.empty:
+    if not power_flow.empty and power_flow["maximum_line_loading_percent"].notna().any():
         axis.plot(
             power_flow["time_hours"],
             power_flow["maximum_line_loading_percent"],
             marker=".",
-            label="Maximum line loading",
+            label="Maximum thermal loading",
         )
         axis.axhline(
             config["max_line_loading_pct"],
             color="#a12a23",
             linestyle="--",
-            label="Thermal limit",
+            label="Configured thermal limit",
         )
         axis.legend(loc="best")
     else:
-        _empty_note(axis, "No AC power-flow results in this run")
-    axis.set(xlabel="Simulation time (h)", ylabel="Line loading (%)", title="Maximum line loading")
+        _empty_note(axis, "Thermal loading unavailable: no valid branch current ratings")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Thermal loading (%)",
+        title="Maximum thermal loading (rated branches only)",
+    )
     _failure_note(axis, power_flow)
     figure.tight_layout()
     path = output / "maximum_line_loading.png"
@@ -256,8 +296,11 @@ def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
     saved.append(path)
 
     figure, axis = plt.subplots(figsize=(10, 5))
-    if not lines.empty:
+    if not lines.empty and lines["loading_percent"].notna().any():
         for line, values in lines.groupby("line", sort=True):
+            values = values.loc[values["loading_percent"].notna()]
+            if values.empty:
+                continue
             axis.plot(
                 values["time_hours"],
                 values["loading_percent"],
@@ -272,14 +315,80 @@ def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
         )
         axis.legend(ncol=3, fontsize=7, loc="center left", bbox_to_anchor=(1, 0.5))
     else:
-        _empty_note(axis, "No branch loading results")
+        _empty_note(axis, "Thermal loading unavailable: no valid branch current ratings")
     axis.set(
         xlabel="Simulation time (h)",
-        ylabel="Line loading (%)",
-        title="Branch loading",
+        ylabel="Thermal loading (%)",
+        title="Branch thermal loading (rated branches only)",
     )
     figure.tight_layout()
     path = output / "branch_loading.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    if not lines.empty and "current_a" in lines and lines["current_a"].notna().any():
+        monitored = (
+            lines.groupby("line")["current_a"]
+            .max()
+            .sort_values(ascending=False)
+            .head(8)
+            .index
+        )
+        for line in monitored:
+            values = lines.loc[lines["line"] == line]
+            axis.plot(
+                values["time_hours"],
+                values["current_a"],
+                linewidth=0.9,
+                label=f"Branch {int(line)}",
+            )
+        axis.legend(ncol=2, fontsize=7, loc="best")
+    else:
+        _empty_note(axis, "Branch current measurements unavailable")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Actual branch current magnitude (A)",
+        title="Branch current magnitude (top 8 observed)",
+    )
+    figure.tight_layout()
+    path = output / "branch_currents.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    if (
+        not lines.empty
+        and "relative_current_utilization_percent" in lines
+        and lines["relative_current_utilization_percent"].notna().any()
+    ):
+        monitored = (
+            lines.groupby("line")["current_a"]
+            .max()
+            .sort_values(ascending=False)
+            .head(8)
+            .index
+        )
+        for line in monitored:
+            values = lines.loc[lines["line"] == line]
+            axis.plot(
+                values["time_hours"],
+                values["relative_current_utilization_percent"],
+                linewidth=0.9,
+                label=f"Branch {int(line)}",
+            )
+        axis.legend(ncol=2, fontsize=7, loc="best")
+    else:
+        _empty_note(axis, "Relative current utilization unavailable")
+    axis.set(
+        xlabel="Simulation time (h)",
+        ylabel="Relative Current Utilization (%)",
+        title="Relative Current Utilization (normalized per snapshot)",
+    )
+    figure.tight_layout()
+    path = output / "relative_current_utilization.png"
     figure.savefig(path, dpi=150)
     plt.close(figure)
     saved.append(path)
@@ -312,6 +421,121 @@ def generate_simulation_plots(run_directory: str | Path) -> tuple[Path, ...]:
     )
     figure.tight_layout()
     path = output / "reactive_power_dispatch.png"
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    saved.append(path)
+
+    figure, axis = plt.subplots(figsize=(10, 8))
+    if not buses.empty and not lines.empty:
+        step = int(buses["step"].min())
+        bus_snapshot = buses.loc[buses["step"] == step]
+        line_snapshot = lines.loc[lines["step"] == step].copy()
+        bus_ids = sorted(int(bus) for bus in bus_snapshot["bus"].unique())
+        positions = _network_positions(bus_ids, line_snapshot)
+        if "current_a" in line_snapshot:
+            currents = pd.to_numeric(line_snapshot["current_a"], errors="coerce")
+        else:
+            terminal_currents = [
+                pd.to_numeric(line_snapshot[column], errors="coerce").abs()
+                for column in ("current_from_ka", "current_to_ka")
+                if column in line_snapshot
+            ]
+            currents = (
+                pd.concat(terminal_currents, axis=1).max(axis=1) * 1000.0
+                if terminal_currents
+                else pd.Series(float("nan"), index=line_snapshot.index)
+            )
+            line_snapshot["current_a"] = currents
+        finite_currents = currents.dropna()
+        current_max = float(finite_currents.max()) if not finite_currents.empty else 0.0
+        current_norm = Normalize(vmin=0.0, vmax=current_max or 1.0)
+        voltage_values = pd.to_numeric(bus_snapshot["voltage_pu"], errors="coerce")
+        voltage_min = float(voltage_values.min()) if voltage_values.notna().any() else 0.0
+        voltage_max = float(voltage_values.max()) if voltage_values.notna().any() else 1.0
+        voltage_norm = Normalize(
+            vmin=voltage_min,
+            vmax=voltage_max if voltage_max > voltage_min else voltage_min + 1e-6,
+        )
+        cmap = plt.get_cmap("viridis")
+        highest = line_snapshot.assign(current_a=currents).sort_values(
+            "current_a", ascending=False, na_position="last"
+        )
+        for row in line_snapshot.itertuples(index=False):
+            left, right = int(row.from_bus), int(row.to_bus)
+            if left not in positions or right not in positions:
+                continue
+            x1, y1 = positions[left]
+            x2, y2 = positions[right]
+            current = row.current_a
+            active = str(row.in_service).lower() == "true"
+            color = cmap(current_norm(float(current))) if pd.notna(current) else "#a0a0a0"
+            axis.plot(
+                [x1, x2], [y1, y2],
+                color=color if active else "#a0a0a0",
+                linestyle="-" if active else "--",
+                linewidth=2.2 if active else 1.0,
+                zorder=1,
+            )
+            flow = row.active_power_from_kw
+            if active and flow is not None and pd.notna(flow) and abs(float(flow)) > 1e-9:
+                start, end = ((x1, y1), (x2, y2)) if float(flow) > 0 else ((x2, y2), (x1, y1))
+                axis.annotate(
+                    "",
+                    xy=end,
+                    xytext=start,
+                    arrowprops={"arrowstyle": "->", "color": "#273746", "lw": 0.8},
+                    zorder=2,
+                )
+        for row in bus_snapshot.itertuples(index=False):
+            bus = int(row.bus)
+            if bus not in positions:
+                continue
+            x, y = positions[bus]
+            voltage = float(row.voltage_pu)
+            axis.scatter(
+                [x], [y], s=120, c=[voltage], cmap="plasma",
+                norm=voltage_norm, edgecolor="white", zorder=3,
+            )
+            axis.text(x, y, str(bus), color="white", ha="center", va="center", fontsize=7, zorder=4)
+        for row in highest.head(5).itertuples(index=False):
+            if pd.isna(row.current_a):
+                continue
+            x1, y1 = positions[int(row.from_bus)]
+            x2, y2 = positions[int(row.to_bus)]
+            axis.text(
+                (x1 + x2) / 2,
+                (y1 + y2) / 2 + 0.12,
+                f"L{int(row.line)} {float(row.current_a):.1f} A",
+                fontsize=6,
+                ha="center",
+                bbox={"facecolor": "white", "alpha": 0.75, "edgecolor": "none"},
+            )
+        current_map = ScalarMappable(norm=current_norm, cmap="viridis")
+        figure.colorbar(current_map, ax=axis, label="Actual branch current magnitude (A)")
+        voltage_map = ScalarMappable(norm=voltage_norm, cmap="plasma")
+        figure.colorbar(voltage_map, ax=axis, label="Bus voltage magnitude (p.u.)")
+        maximum = highest.iloc[0] if not highest.empty and pd.notna(highest.iloc[0]["current_a"]) else None
+        maximum_text = (
+            f"Highest current: branch {int(maximum['line'])} "
+            f"({float(maximum['current_a']):.2f} A)"
+            if maximum is not None else "Branch current unavailable"
+        )
+        axis.set_title(f"Branch current and bus voltage, step {step}\n{maximum_text}")
+        axis.set_xlabel("Schematic network layout")
+        axis.set_ylabel("Bus layout (schematic)")
+        axis.legend(
+            handles=[
+                Line2D([0], [0], color="#273746", marker=">", label="Active power flow direction"),
+                Line2D([0], [0], color="#a0a0a0", linestyle="--", label="Out-of-service branch"),
+            ],
+            loc="best",
+            fontsize=8,
+        )
+        axis.grid(alpha=0.15)
+    else:
+        _empty_note(axis, "No converged bus and branch snapshot is available")
+    figure.tight_layout()
+    path = output / "network_branch_current_map.png"
     figure.savefig(path, dpi=150)
     plt.close(figure)
     saved.append(path)

@@ -39,7 +39,17 @@ def test_case33bw_reference_ac_power_flow() -> None:
     assert snapshot.total_active_losses_kw == pytest.approx(202.7, rel=0.01)
     assert snapshot.total_reactive_losses_kvar == pytest.approx(135.141, rel=0.01)
     assert all(isfinite(bus.voltage_angle_degree) for bus in snapshot.buses)
-    assert all(line.loading_percent is not None for line in snapshot.lines)
+    assert all(line.current_a is not None for line in snapshot.lines)
+    assert all(line.loading_percent is None for line in snapshot.lines)
+    assert all("placeholder" in str(line.loading_unavailable_reason) for line in snapshot.lines)
+    assert all(
+        violation.kind != "thermal_overload"
+        for violation in snapshot.constraint_violations
+    )
+    assert max(
+        line.relative_current_utilization_percent or 0
+        for line in snapshot.lines
+    ) == pytest.approx(100.0)
     assert all(line.active_loss_kw >= 0 for line in snapshot.lines)
 
 
@@ -53,12 +63,36 @@ def test_yaml_der_profiles_run_independent_ac_snapshots() -> None:
     assert all(len(snapshot.lines) == 37 for snapshot in result.snapshots)
     assert len({snapshot.total_active_losses_kw for snapshot in result.snapshots}) == 3
     assert result.bus_voltage_pu == tuple(bus.voltage_pu for bus in result.snapshots[-1].buses)
+    assert result.snapshots[0].lines[0].loading_percent is not None
+    assert result.snapshots[0].lines[0].rated_current_a == pytest.approx(200.0)
+    assert all(line.loading_percent is None for line in result.snapshots[0].lines[1:])
     assert any(
         violation.kind == "thermal_overload"
         for snapshot in result.snapshots
         for violation in snapshot.constraint_violations
     )
     assert not result.feasible
+
+
+def test_explicit_ieee33_rating_uses_actual_ac_current_for_loading() -> None:
+    result = PandapowerIEEE33Simulator().simulate(
+        NetworkInput(),
+        IEEE33Config(
+            min_voltage_pu=0.9,
+            max_voltage_pu=1.1,
+            line_ratings_ka=((1, 0.2),),
+        ),
+    )
+    line = result.snapshots[0].lines[0]
+
+    assert line.current_a == pytest.approx(
+        max(line.current_from_ka, line.current_to_ka) * 1000.0
+    )
+    assert line.rated_current_a == pytest.approx(200.0)
+    assert line.loading_percent == pytest.approx(
+        line.current_a / line.rated_current_a * 100.0
+    )
+    assert line.rating_unavailable_reason is None
 
 
 def test_config_rejects_misaligned_profiles() -> None:

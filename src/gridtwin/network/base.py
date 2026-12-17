@@ -13,7 +13,9 @@ if TYPE_CHECKING:
     from gridtwin.network.ieee33 import IEEE33Config
 
 
-def _finite_measurement(value: float, scale: float = 1.0) -> float | None:
+def _finite_measurement(value: float | None, scale: float = 1.0) -> float | None:
+    if value is None:
+        return None
     numeric = float(value)
     return numeric * scale if isfinite(numeric) else None
 
@@ -121,6 +123,15 @@ class LineResult:
     active_power_to_kw: float | None = None
     reactive_power_to_kvar: float | None = None
     current_to_ka: float | None = None
+    current_a: float | None = None
+    rated_current_a: float | None = None
+    rating_unavailable_reason: str | None = None
+    loading_unavailable_reason: str | None = None
+    relative_current_utilization_percent: float | None = None
+
+    @property
+    def branch_id(self) -> str:
+        return f"line_{self.line:02d}"
 
 
 @dataclass(frozen=True)

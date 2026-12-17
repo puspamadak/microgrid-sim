@@ -256,6 +256,14 @@ def test_ieee33_smoke_persists_power_flow_and_regenerates_plots(tmp_path: Path) 
     assert len(_read_rows(run_directory / "timeseries.csv")) == 12
     assert len(_read_rows(run_directory / "bus_voltages.csv")) == 33 * 12
     assert len(_read_rows(run_directory / "line_loadings.csv")) == 37 * 12
+    branch_rows = _read_rows(run_directory / "line_loadings.csv")
+    assert {
+        "branch_id", "current_a", "rated_current_a", "loading_unavailable_reason",
+        "relative_current_utilization_percent",
+    } <= set(branch_rows[0])
+    assert all(float(row["current_a"]) >= 0 for row in branch_rows)
+    assert all(row["loading_percent"] == "" for row in branch_rows)
+    assert "current_a" in _read_rows(run_directory / "network_results.csv")[0]
     flow_rows = _read_rows(run_directory / "power_flow.csv")
     assert len(flow_rows) == 12
     assert all(row["converged"] == "True" for row in flow_rows)
@@ -271,12 +279,22 @@ def test_ieee33_smoke_persists_power_flow_and_regenerates_plots(tmp_path: Path) 
     assert isinstance(summary["power_flow"]["network_constraints_feasible_on_converged_intervals"], bool)
     assert summary["power_flow"]["voltage_deviation_pu"] is not None
     assert summary["power_flow"]["active_losses_kwh"] > 0
+    assert summary["power_flow"]["branches_with_valid_thermal_ratings"] == 0
+    assert summary["power_flow"]["branches_without_valid_thermal_ratings"] == 37
+    assert summary["power_flow"]["thermal_overload_events"] is None
+    assert len(summary["power_flow"]["branch_metrics"]) == 37
+    assert summary["power_flow"]["branch_metrics"][0]["loading_percent"] is None
+    last_snapshot_first_line = branch_rows[-37]
+    assert summary["power_flow"]["branch_metrics"][0]["current_a"] == pytest.approx(
+        float(last_snapshot_first_line["current_a"])
+    )
+    assert summary["power_flow"]["line_overload_intervals"] is None
     assert summary["load_priority"]["total_unserved_energy_kwh"] >= 0
     assert summary["power_balance_feasible"] is True
     assert (run_directory / "plots" / "power_balance.png").is_file()
 
     plots = generate_simulation_plots(run_directory)
-    assert len(plots) == 23
+    assert len(plots) == 26
     assert all(path.is_file() and path.stat().st_size > 0 for path in plots)
     assert {path.name for path in plots} >= {
         "grid_import_export.png",
@@ -291,6 +309,9 @@ def test_ieee33_smoke_persists_power_flow_and_regenerates_plots(tmp_path: Path) 
         "renewable_availability_utilization.png",
         "branch_power_flows.png",
         "constraint_violations.png",
+        "branch_currents.png",
+        "relative_current_utilization.png",
+        "network_branch_current_map.png",
     }
 
 
@@ -313,7 +334,7 @@ def test_failed_power_flow_interval_is_saved_and_plotting_continues(
     assert "forced test failure" in flow_row["failure_reason"]
     assert summary["power_flow"]["failed_intervals"] == [0]
     assert summary["power_flow"]["network_constraints_feasible_on_converged_intervals"] is None
-    assert len(generate_simulation_plots(run_directory)) == 23
+    assert len(generate_simulation_plots(run_directory)) == 26
 
 
 def test_optimizer_algorithm_override_is_executed_and_recorded(tmp_path: Path) -> None:

@@ -198,6 +198,9 @@ def test_suite_cli_runs_matched_controllers_exports_report_and_resumes(
     report = report_path.read_text(encoding="utf-8")
     assert "data:image/png;base64," in report
     assert "99999 kA" in report
+    assert "Thermal loading (%)" in report
+    assert "Relative current utilization is a visualization metric" in report
+    assert ">N/A<" in report
     assert "https://" not in report
     assert (suite_root / "suite_summary.json").is_file()
 

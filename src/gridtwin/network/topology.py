@@ -17,7 +17,7 @@ class Branch:
     to_bus_id: int
     resistance_ohm: float
     reactance_ohm: float
-    thermal_rating_ka: float
+    thermal_rating_ka: float | None
     branch_type: str = "line"
     switch_id: str | None = None
     switchable: bool = False
@@ -33,7 +33,9 @@ class Branch:
             raise ValueError("a branch cannot connect a bus to itself")
         if any(not isfinite(value) or value < 0 for value in (self.resistance_ohm, self.reactance_ohm)):
             raise ValueError("branch resistance and reactance must be finite and nonnegative")
-        if not isfinite(self.thermal_rating_ka) or self.thermal_rating_ka <= 0:
+        if self.thermal_rating_ka is not None and (
+            not isfinite(self.thermal_rating_ka) or self.thermal_rating_ka <= 0
+        ):
             raise ValueError("branch thermal rating must be finite and positive kA")
         if self.switchable != (self.switch_id is not None):
             raise ValueError("switchable branches must have exactly one switch_id")
@@ -219,7 +221,9 @@ class SwitchingController:
         )
 
 
-def ieee33_topology(line_records: tuple[tuple[int, int, float, float, float, bool], ...]) -> tuple[Branch, ...]:
+def ieee33_topology(
+    line_records: tuple[tuple[int, int, float, float, float | None, bool], ...]
+) -> tuple[Branch, ...]:
     """Build the independent IEEE-33 topology from (bus,bus,r,x,rating,closed) records."""
 
     switches = {"tie_33": 33, "tie_34": 34, "tie_35": 35, "tie_36": 36, "tie_37": 37,

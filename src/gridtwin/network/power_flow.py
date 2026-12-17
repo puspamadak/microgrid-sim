@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from gridtwin.components.inverter import InverterSpec
 from gridtwin.components.reactive import InverterReactiveDevice, ReactiveDispatchResult
+from gridtwin.core.operating import FaultEvent, OperatingModeError
 from gridtwin.network.base import (
     BusResult,
     ConstraintViolation,
@@ -17,20 +18,24 @@ from gridtwin.network.base import (
     PowerFlowSnapshot,
     _finite_measurement,
 )
+from gridtwin.network.branch_metrics import (
+    branch_current_metrics,
+    validate_branch_rating_ka,
+    with_relative_current_utilization,
+)
 from gridtwin.network.reactive_solver import (
     InverterElement,
     create_statcom_element,
     solve_step_with_reactive_control,
     validate_statcom_buses,
 )
-from gridtwin.network.validation import _profile_value
 from gridtwin.network.topology import (
     SwitchAction,
     SwitchingController,
     SwitchingOperationError,
     ieee33_topology,
 )
-from gridtwin.core.operating import FaultEvent, OperatingModeError
+from gridtwin.network.validation import _profile_value
 
 if TYPE_CHECKING:
     from gridtwin.network.ieee33 import IEEE33Config
@@ -215,11 +220,20 @@ class PandapowerIEEE33Simulator:
         network = pn.case33bw()
         for line, rating_ka in config.line_ratings_ka:
             network.line.at[line - 1, "max_i_ka"] = rating_ka
-        topology = ieee33_topology(tuple(
-            (int(row.from_bus) + 1, int(row.to_bus) + 1, float(row.r_ohm_per_km * row.length_km),
-             float(row.x_ohm_per_km * row.length_km), float(row.max_i_ka), bool(row.in_service))
-            for _, row in network.line.iterrows()
-        ))
+        topology_records = []
+        for _, row in network.line.iterrows():
+            rating_ka, _ = validate_branch_rating_ka(row.max_i_ka)
+            topology_records.append(
+                (
+                    int(row.from_bus) + 1,
+                    int(row.to_bus) + 1,
+                    float(row.r_ohm_per_km * row.length_km),
+                    float(row.x_ohm_per_km * row.length_km),
+                    rating_ka,
+                    bool(row.in_service),
+                )
+            )
+        topology = ieee33_topology(tuple(topology_records))
         switching = config.switching
         controller = SwitchingController(
             topology, permitted_topology=switching.permitted_topology,
@@ -636,7 +650,7 @@ class PandapowerIEEE33Simulator:
                 )
                 for index, row in network.res_bus.iterrows()
             )
-            lines = tuple(
+            lines = with_relative_current_utilization(tuple(
                 LineResult(
                     line=int(index) + 1,
                     from_bus=int(network.line.at[index, "from_bus"]) + 1,
@@ -644,8 +658,10 @@ class PandapowerIEEE33Simulator:
                     in_service=bool(network.line.at[index, "in_service"]),
                     active_loss_kw=float(row.pl_mw) * 1000,
                     reactive_loss_kvar=float(row.ql_mvar) * 1000,
-                    loading_percent=(
-                        float(row.loading_percent) if isfinite(float(row.loading_percent)) else None
+                    **branch_current_metrics(
+                        _finite_measurement(row.i_from_ka),
+                        _finite_measurement(row.i_to_ka),
+                        network.line.at[index, "max_i_ka"],
                     ),
                     active_power_from_kw=_finite_measurement(row.p_from_mw, 1000),
                     reactive_power_from_kvar=_finite_measurement(
@@ -659,7 +675,7 @@ class PandapowerIEEE33Simulator:
                     current_to_ka=_finite_measurement(row.i_to_ka),
                 )
                 for index, row in network.res_line.iterrows()
-            )
+            ))
             violations = []
             grid_p_kw = (
                 float(network.res_ext_grid.p_mw.sum()) * 1000.0
