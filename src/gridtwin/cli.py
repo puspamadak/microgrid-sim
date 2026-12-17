@@ -96,6 +96,59 @@ def _build_parser() -> argparse.ArgumentParser:
         help="resume an existing suite ID or directory without overwriting completed runs",
     )
 
+    research = commands.add_parser(
+        "research-run",
+        help="collect raw simulation outputs without cross-run comparisons or plots",
+    )
+    research.add_argument(
+        "--config", required=True, help="path to the research-study YAML manifest"
+    )
+    research.add_argument(
+        "--scenario",
+        action="append",
+        help="run only this scenario ID (may be repeated; default: all configured scenarios)",
+    )
+    research.add_argument(
+        "--controller",
+        action="append",
+        choices=("rule-based", "optimization"),
+        help="controller to run (may be repeated; default: manifest selection)",
+    )
+    research.add_argument(
+        "--algorithm",
+        action="append",
+        choices=("all", "pso", "ga", "gwo", "fa", "smo-fa", "nsga2"),
+        help="optimization algorithm(s); repeat to select multiple, or use all",
+    )
+    research.add_argument("--runs", type=int, help="override independent seeded run count")
+    research.add_argument("--seed-start", type=int, help="override the first random seed")
+    research.add_argument("--duration", help="quasi-static duration override, for example 6h")
+    research.add_argument("--timestep", help="quasi-static interval override, for example 15m")
+    research.add_argument(
+        "--statcom-mode",
+        choices=("configured", "off", "on", "both"),
+        help="override scenario STATCOM cases; both requires a configured IEEE-33 STATCOM",
+    )
+    research.add_argument(
+        "--frequency-duration",
+        help="dynamic-frequency duration override, for example 10s",
+    )
+    research.add_argument(
+        "--frequency-timestep",
+        help="dynamic-frequency output interval, for example 50ms",
+    )
+    research.add_argument(
+        "--frequency-only",
+        action="store_true",
+        help="run only the configured dynamic-frequency scenario",
+    )
+    research.add_argument(
+        "--skip-frequency",
+        action="store_true",
+        help="do not run the optional dynamic-frequency scenario",
+    )
+    research.add_argument("--output-dir", help="override the root directory for study outputs")
+
     statcom = commands.add_parser(
         "statcom-comparison",
         help="compare IEEE-33 AC results with configured STATCOMs off and on",
@@ -311,6 +364,68 @@ def _experiment_suite(args: argparse.Namespace) -> int:
     return 2 if summary["status"] == "completed_with_failures" else 0
 
 
+def _research_run(args: argparse.Namespace) -> int:
+    try:
+        from gridtwin.experiments.research_study import (
+            parse_frequency_seconds,
+            run_research_study,
+        )
+
+        if args.algorithm and "all" in args.algorithm:
+            if len(args.algorithm) != 1:
+                raise ValueError("--algorithm all cannot be combined with individual algorithms")
+            algorithms = None
+        else:
+            algorithms = tuple(args.algorithm) if args.algorithm else None
+        study_directory = run_research_study(
+            args.config,
+            scenarios=(
+                ()
+                if args.frequency_only
+                else tuple(args.scenario) if args.scenario else None
+            ),
+            controllers=tuple(args.controller) if args.controller else None,
+            algorithms=algorithms,
+            runs=args.runs,
+            seed_start=args.seed_start,
+            duration_hours=(
+                parse_duration(args.duration) if args.duration is not None else None
+            ),
+            timestep_minutes=(
+                parse_timestep(args.timestep) if args.timestep is not None else None
+            ),
+            frequency_duration_seconds=(
+                parse_frequency_seconds(args.frequency_duration)
+                if args.frequency_duration is not None
+                else None
+            ),
+            frequency_timestep_seconds=(
+                parse_frequency_seconds(args.frequency_timestep)
+                if args.frequency_timestep is not None
+                else None
+            ),
+            statcom_mode=args.statcom_mode,
+            output_directory=args.output_dir,
+            include_frequency=not args.skip_frequency,
+        )
+    except (
+        OSError, TypeError, ValueError, ValidationError, yaml.YAMLError, RuntimeError
+    ) as error:
+        print(f"Research study failed: {error}")
+        return 2
+    attempts = json.loads(
+        (study_directory / "run_manifest.json").read_text(encoding="utf-8")
+    )
+    failed_count = sum(item.get("status") == "failed" for item in attempts)
+    skipped_count = sum(item.get("status") == "skipped" for item in attempts)
+    print(
+        f"Raw research outputs: {study_directory}\n"
+        f"Run manifest: {study_directory / 'run_manifest.json'}\n"
+        f"Cases: {len(attempts)}; skipped: {skipped_count}; failed: {failed_count}"
+    )
+    return 2 if failed_count else 0
+
+
 def _statcom_comparison(args: argparse.Namespace) -> int:
     scenario = Path(args.scenario)
     if not scenario.is_file() and scenario.name == args.scenario:
@@ -434,6 +549,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _benchmark(args)
         if args.command == "experiment-suite":
             return _experiment_suite(args)
+        if args.command == "research-run":
+            return _research_run(args)
         if args.command == "statcom-comparison":
             return _statcom_comparison(args)
         if args.command == "dynamic-simulate":

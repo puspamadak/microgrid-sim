@@ -35,6 +35,7 @@ def run_dynamic_simulation(
     config: DynamicSimulationConfig,
     *,
     source_config: str | Path | None = None,
+    generate_plots: bool = True,
 ) -> Path:
     """Execute a dynamic scenario separately from quasi-static power-flow runs."""
     run_directory = _create_run_directory(Path(config.output_directory))
@@ -131,31 +132,32 @@ def run_dynamic_simulation(
     (run_directory / "metadata.json").write_text(
         json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
     )
-    from gridtwin.reporting.dynamic_plots import generate_dynamic_frequency_plot
+    if generate_plots:
+        from gridtwin.reporting.dynamic_plots import generate_dynamic_frequency_plot
 
-    try:
-        generate_dynamic_frequency_plot(run_directory)
-    except (OSError, ValueError, RuntimeError) as error:
-        (run_directory / "failure.json").write_text(
-            json.dumps(
-                {
-                    "kind": "dynamic_plot_generation",
-                    "run_id": run_directory.name,
-                    "random_seed": config.random_seed,
-                    "error_type": type(error).__name__,
-                    "reason": str(error),
-                    "configuration": config.model_dump(mode="json"),
-                },
-                indent=2,
-                sort_keys=True,
-                allow_nan=False,
+        try:
+            generate_dynamic_frequency_plot(run_directory)
+        except (OSError, ValueError, RuntimeError) as error:
+            (run_directory / "failure.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "dynamic_plot_generation",
+                        "run_id": run_directory.name,
+                        "random_seed": config.random_seed,
+                        "error_type": type(error).__name__,
+                        "reason": str(error),
+                        "configuration": config.model_dump(mode="json"),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+                + "\n",
+                encoding="utf-8",
             )
-            + "\n",
-            encoding="utf-8",
-        )
-        with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
-            stream.write(f"plot_generation=failed error={error}\n")
-        raise
+            with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
+                stream.write(f"plot_generation=failed error={error}\n")
+            raise
     with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
         stream.write(f"completed runtime_seconds={runtime:.6f}\n")
     return run_directory

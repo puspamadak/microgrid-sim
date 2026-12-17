@@ -2109,6 +2109,7 @@ def run_simulation(
     config: SimulationConfig,
     *,
     source_config: str | Path | None = None,
+    generate_plots: bool = True,
 ) -> Path:
     """Execute a validated simulation and return its unique result directory."""
 
@@ -2757,30 +2758,31 @@ def run_simulation(
             )
         stream.write("\n".join(flow_log))
         stream.write(f"\ncompleted runtime_seconds={runtime:.6f}\n")
-    from gridtwin.reporting.simulation_plots import generate_simulation_plots
+    if generate_plots:
+        from gridtwin.reporting.simulation_plots import generate_simulation_plots
 
-    try:
-        generate_simulation_plots(run_directory)
-    except (OSError, ValueError, RuntimeError) as error:
-        (run_directory / "failure.json").write_text(
-            json.dumps(
-                {
-                    "kind": "plot_generation",
-                    "run_id": run_directory.name,
-                    "random_seed": config.random_seed,
-                    "error_type": type(error).__name__,
-                    "reason": str(error),
-                },
-                indent=2,
-                sort_keys=True,
+        try:
+            generate_simulation_plots(run_directory)
+        except (OSError, ValueError, RuntimeError) as error:
+            (run_directory / "failure.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "plot_generation",
+                        "run_id": run_directory.name,
+                        "random_seed": config.random_seed,
+                        "error_type": type(error).__name__,
+                        "reason": str(error),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+                encoding="utf-8",
             )
-            + "\n",
-            encoding="utf-8",
-        )
-        with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
-            stream.write(f"plot_generation=failed error={error}\n")
-        shutil.copyfile(run_directory / "execution.log", run_directory / "simulation.log")
-        raise
+            with (run_directory / "execution.log").open("a", encoding="utf-8") as stream:
+                stream.write(f"plot_generation=failed error={error}\n")
+            shutil.copyfile(run_directory / "execution.log", run_directory / "simulation.log")
+            raise
     shutil.copyfile(run_directory / "execution.log", run_directory / "simulation.log")
     from gridtwin.evaluation.validation import (
         VALIDATION_SCHEMA_VERSION,

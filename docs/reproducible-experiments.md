@@ -70,6 +70,74 @@ The STATCOM in this simulation is a steady-state/quasi-static network element. I
 does not model converter switching, electromagnetic transients, or dynamic
 frequency stability.
 
+## Raw multi-scenario research runs
+
+`research-run` executes a configurable cross-product of scenario, controller,
+optimization algorithm, STATCOM mode, and seed. It stores each simulation's
+original CSV/JSON outputs and a `run_manifest.json` linking each case to those
+files. It deliberately does not generate plots, aggregate across runs, compare
+controllers/algorithms, or perform statistical tests. The saved per-run
+`summary.json` and `validation.json` contain measurements and deterministic
+validation checks, not cross-run conclusions. A separate analysis program can
+consume the manifest and raw run folders.
+
+The bundled manifest expands to 360 case entries: all configured quasi-static
+scenarios, six optimization algorithms, rule-based EMS, three seeds, both
+STATCOM states for the two reactive-support scenarios, and three independent
+frequency runs. Five scenarios have no configured battery; their optimization
+cases are recorded as `skipped` because the current optimization EMS requires a
+battery, rather than being run with invented resources. This leaves up to 270
+actual simulation invocations. Use selectors and `--runs` to reduce a study.
+Scenario durations and intervals are retained unless overridden. Static
+overrides must align configured events and any explicit profiles with the new
+time grid. Frequency output remains a separate reduced-order model and is never
+represented as coupled EMT or frequency stability analysis.
+
+```sh
+# Full raw-data matrix with shared quasi-static duration and interval
+.venv/bin/gridtwin research-run \
+  --config configs/experiments/research-study.yaml \
+  --duration 6h --timestep 15m
+
+# Select scenarios and compare later using the separate analysis program
+.venv/bin/gridtwin research-run \
+  --config configs/experiments/research-study.yaml \
+  --scenario ieee33-normal \
+  --scenario ieee33-high-demand \
+  --scenario ieee33-network-constraints \
+  --algorithm all --runs 3 --duration 1h --timestep 5m
+
+# Frequency-only run with its own duration and output interval
+.venv/bin/gridtwin research-run \
+  --config configs/experiments/research-study.yaml \
+  --frequency-only --frequency-duration 10s --frequency-timestep 50ms
+
+# Explicit matched STATCOM-off/on cases for a configured STATCOM scenario
+.venv/bin/gridtwin research-run \
+  --config configs/experiments/research-study.yaml \
+  --scenario ieee33-reactive-support-high-demand \
+  --statcom-mode both --runs 3
+```
+
+The collection folder contains `configuration.json`, `metadata.json`,
+`run_manifest.json`, and `execution.log`. Each manifest entry points to its
+individual simulation folder, which contains per-step time series, source/load
+dispatch, AC power-flow snapshots, bus voltages, branch loadings, constraint
+violations, optimizer diagnostics (for optimization runs), configuration,
+software versions, logs, and validation results. Dynamic-frequency cases
+contain `frequency.csv` and their own metadata. No combined metrics table or
+visualization is produced by `research-run`.
+
+Configure the case matrix in `configs/experiments/research-study.yaml`.
+Configure physical loads, generation, storage, grid events, duration, network
+limits, and STATCOM devices in the selected files under
+`configs/experiments/scenarios/`. The dynamic-frequency disturbance and
+aggregate resource response are configured separately in
+`configs/experiments/scenarios/dynamic-frequency-disturbance.yaml`. The
+IEEE-33 base topology is in `src/gridtwin/network/ieee33.py`; custom network
+support is in `src/gridtwin/network/custom.py`. Add or change typed YAML
+fields and their validation in `src/gridtwin/core/config.py`.
+
 
 ## Configurable PSO convergence and repair diagnostics
 

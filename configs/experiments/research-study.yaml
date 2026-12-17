@@ -1,0 +1,47 @@
+scenarios:
+  - id: ieee33-normal
+    config: scenarios/ieee33-normal.yaml
+  - id: ieee33-excess-renewable
+    config: scenarios/ieee33-excess-renewable.yaml
+  - id: ieee33-high-demand
+    config: scenarios/ieee33-high-demand.yaml
+  - id: ieee33-grid-outage-islanding
+    config: scenarios/ieee33-grid-outage-islanding.yaml
+  - id: ieee33-battery-depletion
+    config: scenarios/ieee33-battery-depletion.yaml
+  - id: ieee33-network-constraints
+    config: scenarios/ieee33-network-constraints.yaml
+  - id: ieee33-network-reconfiguration
+    config: scenarios/ieee33-network-reconfiguration.yaml
+  - id: ieee33-voltage-violations
+    config: scenarios/ieee33-voltage-violations.yaml
+  - id: ieee33-low-renewable
+    config: scenarios/ieee33-low-renewable.yaml
+  - id: ieee33-load-restoration
+    config: scenarios/ieee33-load-restoration.yaml
+  - id: ieee33-generator-outage
+    config: scenarios/ieee33-generator-outage.yaml
+  - id: ieee33-reactive-support
+    config: scenarios/ieee33-reactive-support.yaml
+    statcom_modes: ["off", "on"]
+  - id: ieee33-reactive-support-high-demand
+    config: scenarios/ieee33-reactive-support-high-demand.yaml
+    statcom_modes: ["off", "on"]
+  - id: ieee33-branch-fault
+    config: scenarios/ieee33-branch-fault.yaml
+  - id: standalone-battery-depletion
+    config: scenarios/standalone-battery-depletion.yaml
+controllers:
+  - rule-based
+  - optimization
+algorithms:
+  - pso
+  - ga
+  - gwo
+  - fa
+  - smo-fa
+  - nsga2
+runs: 3
+seed_start: 1729
+frequency_scenario_config: scenarios/dynamic-frequency-disturbance.yaml
+output_directory: results/research_study
