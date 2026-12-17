@@ -1,0 +1,80 @@
+# Six 10-minute steps exercise per-device availability, changing load demand,
+# battery outages, and utility backup without running a long research scenario.
+environment: ieee33
+duration_hours: 1
+timestep_minutes: 10
+random_seed: 20261217
+load_model: constant
+load_base_kw: 8
+min_voltage_pu: 0.8
+max_voltage_pu: 1.2
+grid_import_limit_kw: 20
+grid_export_limit_kw: 0
+
+loads:
+  - id: essential
+    bus: 18
+    active_power_kw: 4
+    priority_weight: 100
+    availability_profile: [true, true, true, true, true, true]
+  - id: flexible
+    bus: 22
+    active_power_kw: 4
+    priority_weight: 10
+    availability_profile: [false, true, true, false, true, false]
+
+pvs:
+  - id: roof
+    bus: 5
+    capacity_kw: 3
+    generation_profile_kw: [3, 3, 3, 3, 3, 3]
+    availability_profile: [true, true, false, false, true, false]
+  - id: field
+    bus: 12
+    capacity_kw: 2
+    generation_profile_kw: [2, 2, 2, 2, 2, 2]
+    availability_profile: [false, true, true, false, false, true]
+
+winds:
+  - id: north
+    bus: 25
+    capacity_kw: 2
+    generation_profile_kw: [2, 2, 2, 2, 2, 2]
+    availability_profile: [true, false, true, false, true, false]
+  - id: south
+    bus: 32
+    capacity_kw: 1
+    generation_profile_kw: [1, 1, 1, 1, 1, 1]
+    availability_profile: [false, true, false, true, false, true]
+
+batteries:
+  - id: battery-west
+    bus: 24
+    capacity_kwh: 5
+    max_charge_power_kw: 3
+    max_discharge_power_kw: 3
+    charge_efficiency: 1
+    discharge_efficiency: 1
+    min_soc: 0.2
+    max_soc: 0.9
+    initial_soc: 0.5
+  - id: battery-east
+    bus: 30
+    capacity_kwh: 5
+    max_charge_power_kw: 3
+    max_discharge_power_kw: 3
+    charge_efficiency: 1
+    discharge_efficiency: 1
+    min_soc: 0.2
+    max_soc: 0.9
+    initial_soc: 0.5
+
+grid:
+  available_at_start: true
+  faults:
+    - time: "00:20"
+      kind: generator_outage
+      target_id: battery-west
+    - time: "00:40"
+      kind: generator_outage
+      target_id: battery-east
