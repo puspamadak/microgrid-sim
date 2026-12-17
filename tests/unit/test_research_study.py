@@ -71,6 +71,9 @@ def test_research_cli_collects_raw_statcom_cases_without_aggregation(
         ]
     ) == 0
     output = capsys.readouterr().out
+    assert "[1/2] Running: ieee33-reactive-support/rule-based/none/off/seed-1729" in output
+    assert "[1/2] Completed: ieee33-reactive-support/rule-based/none/off/seed-1729" in output
+    assert "[2/2] Completed: ieee33-reactive-support/rule-based/none/on/seed-1729" in output
     study_directory = Path(output.split("Raw research outputs: ", 1)[1].splitlines()[0])
     manifest = json.loads(
         (study_directory / "run_manifest.json").read_text(encoding="utf-8")
@@ -126,6 +129,8 @@ def test_research_cli_frequency_only_applies_frequency_time_overrides(
         ]
     ) == 0
     output = capsys.readouterr().out
+    assert "[1/1] Running: frequency/dynamic-frequency-disturbance/seed-1729" in output
+    assert "[1/1] Completed: frequency/dynamic-frequency-disturbance/seed-1729" in output
     study_directory = Path(output.split("Raw research outputs: ", 1)[1].splitlines()[0])
     manifest = json.loads(
         (study_directory / "run_manifest.json").read_text(encoding="utf-8")
@@ -164,6 +169,7 @@ def test_optimizer_cases_without_batteries_are_explicitly_skipped(
         ]
     ) == 0
     output = capsys.readouterr().out
+    assert "[1/1] Skipped: ieee33-voltage-violations/optimization/pso/configured/seed-1729" in output
     study_directory = Path(output.split("Raw research outputs: ", 1)[1].splitlines()[0])
     manifest = json.loads(
         (study_directory / "run_manifest.json").read_text(encoding="utf-8")

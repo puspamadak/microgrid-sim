@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -199,6 +200,7 @@ def run_research_study(
     statcom_mode: StatcomModeOverride | None = None,
     output_directory: str | Path | None = None,
     include_frequency: bool = True,
+    progress_callback: Callable[[int, int, str, str], None] | None = None,
 ) -> Path:
     """Run selected cases and save only per-run outputs plus a case manifest."""
     manifest_path = Path(config_path).resolve()
@@ -295,9 +297,20 @@ def run_research_study(
                 f"scenario {scenario_id} cannot run STATCOM-on: configure an IEEE-33 STATCOM"
             )
 
+    total_cases = sum(
+        (1 if controller == "rule-based" else len(selected_algorithms))
+        * len(selected_modes_by_id[scenario_id])
+        * len(seeds)
+        for scenario_id in selected_ids
+        for controller in selected_controllers
+    )
+    if frequency_path is not None:
+        total_cases += len(seeds)
+
     output_root = Path(output_directory or study.output_directory)
     study_directory = _new_study_directory(output_root)
     manifest: list[dict[str, Any]] = []
+    completed_cases = 0
     execution_log = study_directory / "execution.log"
     execution_log.write_text(
         f"study_id={study_directory.name}\n"
@@ -345,6 +358,12 @@ def run_research_study(
                 f"status={attempt['status']} case={attempt['case_id']} "
                 f"run_directory={attempt.get('run_directory', '')} "
                 f"error={attempt.get('error', '')}\n"
+            )
+
+    def start_case(case_id: str) -> None:
+        if progress_callback is not None:
+            progress_callback(
+                completed_cases + 1, total_cases, case_id, "running"
             )
 
     for scenario_id in sorted(selected_ids):
@@ -405,6 +424,7 @@ def run_research_study(
                             "statcom_mode": mode,
                             "random_seed": seed,
                         }
+                        start_case(case_id)
                         if controller == "optimization" and not scenario.battery_devices:
                             attempt.update(
                                 {
@@ -416,6 +436,11 @@ def run_research_study(
                                 }
                             )
                             persist_attempt(attempt)
+                            completed_cases += 1
+                            if progress_callback is not None:
+                                progress_callback(
+                                    completed_cases, total_cases, case_id, "skipped"
+                                )
                             continue
                         previous_runs = (
                             set(case_root.iterdir()) if case_root.is_dir() else set()
@@ -454,6 +479,14 @@ def run_research_study(
                                 }
                             )
                         persist_attempt(attempt)
+                        completed_cases += 1
+                        if progress_callback is not None:
+                            progress_callback(
+                                completed_cases,
+                                total_cases,
+                                case_id,
+                                attempt["status"],
+                            )
 
     if frequency_path is not None:
         assert frequency_values is not None
@@ -467,6 +500,7 @@ def run_research_study(
                 "scenario_config": str(frequency_path),
                 "random_seed": seed,
             }
+            start_case(attempt["case_id"])
             frequency_root = study_directory / "frequency"
             previous_runs = (
                 set(frequency_root.iterdir()) if frequency_root.is_dir() else set()
@@ -505,6 +539,11 @@ def run_research_study(
                     }
                 )
             persist_attempt(attempt)
+            completed_cases += 1
+            if progress_callback is not None:
+                progress_callback(
+                    completed_cases, total_cases, attempt["case_id"], attempt["status"]
+                )
 
     with execution_log.open("a", encoding="utf-8") as stream:
         stream.write(f"completed_utc={datetime.now(UTC).isoformat()}\n")

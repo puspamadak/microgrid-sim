@@ -371,6 +371,9 @@ def _research_run(args: argparse.Namespace) -> int:
             run_research_study,
         )
 
+        def report_progress(current: int, total: int, case_id: str, status: str) -> None:
+            print(f"[{current}/{total}] {status.title()}: {case_id}", flush=True)
+
         if args.algorithm and "all" in args.algorithm:
             if len(args.algorithm) != 1:
                 raise ValueError("--algorithm all cannot be combined with individual algorithms")
@@ -407,6 +410,7 @@ def _research_run(args: argparse.Namespace) -> int:
             statcom_mode=args.statcom_mode,
             output_directory=args.output_dir,
             include_frequency=not args.skip_frequency,
+            progress_callback=report_progress,
         )
     except (
         OSError, TypeError, ValueError, ValidationError, yaml.YAMLError, RuntimeError
