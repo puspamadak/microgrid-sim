@@ -10,6 +10,8 @@ from gridtwin.reporting.plots import (
     plot_voltage_profiles,
 )
 from gridtwin.reporting.report import RESULT_SCHEMA_VERSION, build_simulation_summary
+from gridtwin.reporting.synthetic_benchmark_plots import generate_synthetic_benchmark_plots
+from gridtwin.reporting.synthetic_benchmark_report import generate_synthetic_benchmark_report
 
 __all__ = [
     "RESULT_SCHEMA_VERSION",
@@ -18,6 +20,8 @@ __all__ = [
     "export_csv",
     "export_json",
     "export_parquet",
+    "generate_synthetic_benchmark_plots",
+    "generate_synthetic_benchmark_report",
     "plot_algorithm_comparison",
     "plot_convergence",
     "plot_dispatch",

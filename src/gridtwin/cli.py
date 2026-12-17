@@ -75,6 +75,20 @@ def _build_parser() -> argparse.ArgumentParser:
     benchmark.add_argument("--config", required=True, help="path to a benchmark YAML configuration")
     benchmark.add_argument("--runs", type=int, help="override independent seed-run count")
 
+    synthetic = commands.add_parser(
+        "synthetic-benchmark",
+        help="generate synthetic IEEE-33 EMS benchmark data and plots",
+    )
+    synthetic.add_argument(
+        "--config",
+        default="configs/experiments/synthetic-ieee33-benchmark.yaml",
+        help="synthetic benchmark YAML configuration",
+    )
+    synthetic.add_argument("--seed", type=int, help="override the reproducible seed")
+    synthetic.add_argument("--duration", help="duration override, for example 1h")
+    synthetic.add_argument("--timestep", help="interval override, for example 5m")
+    synthetic.add_argument("--output-dir", help="override the output directory")
+
     suite = commands.add_parser(
         "experiment-suite",
         help="run the matched six-scenario EMS research suite",
@@ -377,6 +391,36 @@ def _benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _synthetic_benchmark(args: argparse.Namespace) -> int:
+    try:
+        from gridtwin.experiments.synthetic_benchmark import generate_synthetic_benchmark
+        from gridtwin.reporting.synthetic_benchmark_plots import (
+            generate_synthetic_benchmark_plots,
+        )
+        from gridtwin.reporting.synthetic_benchmark_report import (
+            generate_synthetic_benchmark_report,
+        )
+
+        directory = generate_synthetic_benchmark(
+            args.config,
+            seed=args.seed,
+            duration_minutes=round(parse_duration(args.duration) * 60)
+            if args.duration
+            else None,
+            timestep_minutes=parse_timestep(args.timestep) if args.timestep else None,
+            output_directory=args.output_dir,
+        )
+        plot_paths = generate_synthetic_benchmark_plots(directory)
+        report_path = generate_synthetic_benchmark_report(directory)
+    except (OSError, TypeError, ValueError, ValidationError, yaml.YAMLError, RuntimeError) as error:
+        print(f"Synthetic benchmark failed: {error}")
+        return 2
+    print(f"Synthetic benchmark: {directory}")
+    print(f"HTML report: {report_path}")
+    print(f"Plots: {len(plot_paths)}")
+    return 0
+
+
 def _experiment_suite(args: argparse.Namespace) -> int:
     try:
         from gridtwin.experiments.suite import run_experiment_suite
@@ -632,6 +676,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _simulate(args)
         if args.command == "benchmark":
             return _benchmark(args)
+        if args.command == "synthetic-benchmark":
+            return _synthetic_benchmark(args)
         if args.command == "experiment-suite":
             return _experiment_suite(args)
         if args.command == "research-run":

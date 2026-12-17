@@ -1,0 +1,18 @@
+seed: 20261217
+duration_minutes: 60
+timestep_minutes: 5
+output_directory: results/synthetic-benchmark
+grid_always_available: true
+statcom_bus: 18
+statcom_enabled_rated_kvar: 200
+renewable_availability_probability: 0.72
+load_availability_probability: 0.88
+battery_initial_soc_min: 0.35
+battery_initial_soc_max: 0.90
+scenarios:
+  - normal
+  - high-demand
+  - excess-renewable
+  - battery-depletion
+  - grid-cap
+  - network-constraints

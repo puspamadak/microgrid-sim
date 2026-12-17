@@ -172,6 +172,24 @@ files to change the base load categories, generation/battery ratings, grid
 limits/events, or network constraints. The study collects raw outputs only and
 does not compare runs or infer statistical conclusions.
 
+### Synthetic IEEE-33 benchmark data
+
+Use `synthetic-benchmark` when a format-complete benchmark matrix is needed
+without a physical power-flow simulation:
+
+```sh
+.venv/bin/gridtwin synthetic-benchmark \
+  --config configs/experiments/synthetic-ieee33-benchmark.yaml \
+  --seed 20261217 --duration 1h --timestep 5m
+```
+
+The command writes seeded time-series and summary CSV/JSON files, load-switch
+records, optimizer convergence records, NSGA-II Pareto candidates, plots, and
+an offline `report.html`. The data contains 2 PV, 2 wind, 2 batteries, an always-
+available grid, 8 weighted loads, six optimizer algorithms, rule-based EMS, and
+STATCOM off/on cases. It is explicitly marked `fully_synthetic`; it does not
+run AC power flow and must not be presented as physical feasibility evidence.
+
 ## Multiple distributed resources and local-first dispatch
 
 Scenario YAML accepts multiple PV, wind, and battery devices through `pvs`,
