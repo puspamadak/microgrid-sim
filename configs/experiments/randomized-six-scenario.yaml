@@ -1,0 +1,41 @@
+# Seeded short-run matrix. Edit source scenario YAMLs for physical ratings and
+# operating assumptions; this file controls the generated device layout and study.
+source_study: research-study.yaml
+scenarios:
+  - ieee33-normal
+  - ieee33-excess-renewable
+  - ieee33-high-demand
+  - ieee33-grid-outage-islanding
+  - ieee33-battery-depletion
+  - ieee33-network-constraints
+controllers:
+  - rule-based
+  - optimization
+algorithms:
+  - pso
+  - ga
+  - gwo
+  - fa
+  - smo-fa
+  - nsga2
+seed: 20261217
+duration_minutes: 30
+timestep_minutes: 5
+renewable_availability_probability: 0.7
+load_availability_probability: 0.9
+battery_initial_soc_min: 0.4
+battery_initial_soc_max: 0.85
+load_split_counts: [2, 3, 3]
+pv_buses: [5, 12]
+wind_buses: [25, 32]
+battery_buses: [24, 30]
+# Source-free scenarios keep zero generation through zero generation profiles.
+zero_output_source_capacity_kw: 1
+statcom:
+  bus: 18
+  rated_reactive_power_kvar: 200
+  min_reactive_power_kvar: -150
+  max_reactive_power_kvar: 200
+  mode: volt_var_droop
+include_frequency: true
+output_directory: results/randomized-study

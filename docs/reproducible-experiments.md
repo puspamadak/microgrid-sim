@@ -138,6 +138,40 @@ IEEE-33 base topology is in `src/gridtwin/network/ieee33.py`; custom network
 support is in `src/gridtwin/network/custom.py`. Add or change typed YAML
 fields and their validation in `src/gridtwin/core/config.py`.
 
+### Seeded multi-device six-scenario runs
+
+`research-randomized` prepares one reproducible set of scenario inputs, then
+passes the same generated inputs to rule-based EMS, all configured optimizers,
+and matched STATCOM-off/on cases. It splits existing loads into eight priority-
+preserving loads, existing resources into two devices of each kind, and retains
+the aggregate demand and nonzero source/battery ratings. The two scenarios
+without renewable sources use zero generation profiles, so their renewable
+availability switches do not add generation. A 200 kvar STATCOM at bus 18 is
+used for both modes.
+
+The default 30-minute/5-minute matrix is short enough for an integration check:
+
+```sh
+.venv/bin/gridtwin research-randomized \
+  --config configs/experiments/randomized-six-scenario.yaml
+
+# Reproduce a scenario set exactly, or choose another time grid
+.venv/bin/gridtwin research-randomized \
+  --config configs/experiments/randomized-six-scenario.yaml \
+  --seed 20261217 --duration 30m --timestep 5m
+```
+
+The seeded study directory includes the generated scenario YAMLs, a
+`randomization.json` record, and `load_switching.csv`; each individual run also
+stores its exact configuration and per-step load availability. Randomized
+probabilities, battery SOC bounds, device buses, STATCOM settings, scenario
+selection, algorithms, duration, and interval are configured in
+`configs/experiments/randomized-six-scenario.yaml`. Physical scenario settings
+remain in the six YAML files under `configs/experiments/scenarios/`; edit those
+files to change the base load categories, generation/battery ratings, grid
+limits/events, or network constraints. The study collects raw outputs only and
+does not compare runs or infer statistical conclusions.
+
 ## Multiple distributed resources and local-first dispatch
 
 Scenario YAML accepts multiple PV, wind, and battery devices through `pvs`,

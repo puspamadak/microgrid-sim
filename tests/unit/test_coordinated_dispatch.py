@@ -2,13 +2,13 @@ import pytest
 from pydantic import ValidationError
 
 from gridtwin.components.load import DemandResponseScheduleSpec, PriorityLoadSpec
-from gridtwin.ems.load_priority import DemandResponseResult
 from gridtwin.ems.coordinated_dispatch import (
     CoordinatedDispatchPipeline,
     CoordinatedDispatchRequest,
     DispatchConstraintViolation,
     LoadDispatchSetpoint,
 )
+from gridtwin.ems.load_priority import DemandResponseResult
 
 
 def priority_loads() -> tuple[PriorityLoadSpec, ...]:
@@ -146,6 +146,28 @@ def test_battery_and_grid_limits_are_applied() -> None:
     assert result.accepted.battery_active_kw == 40
     assert result.accepted.grid_import_kw == 80
     assert abs(result.active_power_balance_residual_kw) >= 0
+
+
+def test_saturated_grid_import_cap_sheds_every_load() -> None:
+    result = pipeline().execute(
+        CoordinatedDispatchRequest(
+            grid_import_kw=500,
+            grid_import_limit_kw=80,
+            loads=loads(),
+        ),
+        timestep_hours=0.5,
+    )
+
+    assert result.accepted.grid_import_kw == 80
+    assert result.adjusted.grid_import_kw == 0
+    assert all(load.served_fraction == 0 for load in result.adjusted.loads)
+    assert {item[0] for item in result.load_shedding_kw} == {
+        "hospital",
+        "residential",
+        "industrial",
+    }
+    assert result.unserved_active_energy_kwh == pytest.approx(325.0)
+    assert result.active_power_balance_residual_kw == pytest.approx(0.0)
 
 
 def test_grid_import_unavailable_can_still_use_battery() -> None:

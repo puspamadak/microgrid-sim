@@ -17,6 +17,7 @@ from gridtwin.ems.optimizer_controller import (
     ParetoEMSOptimizationProblem,
 )
 from gridtwin.ems.rule_based_controller import RuleBasedEMS
+from gridtwin.optimization.problem import evaluate_candidate
 from gridtwin.simulation.engine import TimeSeriesMicrogridSimulator
 
 
@@ -242,6 +243,54 @@ def test_repair_reduces_battery_charging_and_discharges_before_shedding() -> Non
     assert sum(
         profile[0] for profile in dispatch.load_shed_by_priority_kw
     ) == pytest.approx(0.0)
+
+
+def test_repair_clamps_floating_point_load_shedding_to_its_bound() -> None:
+    load_kw = 20.0 / 3.0
+    inputs = EMSOptimizationInputs(
+        load_by_priority_kw=((load_kw,),),
+        pv_available_kw=(0.0,),
+        wind_available_kw=(0.0,),
+        import_price_per_kwh=(0.2,),
+        export_price_per_kwh=(0.05,),
+        timestep_hours=1 / 12,
+        initial_soc=0.1,
+        battery=BatterySpec(
+            capacity_kwh=20,
+            max_charge_power_kw=5,
+            max_discharge_power_kw=5,
+            charge_efficiency=0.95,
+            discharge_efficiency=0.95,
+            min_soc=0.1,
+            max_soc=0.9,
+            initial_soc=0.1,
+        ),
+        grid_import_limit_kw=0.0,
+        grid_export_limit_kw=0.0,
+        islanded=True,
+        load_min_served_fractions=(0.0,),
+        load_max_served_fractions=(1.0,),
+        load_interruptible=(True,),
+    )
+    problem = EMSOptimizationProblem(inputs)
+    candidate = list(problem.bounds[0])
+    battery_index = next(
+        index
+        for index, variable in enumerate(problem.variables)
+        if variable.name == "battery_power[0]"
+    )
+    shed_index = next(
+        index
+        for index, variable in enumerate(problem.variables)
+        if variable.name == "load_shed_priority_0[0]"
+    )
+    candidate[battery_index] = 0.0
+    candidate[shed_index] = 2.6001641658752948
+
+    repaired = problem.repair(candidate)
+
+    assert repaired[shed_index] == problem.variables[shed_index].upper_bound
+    assert evaluate_candidate(problem, repaired).evaluation.feasible
 
 
 def test_optimizer_uses_available_renewables_and_battery_before_grid_import() -> None:

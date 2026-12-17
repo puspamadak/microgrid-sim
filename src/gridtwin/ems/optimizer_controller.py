@@ -684,7 +684,20 @@ class EMSOptimizationProblem:
                 )
             previous_battery_power = final_power
 
-        return tuple(vector)
+        bound_tolerance = 1e-9
+        if any(
+            value < lower - bound_tolerance or value > upper + bound_tolerance
+            for value, lower, upper in zip(
+                vector, lower_bounds, upper_bounds, strict=True
+            )
+        ):
+            raise ValueError("repair produced a decision outside problem bounds")
+        return tuple(
+            min(upper, max(lower, value))
+            for value, lower, upper in zip(
+                vector, lower_bounds, upper_bounds, strict=True
+            )
+        )
 
     def _value(self, decision: tuple[float, ...], timestep: int, name: str) -> float:
         index = self._indices[timestep].get(name)

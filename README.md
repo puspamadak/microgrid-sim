@@ -25,7 +25,7 @@ The `src/gridtwin/` package separates shared contracts and records (`core/`), co
 | Capability | Current implementation | Boundary |
 | --- | --- | --- |
 | Solar, wind, conventional generator, battery and utility dispatch | Rule-based and optimization EMS paths | Conventional generation uses continuous dispatch with linear marginal cost. |
-| Load shedding and prioritization | Weighted per-load shedding, partial service bounds, restoration and demand response | Network relief is checked through quasi-static AC snapshots and coordinated adjustments. |
+| Load shedding and prioritization | Weighted per-load shedding, partial service bounds, restoration and demand response | A saturated positive grid-import limit triggers the global all-load-shed policy; network relief is also checked through quasi-static AC snapshots and coordinated adjustments. |
 | Power quality and power flow | AC bus voltage, angles, active/reactive balance, branch flow, losses and thermal/voltage checks | AC results are steady-state snapshots; they do not establish dynamic stability. |
 | Battery operation | SOC, power/ramp limits, efficiency, self-discharge, throughput and linear degradation proxy | No electrochemical aging, temperature or lifetime model. |
 | Voltage/reactive control | Bounded inverter dispatch, STATCOM control and AC validation | Control dynamics are outside quasi-static simulation. |

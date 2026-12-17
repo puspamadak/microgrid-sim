@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from math import isfinite, isnan
-from typing import Callable, Iterable, Sequence
 
 from gridtwin.components.load import PriorityLoadSpec
 from gridtwin.ems.load_priority import (
@@ -278,25 +278,45 @@ class CoordinatedDispatchPipeline:
         accepted = self._apply_supply_limits(scheduled_request)
         if restoration_requested:
             accepted = self._rebalance_active(accepted)
-        accepted, shortages = self._apply_shedding(accepted, timestep_hours)
-        accepted = self._balance_grid_reactive(accepted)
+        grid_import_cap_reached = (
+            accepted.grid_import_limit_kw > 1e-9
+            and accepted.grid_import_kw
+            >= accepted.grid_import_limit_kw - 1e-9
+        )
+        if grid_import_cap_reached:
+            # A saturated utility import cap trips all loads by global operating policy.
+            adjusted = replace(
+                accepted,
+                loads=tuple(
+                    replace(load, served_fraction=0.0) for load in accepted.loads
+                ),
+                battery_active_kw=min(0.0, accepted.battery_active_kw),
+                conventional_generator_kw=0.0,
+            )
+            adjusted = self._rebalance_active(
+                self._balance_grid_reactive(adjusted)
+            )
+            shortages = ()
+        else:
+            accepted, shortages = self._apply_shedding(accepted, timestep_hours)
+            accepted = self._balance_grid_reactive(accepted)
+            adjusted = accepted
 
         violations = list(shortages)
-        reactive_residual = self.reactive_balance_residual_kvar(accepted)
-        if accepted.check_reactive_balance and reactive_residual < -1e-6:
+        reactive_residual = self.reactive_balance_residual_kvar(adjusted)
+        if adjusted.check_reactive_balance and reactive_residual < -1e-6:
             violations.append(
                 DispatchConstraintViolation(
                     "reactive",
                     "microgrid",
-                    measured=self.reactive_supply_kvar(accepted),
-                    limit=self.reactive_demand_kvar(accepted),
+                    measured=self.reactive_supply_kvar(adjusted),
+                    limit=self.reactive_demand_kvar(adjusted),
                     excess=abs(reactive_residual),
                 )
             )
         if self.network_validator is not None:
-            violations.extend(self.network_validator(accepted))
+            violations.extend(self.network_validator(adjusted))
 
-        adjusted = accepted
         for _ in range(len(adjusted.loads) * 20 + 1):
             if not violations or not adjusted.loads:
                 break

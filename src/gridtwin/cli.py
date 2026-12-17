@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
-from pydantic import ValidationError
 import yaml
+from pydantic import ValidationError
 
 from gridtwin import __version__
 from gridtwin.core.config import SimulationConfig, load_config, parse_duration, parse_timestep
@@ -148,6 +148,42 @@ def _build_parser() -> argparse.ArgumentParser:
         help="do not run the optional dynamic-frequency scenario",
     )
     research.add_argument("--output-dir", help="override the root directory for study outputs")
+
+    randomized = commands.add_parser(
+        "research-randomized",
+        help="randomize and run matched multi-device IEEE-33 research cases",
+    )
+    randomized.add_argument(
+        "--config",
+        default="configs/experiments/randomized-six-scenario.yaml",
+        help="randomized-study YAML configuration",
+    )
+    randomized.add_argument(
+        "--scenario",
+        action="append",
+        help="run only this scenario ID (may be repeated; default: configured scenarios)",
+    )
+    randomized.add_argument(
+        "--controller",
+        action="append",
+        choices=("rule-based", "optimization"),
+        help="controller to run (may be repeated; default: configured controllers)",
+    )
+    randomized.add_argument(
+        "--algorithm",
+        action="append",
+        choices=("all", "pso", "ga", "gwo", "fa", "smo-fa", "nsga2"),
+        help="optimization algorithm(s); repeat to select multiple, or use all",
+    )
+    randomized.add_argument("--seed", type=int, help="override the reproducible random seed")
+    randomized.add_argument("--duration", help="override duration, for example 30m or 1h")
+    randomized.add_argument("--timestep", help="override interval, for example 5m or 15m")
+    randomized.add_argument("--output-dir", help="override the root directory for study outputs")
+    randomized.add_argument(
+        "--skip-frequency",
+        action="store_true",
+        help="do not run the optional dynamic-frequency scenario",
+    )
 
     statcom = commands.add_parser(
         "statcom-comparison",
@@ -430,6 +466,51 @@ def _research_run(args: argparse.Namespace) -> int:
     return 2 if failed_count else 0
 
 
+def _research_randomized(args: argparse.Namespace) -> int:
+    try:
+        from gridtwin.experiments.randomized_study import run_randomized_study
+
+        if args.algorithm and "all" in args.algorithm:
+            if len(args.algorithm) != 1:
+                raise ValueError("--algorithm all cannot be combined with individual algorithms")
+            algorithms = None
+        else:
+            algorithms = tuple(args.algorithm) if args.algorithm else None
+
+        def report_progress(current: int, total: int, case_id: str, status: str) -> None:
+            print(f"[{current}/{total}] {status.title()}: {case_id}", flush=True)
+
+        study_directory = run_randomized_study(
+            args.config,
+            scenarios=tuple(args.scenario) if args.scenario else None,
+            controllers=tuple(args.controller) if args.controller else None,
+            algorithms=algorithms,
+            seed=args.seed,
+            duration_minutes=round(parse_duration(args.duration) * 60)
+            if args.duration is not None
+            else None,
+            timestep_minutes=parse_timestep(args.timestep)
+            if args.timestep is not None
+            else None,
+            output_directory=args.output_dir,
+            include_frequency=not args.skip_frequency,
+            progress_callback=report_progress,
+        )
+    except (OSError, TypeError, ValueError, ValidationError, yaml.YAMLError, RuntimeError) as error:
+        print(f"Randomized research study failed: {error}")
+        return 2
+    attempts = json.loads((study_directory / "run_manifest.json").read_text(encoding="utf-8"))
+    failed_count = sum(item.get("status") == "failed" for item in attempts)
+    skipped_count = sum(item.get("status") == "skipped" for item in attempts)
+    print(
+        f"Raw randomized-study outputs: {study_directory}\n"
+        f"Run manifest: {study_directory / 'run_manifest.json'}\n"
+        f"Cases: {len(attempts)}; skipped: {skipped_count}; failed: {failed_count}\n"
+        f"Seeded inputs: {study_directory / 'study_inputs'}"
+    )
+    return 2 if failed_count else 0
+
+
 def _statcom_comparison(args: argparse.Namespace) -> int:
     scenario = Path(args.scenario)
     if not scenario.is_file() and scenario.name == args.scenario:
@@ -555,6 +636,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _experiment_suite(args)
         if args.command == "research-run":
             return _research_run(args)
+        if args.command == "research-randomized":
+            return _research_randomized(args)
         if args.command == "statcom-comparison":
             return _statcom_comparison(args)
         if args.command == "dynamic-simulate":
