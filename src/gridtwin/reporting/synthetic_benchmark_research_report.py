@@ -340,14 +340,14 @@ def _save_report_figures(
     overview_path = _save_scenario_overview(output, summaries)
     figure_paths["scenario-overview"] = overview_path
 
-    figure, axes = plt.subplots(1, 3, figsize=(15, 5))
+    figure, axes = plt.subplots(2, 3, figsize=(15, 10))
     statcom_metrics = (
         ("Mean case minimum voltage (p.u.)", "minimum_voltage_pu"),
         ("Mean active loss (kWh)", "active_loss_kwh"),
         ("Mean weighted unserved energy (kWh)", "weighted_unserved_energy_kwh"),
     )
     positions = np.arange(len(REPORT_SCENARIOS))
-    for axis, (title, field) in zip(axes, statcom_metrics):
+    for axis, (title, field) in zip(axes[0], statcom_metrics):
         off_values = [_mean(grouped_summary[(scenario, "off")], field)
                       for scenario in REPORT_SCENARIOS]
         on_values = [_mean(grouped_summary[(scenario, "on")], field)
@@ -358,7 +358,38 @@ def _save_report_figures(
         axis.set_xticks(positions, scenario_labels, rotation=45, ha="right")
         axis.grid(axis="y", alpha=0.25)
     axes[0].legend(fontsize=8)
-    figure.suptitle("Paired STATCOM comparison by scenario")
+
+    algorithms = ("rule-based", "pso", "ga", "fa", "gwo", "nsga2", "smo-fa")
+    grouped_by_algorithm: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
+    for row in summaries:
+        grouped_by_algorithm[(row["algorithm"] or "rule-based", row["statcom"])].append(row)
+    algorithm_positions = np.arange(len(algorithms))
+    for axis, (title, field) in zip(axes[1], statcom_metrics):
+        off_values = [
+            _mean(grouped_by_algorithm[(algorithm, "off")], field)
+            for algorithm in algorithms
+        ]
+        on_values = [
+            _mean(grouped_by_algorithm[(algorithm, "on")], field)
+            for algorithm in algorithms
+        ]
+        axis.bar(algorithm_positions - 0.18, off_values, 0.36, label="STATCOM off")
+        axis.bar(algorithm_positions + 0.18, on_values, 0.36, label="STATCOM on")
+        axis.legend(fontsize=8, loc="best")
+        axis.set_title(title)
+        axis.set_xticks(
+            algorithm_positions,
+            [ALGORITHM_NAMES[algorithm] for algorithm in algorithms],
+            rotation=45,
+            ha="right",
+        )
+        axis.grid(axis="y", alpha=0.25)
+        if field == "minimum_voltage_pu":
+            _apply_y_axis_break(axis, off_values + on_values)
+    figure.suptitle(
+        "Paired STATCOM comparison: mean across cases by scenario (top) "
+        "and mean across scenarios by EMS algorithm (bottom)"
+    )
     figure.tight_layout()
     statcom_path = output / "statcom-impact.png"
     figure.savefig(statcom_path, dpi=150, bbox_inches="tight")
@@ -1221,7 +1252,7 @@ def generate_synthetic_benchmark_report(directory: str | Path) -> Path:
         _resolve_image(root, figures[key], caption)
         for key, caption in (
             ("scenario-overview", "Eight-scenario operating overview"),
-            ("statcom-impact", "Paired STATCOM comparison by scenario"),
+            ("statcom-impact", "Paired STATCOM comparison by scenario and EMS algorithm"),
             ("algorithm-summary", "EMS summary (cost is a synthetic proxy)"),
         )
         if key in figures
