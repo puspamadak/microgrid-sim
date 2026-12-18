@@ -70,13 +70,13 @@ LOAD_BOX_POSITIONS = {
 }
 
 SOURCE_BOX_POSITIONS = {
-    "grid": (0.8, 0.95),
-    "pv-1": (6.35, 1.85),
-    "pv-2": (15.15, 1.85),
-    "wind-1": (8.35, -5.0),
-    "wind-2": (16.75, -2.0),
-    "battery-1": (6.25, -6.45),
-    "battery-2": (14.15, -1.75),
+    "grid": (0.2, -1.05),
+    "pv-1": (6.35, 1.95),
+    "pv-2": (15.15, 1.95),
+    "wind-1": (8.35, -5.05),
+    "wind-2": (17.70, -2.0),
+    "battery-1": (6.10, -6.55),
+    "battery-2": (13.50, -1.65),
     "statcom": (23.45, -1.95),
 }
 
@@ -87,9 +87,6 @@ TIE_CURVATURE = {
     frozenset((18, 33)): 0.16,
     frozenset((25, 29)): -0.35,
 }
-
-# Multiply every text size by this factor (2.0 doubles all diagram fonts).
-FONT_SCALE = 2.0
 
 STYLES = {
     "load": {"facecolor": "#fdecea", "edgecolor": "#a93226"},
@@ -138,7 +135,7 @@ def _add_box(
     box_position: tuple[float, float],
     style: dict[str, str],
     *,
-    fontsize: float = 7.0 * FONT_SCALE,
+    fontsize: float = 14.0,
 ) -> None:
     axis.annotate(
         text,
@@ -178,7 +175,7 @@ def generate_network_diagram(
         raise ValueError("branch_ratings.csv contains no branches")
     radial_branches, tie_branches = _classify_branches(branch_rows)
 
-    figure, axis = plt.subplots(figsize=(42, 23))
+    figure, axis = plt.subplots(figsize=(32, 18))
 
     # Normally-open tie branches.
     for branch in tie_branches:
@@ -227,7 +224,7 @@ def generate_network_diagram(
             x_pos,
             y_pos + offset_y,
             str(bus),
-            fontsize=7.6 * FONT_SCALE,
+            fontsize=15.0,
             fontweight="bold",
             ha="center",
             va="center",
@@ -387,7 +384,7 @@ def generate_network_diagram(
         loc="lower center",
         bbox_to_anchor=(0.5, 0.005),
         ncol=5,
-        fontsize=8.5 * FONT_SCALE,
+        fontsize=17.0,
         frameon=True,
         facecolor="white",
         edgecolor="#cfd8dc",
@@ -395,13 +392,13 @@ def generate_network_diagram(
 
     axis.set_title(
         "IEEE 33-bus synthetic benchmark network — constant load and source data",
-        fontsize=16 * FONT_SCALE,
+        fontsize=32.0,
         fontweight="bold",
         pad=14,
     )
     axis.text(
         0.5,
-        -0.072,
+        -0.060,
         "Only constant device ratings are shown. Scenario-dependent quantities are omitted:\n"
         "load/reactive multipliers, initial battery SOC, renewable and grid availability,\n"
         "outage timing, grid import caps, and STATCOM on/off state.\n"
@@ -410,11 +407,11 @@ def generate_network_diagram(
         transform=axis.transAxes,
         ha="center",
         va="top",
-        fontsize=8.5 * FONT_SCALE,
+        fontsize=17.0,
         color="#37474f",
     )
     axis.set_xlim(-3.0, 27.0)
-    axis.set_ylim(-9.2, 4.0)
+    axis.set_ylim(-9.5, 4.2)
     axis.set_aspect("equal", adjustable="box")
     axis.axis("off")
 
