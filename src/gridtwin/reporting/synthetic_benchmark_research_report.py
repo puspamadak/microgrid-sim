@@ -173,28 +173,32 @@ def _mapping_total(value: Any) -> float:
     return 0.0
 
 
-def _save_report_figures(
-    root: Path,
-    summaries: list[dict[str, str]],
-    timeseries: list[dict[str, str]],
-    sources: list[dict[str, str]],
-    buses: list[dict[str, str]],
-    loads: list[dict[str, str]],
-    branch_comparisons: list[dict[str, str]],
-    manifest: list[dict[str, Any]],
-    configuration: dict[str, Any],
-) -> dict[str, Path]:
+def _apply_y_axis_break(axis: Any, values: list[float]) -> None:
+    finite_values = [value for value in values if math.isfinite(value)]
+    if not finite_values or min(finite_values) <= 0:
+        return
+    minimum = min(finite_values)
+    maximum = max(finite_values)
+    padding = max((maximum - minimum) * 0.2, maximum * 0.003, 1e-6)
+    axis.set_ylim(max(0.0, minimum - padding), maximum + padding)
+    mark = 0.012
+    for x_position in (0.0, 1.0):
+        axis.plot(
+            (x_position - mark, x_position + mark),
+            (-mark, mark),
+            transform=axis.transAxes,
+            color="black",
+            linewidth=1.1,
+            clip_on=False,
+        )
+
+
+def _save_scenario_overview(
+    output: Path, summaries: list[dict[str, str]]
+) -> Path:
     import matplotlib.pyplot as plt
-    import numpy as np
 
-    output = root / "plots" / "report"
-    output.mkdir(parents=True, exist_ok=True)
-    figure_paths: dict[str, Path] = {}
     scenario_labels = [SCENARIO_DETAILS[name][0] for name in REPORT_SCENARIOS]
-    grouped_summary: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
-    for row in summaries:
-        grouped_summary[(row["scenario"], row["statcom"])].append(row)
-
     figure, axes = plt.subplots(2, 2, figsize=(13, 8))
     overview_metrics = (
         ("Mean unserved energy (kWh)", "total_unserved_energy_kwh", "mean"),
@@ -221,37 +225,27 @@ def _save_report_figures(
         axis.set_title(title)
         axis.set_xticks(range(len(values)), scenario_labels, rotation=35, ha="right")
         axis.grid(axis="y", alpha=0.25)
+        if field in {"minimum_voltage_pu", "renewable_utilization"}:
+            _apply_y_axis_break(axis, values)
     figure.suptitle("Eight-scenario operating overview")
-    figure.tight_layout()
-    overview_path = output / "scenario-overview.png"
-    figure.savefig(overview_path, dpi=150, bbox_inches="tight")
-    plt.close(figure)
-    figure_paths["scenario-overview"] = overview_path
-
-    figure, axes = plt.subplots(1, 3, figsize=(15, 5))
-    statcom_metrics = (
-        ("Mean case minimum voltage (p.u.)", "minimum_voltage_pu"),
-        ("Mean active loss (kWh)", "active_loss_kwh"),
-        ("Mean weighted unserved energy (kWh)", "weighted_unserved_energy_kwh"),
+    figure.text(
+        0.5,
+        0.01,
+        "Voltage and renewable-utilization axes are truncated; slashes mark omitted ranges.",
+        ha="center",
+        fontsize=8,
     )
-    positions = np.arange(len(REPORT_SCENARIOS))
-    for axis, (title, field) in zip(axes, statcom_metrics):
-        off_values = [_mean(grouped_summary[(scenario, "off")], field)
-                      for scenario in REPORT_SCENARIOS]
-        on_values = [_mean(grouped_summary[(scenario, "on")], field)
-                     for scenario in REPORT_SCENARIOS]
-        axis.bar(positions - 0.18, off_values, 0.36, label="STATCOM off")
-        axis.bar(positions + 0.18, on_values, 0.36, label="STATCOM on")
-        axis.set_title(title)
-        axis.set_xticks(positions, scenario_labels, rotation=45, ha="right")
-        axis.grid(axis="y", alpha=0.25)
-    axes[0].legend(fontsize=8)
-    figure.suptitle("Paired STATCOM comparison by scenario")
-    figure.tight_layout()
-    statcom_path = output / "statcom-impact.png"
-    figure.savefig(statcom_path, dpi=150, bbox_inches="tight")
+    figure.tight_layout(rect=(0, 0.04, 1, 0.95))
+    path = output / "scenario-overview.png"
+    figure.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(figure)
-    figure_paths["statcom-impact"] = statcom_path
+    return path
+
+
+def _save_algorithm_summary(
+    output: Path, summaries: list[dict[str, str]]
+) -> Path:
+    import matplotlib.pyplot as plt
 
     algorithms = ("rule-based", "pso", "ga", "fa", "gwo", "nsga2", "smo-fa")
     algorithm_rows = {
@@ -281,11 +275,97 @@ def _save_report_figures(
             ha="right",
         )
         axis.grid(axis="y", alpha=0.25)
+        _apply_y_axis_break(axis, values)
     figure.suptitle("EMS summary across eight scenarios (descriptive averages)")
-    figure.tight_layout()
-    algorithm_path = output / "algorithm-summary.png"
-    figure.savefig(algorithm_path, dpi=150, bbox_inches="tight")
+    figure.text(
+        0.5,
+        0.01,
+        "Y axes are truncated to show differences; slashes mark omitted ranges.",
+        ha="center",
+        fontsize=8,
+    )
+    figure.tight_layout(rect=(0, 0.04, 1, 0.95))
+    path = output / "algorithm-summary.png"
+    figure.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(figure)
+    return path
+
+
+def regenerate_synthetic_benchmark_summary_plots(
+    directory: str | Path,
+) -> dict[str, Path]:
+    """Regenerate only the scenario-overview and algorithm-summary PNGs."""
+    root = Path(directory).resolve()
+    summaries = [
+        row
+        for row in _read_csv(root / "summary.csv")
+        if row["scenario"] in REPORT_SCENARIOS
+    ]
+    available = {row["scenario"] for row in summaries}
+    missing = set(REPORT_SCENARIOS) - available
+    if missing:
+        raise ValueError(
+            "Benchmark is missing report scenarios: " + ", ".join(sorted(missing))
+        )
+    output = root / "plots" / "report"
+    output.mkdir(parents=True, exist_ok=True)
+    return {
+        "scenario-overview": _save_scenario_overview(output, summaries),
+        "algorithm-summary": _save_algorithm_summary(output, summaries),
+    }
+
+
+def _save_report_figures(
+    root: Path,
+    summaries: list[dict[str, str]],
+    timeseries: list[dict[str, str]],
+    sources: list[dict[str, str]],
+    buses: list[dict[str, str]],
+    loads: list[dict[str, str]],
+    branch_comparisons: list[dict[str, str]],
+    manifest: list[dict[str, Any]],
+    configuration: dict[str, Any],
+) -> dict[str, Path]:
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    output = root / "plots" / "report"
+    output.mkdir(parents=True, exist_ok=True)
+    figure_paths: dict[str, Path] = {}
+    scenario_labels = [SCENARIO_DETAILS[name][0] for name in REPORT_SCENARIOS]
+    grouped_summary: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
+    for row in summaries:
+        grouped_summary[(row["scenario"], row["statcom"])].append(row)
+
+    overview_path = _save_scenario_overview(output, summaries)
+    figure_paths["scenario-overview"] = overview_path
+
+    figure, axes = plt.subplots(1, 3, figsize=(15, 5))
+    statcom_metrics = (
+        ("Mean case minimum voltage (p.u.)", "minimum_voltage_pu"),
+        ("Mean active loss (kWh)", "active_loss_kwh"),
+        ("Mean weighted unserved energy (kWh)", "weighted_unserved_energy_kwh"),
+    )
+    positions = np.arange(len(REPORT_SCENARIOS))
+    for axis, (title, field) in zip(axes, statcom_metrics):
+        off_values = [_mean(grouped_summary[(scenario, "off")], field)
+                      for scenario in REPORT_SCENARIOS]
+        on_values = [_mean(grouped_summary[(scenario, "on")], field)
+                     for scenario in REPORT_SCENARIOS]
+        axis.bar(positions - 0.18, off_values, 0.36, label="STATCOM off")
+        axis.bar(positions + 0.18, on_values, 0.36, label="STATCOM on")
+        axis.set_title(title)
+        axis.set_xticks(positions, scenario_labels, rotation=45, ha="right")
+        axis.grid(axis="y", alpha=0.25)
+    axes[0].legend(fontsize=8)
+    figure.suptitle("Paired STATCOM comparison by scenario")
+    figure.tight_layout()
+    statcom_path = output / "statcom-impact.png"
+    figure.savefig(statcom_path, dpi=150, bbox_inches="tight")
+    plt.close(figure)
+    figure_paths["statcom-impact"] = statcom_path
+
+    algorithm_path = _save_algorithm_summary(output, summaries)
     figure_paths["algorithm-summary"] = algorithm_path
 
     cases_by_key = {
