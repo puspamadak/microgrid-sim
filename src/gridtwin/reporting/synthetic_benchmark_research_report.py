@@ -7,6 +7,7 @@ import csv
 import html
 import json
 import math
+import shutil
 from collections import defaultdict
 from pathlib import Path
 from statistics import mean
@@ -136,13 +137,46 @@ def _table(headers: tuple[str, ...], rows: list[dict[str, Any]]) -> str:
     )
 
 
-def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
-    if not rows:
+def _write_csv(
+    path: Path,
+    rows: list[dict[str, Any]],
+    fieldnames: tuple[str, ...] | None = None,
+) -> None:
+    if not rows and fieldnames is None:
         return
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=tuple(rows[0]))
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=fieldnames or tuple(rows[0]),
+            extrasaction="ignore",
+        )
         writer.writeheader()
         writer.writerows(rows)
+
+
+def _write_mapping_csv(path: Path, values: dict[str, Any]) -> None:
+    _write_csv(
+        path,
+        [
+            {"key": key, "value": json.dumps(value, sort_keys=True)}
+            for key, value in sorted(values.items())
+        ],
+        ("key", "value"),
+    )
+
+
+def _read_mapping_csv(path: Path) -> dict[str, Any]:
+    return {
+        row["key"]: json.loads(row["value"])
+        for row in _read_csv(path)
+    }
+
+
+def _read_csv_with_fieldnames(path: Path) -> tuple[tuple[str, ...], list[dict[str, str]]]:
+    with path.open("r", encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        return tuple(reader.fieldnames or ()), list(reader)
 
 
 def _run_directory(root: Path, case: dict[str, Any]) -> Path:
@@ -323,7 +357,7 @@ def _save_report_figures(
     buses: list[dict[str, str]],
     loads: list[dict[str, str]],
     branch_comparisons: list[dict[str, str]],
-    manifest: list[dict[str, Any]],
+    line_loadings: list[dict[str, str]],
     configuration: dict[str, Any],
 ) -> dict[str, Path]:
     import matplotlib.pyplot as plt
@@ -357,7 +391,7 @@ def _save_report_figures(
         axis.set_title(title)
         axis.set_xticks(positions, scenario_labels, rotation=45, ha="right")
         axis.grid(axis="y", alpha=0.25)
-    axes[0].legend(fontsize=8)
+    axes[0, 0].legend(fontsize=8)
 
     algorithms = ("rule-based", "pso", "ga", "fa", "gwo", "nsga2", "smo-fa")
     grouped_by_algorithm: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
@@ -375,7 +409,6 @@ def _save_report_figures(
         ]
         axis.bar(algorithm_positions - 0.18, off_values, 0.36, label="STATCOM off")
         axis.bar(algorithm_positions + 0.18, on_values, 0.36, label="STATCOM on")
-        axis.legend(fontsize=8, loc="best")
         axis.set_title(title)
         axis.set_xticks(
             algorithm_positions,
@@ -384,8 +417,6 @@ def _save_report_figures(
             ha="right",
         )
         axis.grid(axis="y", alpha=0.25)
-        if field == "minimum_voltage_pu":
-            _apply_y_axis_break(axis, off_values + on_values)
     figure.suptitle(
         "Paired STATCOM comparison: mean across cases by scenario (top) "
         "and mean across scenarios by EMS algorithm (bottom)"
@@ -399,16 +430,6 @@ def _save_report_figures(
     algorithm_path = _save_algorithm_summary(output, summaries)
     figure_paths["algorithm-summary"] = algorithm_path
 
-    cases_by_key = {
-        (
-            case.get("scenario", ""),
-            case.get("controller", ""),
-            case.get("statcom_mode", ""),
-        ): case
-        for case in manifest
-        if case.get("scenario") in REPORT_SCENARIOS
-        and case.get("controller") == "rule-based"
-    }
     voltage_limits = configuration.get("voltage_limits_pu", (0.95, 1.05))
     voltage_min_limit, voltage_max_limit = (
         _number(voltage_limits[0], 0.95),
@@ -524,9 +545,12 @@ def _save_report_figures(
                 title="Voltage envelope", xlabel="Time (h)", ylabel="Voltage (p.u.)"
             )
         elif scenario == "line-overload":
-            case = cases_by_key.get((scenario, "rule-based", "off"))
-            line_path = _run_directory(root, case) / "line_loadings.csv" if case else None
-            line_rows = _read_csv(line_path) if line_path and line_path.is_file() else []
+            line_rows = [
+                row for row in line_loadings
+                if row.get("scenario") == scenario
+                and row.get("controller") == "rule-based"
+                and row.get("statcom") == "off"
+            ]
             line_by_step: dict[int, list[float]] = defaultdict(list)
             for row in line_rows:
                 if row.get("loading_percent") not in (None, ""):
@@ -993,13 +1017,44 @@ def _scenario_observation(
     return "No scenario-specific saved records were available for this observation."
 
 
-def generate_synthetic_benchmark_report(directory: str | Path) -> Path:
-    """Write an HTML research report limited to the agreed eight scenarios."""
+def export_synthetic_benchmark_report_csvs(
+    directory: str | Path,
+) -> Path:
+    """Export filtered inputs and all derived report tables before rendering."""
 
     root = Path(directory).resolve()
+    report_data = root / "report-data"
+    report_data.mkdir(parents=True, exist_ok=True)
     metadata = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
     configuration = json.loads((root / "configuration.json").read_text(encoding="utf-8"))
-    all_summaries = _read_csv(root / "summary.csv")
+
+    input_files = {
+        "summary.csv": ("scenario",),
+        "timeseries.csv": ("scenario",),
+        "source_availability.csv": ("scenario",),
+        "bus_voltages.csv": ("scenario",),
+        "load_results.csv": ("scenario",),
+        "branch_loading_comparison.csv": ("scenario",),
+        "power_flow.csv": ("scenario",),
+    }
+    inputs: dict[str, list[dict[str, str]]] = {}
+    headers: dict[str, tuple[str, ...]] = {}
+    for filename, empty_headers in input_files.items():
+        path = root / filename
+        if not path.is_file():
+            if filename in ("summary.csv", "timeseries.csv"):
+                raise FileNotFoundError(f"Required benchmark data is missing: {path}")
+            headers[filename] = empty_headers
+            inputs[filename] = []
+            continue
+        fieldnames, rows = _read_csv_with_fieldnames(path)
+        headers[filename] = fieldnames
+        inputs[filename] = [
+            row for row in rows
+            if row.get("scenario") in REPORT_SCENARIOS
+        ]
+
+    all_summaries = inputs["summary.csv"]
     available = {row["scenario"] for row in all_summaries}
     missing = set(REPORT_SCENARIOS) - available
     if missing:
@@ -1007,38 +1062,9 @@ def generate_synthetic_benchmark_report(directory: str | Path) -> Path:
             "Benchmark is missing report scenarios: " + ", ".join(sorted(missing))
         )
 
-    summaries = [row for row in all_summaries if row["scenario"] in REPORT_SCENARIOS]
-    timeseries = [
-        row for row in _read_csv(root / "timeseries.csv")
-        if row["scenario"] in REPORT_SCENARIOS
-    ]
-    source_path = root / "source_availability.csv"
-    sources = (
-        [row for row in _read_csv(source_path) if row["scenario"] in REPORT_SCENARIOS]
-        if source_path.is_file()
-        else []
-    )
-    bus_path = root / "bus_voltages.csv"
-    buses = (
-        [row for row in _read_csv(bus_path) if row["scenario"] in REPORT_SCENARIOS]
-        if bus_path.is_file()
-        else []
-    )
-    loads_path = root / "load_results.csv"
-    loads = (
-        [row for row in _read_csv(loads_path) if row["scenario"] in REPORT_SCENARIOS]
-        if loads_path.is_file()
-        else []
-    )
-    branch_path = root / "branch_loading_comparison.csv"
-    branch_comparisons = (
-        [
-            row for row in _read_csv(branch_path)
-            if row["scenario"] in REPORT_SCENARIOS
-        ]
-        if branch_path.is_file()
-        else []
-    )
+    for filename, rows in inputs.items():
+        _write_csv(report_data / filename, rows, headers[filename])
+
     manifest_path = root / "run_manifest.json"
     manifest = (
         json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1046,8 +1072,255 @@ def generate_synthetic_benchmark_report(directory: str | Path) -> Path:
         else []
     )
     selected_manifest = [
-        case for case in manifest if case.get("scenario") in REPORT_SCENARIOS
+        {
+            "scenario": case.get("scenario", ""),
+            "controller": case.get("controller", ""),
+            "algorithm": case.get("algorithm", ""),
+            "statcom_mode": case.get("statcom_mode", ""),
+            "random_seed": case.get("random_seed", ""),
+            "run_directory": case.get("run_directory", ""),
+            "network_map_path": "",
+        }
+        for case in manifest
+        if case.get("scenario") in REPORT_SCENARIOS
     ]
+    line_loading_rows: list[dict[str, Any]] = []
+    line_loading_fields = ["scenario", "controller", "algorithm", "statcom"]
+    network_map_directory = report_data / "network_maps"
+    for case in selected_manifest:
+        run_directory = _run_directory(root, case)
+        line_path = run_directory / "line_loadings.csv"
+        if line_path.is_file():
+            fields, rows = _read_csv_with_fieldnames(line_path)
+            for field in fields:
+                if field not in line_loading_fields:
+                    line_loading_fields.append(field)
+            line_loading_rows.extend(
+                {
+                    "scenario": case["scenario"],
+                    "controller": case["controller"],
+                    "algorithm": case["algorithm"],
+                    "statcom": case["statcom_mode"],
+                    **row,
+                }
+                for row in rows
+            )
+        map_path = run_directory / "plots" / "network_branch_loading_map.png"
+        if map_path.is_file():
+            network_map_directory.mkdir(parents=True, exist_ok=True)
+            map_name = (
+                f"{case['scenario']}-{case['controller']}-"
+                f"{case['statcom_mode']}.png"
+            )
+            target_map = network_map_directory / map_name
+            shutil.copy2(map_path, target_map)
+            case["network_map_path"] = target_map.relative_to(report_data).as_posix()
+    _write_csv(
+        report_data / "run_manifest.csv",
+        selected_manifest,
+        (
+            "scenario", "controller", "algorithm", "statcom_mode",
+            "random_seed", "run_directory", "network_map_path",
+        ),
+    )
+    _write_csv(
+        report_data / "line_loadings.csv",
+        line_loading_rows,
+        tuple(line_loading_fields),
+    )
+    _write_mapping_csv(report_data / "metadata.csv", metadata)
+    _write_mapping_csv(report_data / "configuration.csv", configuration)
+
+    summaries = inputs["summary.csv"]
+    timeseries = inputs["timeseries.csv"]
+    buses = inputs["bus_voltages.csv"]
+    branch_comparisons = inputs["branch_loading_comparison.csv"]
+    algorithm_rows, statcom_rows, scenario_rows = _comparison_rows(
+        summaries, timeseries, buses, branch_comparisons
+    )
+    comparison_tables = {
+        "algorithm_comparison.csv": algorithm_rows,
+        "statcom_comparison.csv": statcom_rows,
+        "scenario_comparison.csv": scenario_rows,
+    }
+    for filename, rows in comparison_tables.items():
+        _write_csv(report_data / filename, rows)
+        _write_csv(root / filename, rows)
+
+    scenario_ems_rows: list[dict[str, Any]] = []
+    scenario_delta_rows: list[dict[str, Any]] = []
+    observations = []
+    for scenario in REPORT_SCENARIOS:
+        scenario_rows_for_table = [
+            row for row in summaries if row["scenario"] == scenario
+        ]
+        strategy_rows, delta_rows = _scenario_metric_rows(
+            scenario, summaries, branch_comparisons
+        )
+        scenario_ems_rows.extend(
+            {"scenario": scenario, **row} for row in strategy_rows
+        )
+        scenario_delta_rows.extend(
+            {"scenario": scenario, **row} for row in delta_rows
+        )
+        observations.append({
+            "scenario": scenario,
+            "observation": _scenario_observation(
+                scenario,
+                scenario_rows_for_table,
+                timeseries,
+                buses,
+                inputs["load_results.csv"],
+                branch_comparisons,
+                metadata,
+            ),
+        })
+    _write_csv(report_data / "scenario_ems_results.csv", scenario_ems_rows)
+    _write_csv(report_data / "scenario_statcom_deltas.csv", scenario_delta_rows)
+    _write_csv(
+        report_data / "scenario_observations.csv",
+        observations,
+        ("scenario", "observation"),
+    )
+
+    power_flow_rows = inputs["power_flow.csv"]
+    converged = sum(
+        str(row.get("converged", "")).lower() == "true"
+        for row in power_flow_rows
+    )
+    voltage_limits = configuration.get("voltage_limits_pu", (0.95, 1.05))
+    seeds = sorted({
+        str(row.get("random_seed"))
+        for row in selected_manifest
+        if row.get("random_seed") not in (None, "")
+    })
+    overview = {
+        "selected_case_count": len(summaries),
+        "controller_count": len({
+            (row["controller"], row["algorithm"] or "") for row in summaries
+        }),
+        "statcom_count": len({row["statcom"] for row in summaries}),
+        "timestep_minutes": metadata.get("timestep_minutes", 1),
+        "duration_minutes": metadata.get("duration_minutes", 60),
+        "seeds": seeds,
+        "voltage_limits_pu": voltage_limits,
+        "power_flow_rows": len(power_flow_rows),
+        "converged_power_flow_rows": converged,
+        "optimizer_executed": bool(metadata.get("optimizer_executed")),
+        "reactive_capability_validated": bool(
+            metadata.get("reactive_device_capabilities_validated")
+        ),
+    }
+    _write_mapping_csv(report_data / "report_overview.csv", overview)
+    methodology_rows = [
+        {"Item": "Report scenario scope", "Value": ", ".join(REPORT_SCENARIOS)},
+        {"Item": "EMS strategies", "Value": "Rule-based, PSO, GA, FA, GWO, NSGA-II, SMO-FA"},
+        {"Item": "STATCOM modes", "Value": "Off and on, paired within each scenario/EMS"},
+        {"Item": "Cases in scope", "Value": str(overview["selected_case_count"])},
+        {
+            "Item": "Sampling",
+            "Value": (
+                f"{overview['timestep_minutes']}-minute interval; "
+                f"{overview['duration_minutes']}-minute duration"
+            ),
+        },
+        {"Item": "Random seed(s)", "Value": ", ".join(seeds) if seeds else "Not recorded"},
+        {
+            "Item": "Voltage limits (p.u.)",
+            "Value": f"{_number(voltage_limits[0]):.3f}–{_number(voltage_limits[1]):.3f}",
+        },
+        {
+            "Item": "Saved AC power-flow rows",
+            "Value": f"{converged} converged of {len(power_flow_rows)}",
+        },
+    ]
+    optimization_rows = [
+        {
+            "Evidence": "Optimizer execution",
+            "Status": "Executed" if overview["optimizer_executed"] else "Not executed",
+            "Interpretation": (
+                "Measured candidate evaluations are available."
+                if overview["optimizer_executed"]
+                else "Optimizer-labelled costs/traces are synthetic; no measured "
+                     "runtime, evaluation count, convergence, or Pareto result exists."
+            ),
+        },
+        {
+            "Evidence": "STATCOM reactive capability",
+            "Status": "Validated" if overview["reactive_capability_validated"] else "Not validated",
+            "Interpretation": (
+                "Use the configured device capability with its stated limits."
+                if overview["reactive_capability_validated"]
+                else "Reactive capability is not validated; utility reactive exchange "
+                     "is unconstrained in the reactive-shortage case."
+            ),
+        },
+        {
+            "Evidence": "Branch thermal ratings",
+            "Status": "Configured assumptions",
+            "Interpretation": "Reported branch-loading percentages depend on dataset ratings.",
+        },
+        {
+            "Evidence": "Dynamic stability",
+            "Status": "Not modeled",
+            "Interpretation": "Steady-state AC power flow does not establish frequency stability.",
+        },
+        {
+            "Evidence": "Statistical uncertainty",
+            "Status": "Not estimated",
+            "Interpretation": "One seed is available; repeated-seed confidence intervals/significance are absent.",
+        },
+    ]
+    _write_csv(report_data / "methodology.csv", methodology_rows)
+    _write_csv(report_data / "optimization_evidence.csv", optimization_rows)
+    (root / "comparisons.json").write_text(
+        json.dumps(
+            {
+                "algorithm_comparison": algorithm_rows,
+                "statcom_comparison": statcom_rows,
+                "scenario_comparison": scenario_rows,
+                "branch_loading_comparison": branch_comparisons,
+            },
+            indent=2,
+            sort_keys=True,
+        ) + "\n",
+        encoding="utf-8",
+    )
+    return report_data
+
+
+def generate_synthetic_benchmark_report_from_csvs(
+    report_data_directory: str | Path,
+) -> Path:
+    """Render the report using only the CSV bundle produced by the export phase."""
+
+    report_data = Path(report_data_directory).resolve()
+    root = report_data.parent
+    root.mkdir(parents=True, exist_ok=True)
+    required_csvs = (
+        "summary.csv", "timeseries.csv", "metadata.csv", "configuration.csv",
+        "run_manifest.csv", "algorithm_comparison.csv", "statcom_comparison.csv",
+        "scenario_comparison.csv", "scenario_ems_results.csv",
+        "scenario_statcom_deltas.csv", "scenario_observations.csv",
+        "methodology.csv", "optimization_evidence.csv", "report_overview.csv",
+        "source_availability.csv", "bus_voltages.csv", "load_results.csv",
+        "branch_loading_comparison.csv", "power_flow.csv", "line_loadings.csv",
+    )
+    missing_csvs = [name for name in required_csvs if not (report_data / name).is_file()]
+    if missing_csvs:
+        raise FileNotFoundError(
+            "Report CSV bundle is incomplete: " + ", ".join(missing_csvs)
+        )
+    configuration = _read_mapping_csv(report_data / "configuration.csv")
+    overview = _read_mapping_csv(report_data / "report_overview.csv")
+    summaries = _read_csv(report_data / "summary.csv")
+    timeseries = _read_csv(report_data / "timeseries.csv")
+    sources = _read_csv(report_data / "source_availability.csv")
+    buses = _read_csv(report_data / "bus_voltages.csv")
+    loads = _read_csv(report_data / "load_results.csv")
+    branch_comparisons = _read_csv(report_data / "branch_loading_comparison.csv")
+    line_loadings = _read_csv(report_data / "line_loadings.csv")
+    selected_manifest = _read_csv(report_data / "run_manifest.csv")
     figures = _save_report_figures(
         root,
         summaries,
@@ -1056,26 +1329,25 @@ def generate_synthetic_benchmark_report(directory: str | Path) -> Path:
         buses,
         loads,
         branch_comparisons,
-        selected_manifest,
+        line_loadings,
         configuration,
     )
 
-    algorithm_rows, statcom_rows, scenario_rows = _comparison_rows(
-        summaries, timeseries, buses, branch_comparisons
-    )
-    _write_csv(root / "algorithm_comparison.csv", algorithm_rows)
-    _write_csv(root / "statcom_comparison.csv", statcom_rows)
-    _write_csv(root / "scenario_comparison.csv", scenario_rows)
-    comparisons = {
-        "algorithm_comparison": algorithm_rows,
-        "statcom_comparison": statcom_rows,
-        "scenario_comparison": scenario_rows,
-        "branch_loading_comparison": branch_comparisons,
+    algorithm_rows = _read_csv(report_data / "algorithm_comparison.csv")
+    statcom_rows = _read_csv(report_data / "statcom_comparison.csv")
+    scenario_rows = _read_csv(report_data / "scenario_comparison.csv")
+    methodology_rows = _read_csv(report_data / "methodology.csv")
+    optimization_rows = _read_csv(report_data / "optimization_evidence.csv")
+    observations = {
+        row["scenario"]: row["observation"]
+        for row in _read_csv(report_data / "scenario_observations.csv")
     }
-    (root / "comparisons.json").write_text(
-        json.dumps(comparisons, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    ems_rows_by_scenario: dict[str, list[dict[str, str]]] = defaultdict(list)
+    delta_rows_by_scenario: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for row in _read_csv(report_data / "scenario_ems_results.csv"):
+        ems_rows_by_scenario[row["scenario"]].append(row)
+    for row in _read_csv(report_data / "scenario_statcom_deltas.csv"):
+        delta_rows_by_scenario[row["scenario"]].append(row)
 
     case_lookup = {
         (
@@ -1099,26 +1371,22 @@ def generate_synthetic_benchmark_report(directory: str | Path) -> Path:
     )
     for scenario in REPORT_SCENARIOS:
         title, description = SCENARIO_DETAILS[scenario]
-        scenario_rows_for_table = [
-            row for row in summaries if row["scenario"] == scenario
-        ]
         figure = figures.get(f"scenario-{scenario}")
         figure_html = (
             _resolve_image(root, figure, f"{title}: dispatch and constraints")
             if figure
             else "<p>No scenario-specific plot was generated.</p>"
         )
-        strategy_rows, delta_rows = _scenario_metric_rows(
-            scenario, summaries, branch_comparisons
-        )
+        strategy_rows = ems_rows_by_scenario.get(scenario, [])
+        delta_rows = delta_rows_by_scenario.get(scenario, [])
         maps = []
         for mode in ("off", "on"):
             case = case_lookup.get((scenario, "rule-based", mode))
             if not case:
                 continue
-            run_directory = _run_directory(root, case)
-            image_path = run_directory / "plots" / "network_branch_loading_map.png"
-            if image_path.is_file():
+            map_path = case.get("network_map_path", "")
+            image_path = report_data / map_path if map_path else None
+            if image_path is not None and image_path.is_file():
                 maps.append(
                     _resolve_image(
                         root,
@@ -1129,14 +1397,9 @@ def generate_synthetic_benchmark_report(directory: str | Path) -> Path:
         maps_html = "".join(maps) or (
             "<p>Per-run network snapshots are not available for this scenario.</p>"
         )
-        observation = _scenario_observation(
+        observation = observations.get(
             scenario,
-            scenario_rows_for_table,
-            timeseries,
-            buses,
-            loads,
-            branch_comparisons,
-            metadata,
+            "No scenario-specific saved records were available for this observation.",
         )
         scenario_sections.append(
             f"<section id='{html.escape(scenario, quote=True)}'>"
@@ -1156,33 +1419,12 @@ def generate_synthetic_benchmark_report(directory: str | Path) -> Path:
             f"<div class='figures'>{maps_html}</div></details></section>"
         )
 
-    selected_case_count = len(summaries)
-    controller_count = len({
-        (row["controller"], row["algorithm"] or "") for row in summaries
-    })
-    statcom_count = len({row["statcom"] for row in summaries})
-    seeds = sorted(
-        {str(row.get("random_seed")) for row in selected_manifest if row.get("random_seed")}
-    )
-    timestep = metadata.get("timestep_minutes", 1)
-    duration = metadata.get("duration_minutes", 60)
-    voltage_limits = configuration.get("voltage_limits_pu", (0.95, 1.05))
-    power_flow_rows_path = root / "power_flow.csv"
-    power_flow_rows = (
-        [
-            row for row in _read_csv(power_flow_rows_path)
-            if row.get("scenario") in REPORT_SCENARIOS
-        ]
-        if power_flow_rows_path.is_file()
-        else []
-    )
-    converged = sum(
-        str(row.get("converged", "")).lower() == "true" for row in power_flow_rows
-    )
-    optimizer_executed = bool(metadata.get("optimizer_executed"))
-    reactive_capability_validated = bool(
-        metadata.get("reactive_device_capabilities_validated")
-    )
+    selected_case_count = overview["selected_case_count"]
+    controller_count = overview["controller_count"]
+    statcom_count = overview["statcom_count"]
+    timestep = overview["timestep_minutes"]
+    duration = overview["duration_minutes"]
+    optimizer_executed = overview["optimizer_executed"]
 
     overview_headers = (
         "EMS", "Cases", "Mean weighted unserved (kWh)", "Mean unserved (kWh)",
@@ -1200,54 +1442,6 @@ def generate_synthetic_benchmark_report(directory: str | Path) -> Path:
         "Peak branch loading (%)", "Mean switching events",
         "Voltage violation intervals", "Overload intervals",
     )
-    methodology_rows = [
-        {"Item": "Report scenario scope", "Value": ", ".join(REPORT_SCENARIOS)},
-        {"Item": "EMS strategies", "Value": "Rule-based, PSO, GA, FA, GWO, NSGA-II, SMO-FA"},
-        {"Item": "STATCOM modes", "Value": "Off and on, paired within each scenario/EMS"},
-        {"Item": "Cases in scope", "Value": str(selected_case_count)},
-        {"Item": "Sampling", "Value": f"{timestep}-minute interval; {duration}-minute duration"},
-        {"Item": "Random seed(s)", "Value": ", ".join(seeds) if seeds else "Not recorded"},
-        {"Item": "Voltage limits (p.u.)", "Value": f"{_number(voltage_limits[0]):.3f}–{_number(voltage_limits[1]):.3f}"},
-        {"Item": "Saved AC power-flow rows", "Value": f"{converged} converged of {len(power_flow_rows)}"},
-    ]
-    optimization_rows = [
-        {
-            "Evidence": "Optimizer execution",
-            "Status": "Executed" if optimizer_executed else "Not executed",
-            "Interpretation": (
-                "Measured candidate evaluations are available."
-                if optimizer_executed
-                else "Optimizer-labelled costs/traces are synthetic; no measured "
-                     "runtime, evaluation count, convergence, or Pareto result exists."
-            ),
-        },
-        {
-            "Evidence": "STATCOM reactive capability",
-            "Status": "Validated" if reactive_capability_validated else "Not validated",
-            "Interpretation": (
-                "Use the configured device capability with its stated limits."
-                if reactive_capability_validated
-                else "Reactive capability is not validated; utility reactive exchange "
-                     "is unconstrained in the reactive-shortage case."
-            ),
-        },
-        {
-            "Evidence": "Branch thermal ratings",
-            "Status": "Configured assumptions",
-            "Interpretation": "Reported branch-loading percentages depend on dataset ratings.",
-        },
-        {
-            "Evidence": "Dynamic stability",
-            "Status": "Not modeled",
-            "Interpretation": "Steady-state AC power flow does not establish frequency stability.",
-        },
-        {
-            "Evidence": "Statistical uncertainty",
-            "Status": "Not estimated",
-            "Interpretation": "One seed is available; repeated-seed confidence intervals/significance are absent.",
-        },
-    ]
-
     images = "".join(
         _resolve_image(root, figures[key], caption)
         for key, caption in (
@@ -1298,13 +1492,6 @@ nav ol {{columns:2; max-width:900px}} .small {{font-size:.9rem;color:var(--muted
 <h1>Energy Management and STATCOM Comparison</h1>
 <p class="lede">Scenario-focused assessment of seven EMS strategies across the
 eight specified operating conditions, with STATCOM disabled/enabled comparisons.</p>
-<div class="notice"><strong>Research-use qualification.</strong> This report uses
-fully synthetic data. Existing steady-state AC results are summarized, but the
-optimizer was not executed: optimizer-labelled cost profiles and convergence
-traces are synthetic and are not empirical algorithm-performance results.
-{html.escape(f'{converged} selected-scope power-flow intervals converged.' if power_flow_rows else 'No selected-scope power-flow records were available.')}
-Branch ratings are assumptions, reactive-device capability is not validated,
-and no dynamic/frequency simulation or multi-seed statistical analysis is present.</div>
 <div class="cards">
 <div class="card"><span>Scenarios</span><strong>8</strong></div>
 <div class="card"><span>EMS strategies</span><strong>{controller_count}</strong></div>
@@ -1313,6 +1500,13 @@ and no dynamic/frequency simulation or multi-seed statistical analysis is presen
 <div class="card"><span>Sampling</span><strong>{timestep} min × {duration} min</strong></div>
 </div>
 </header>
+<div class="notice"><strong>Research-use qualification.</strong> This report uses
+fully synthetic data. Existing steady-state AC results are summarized, but the
+optimizer was not executed: optimizer-labelled cost profiles and convergence
+traces are synthetic and are not empirical algorithm-performance results.
+{html.escape(f'{overview["converged_power_flow_rows"]} selected-scope power-flow intervals converged.' if overview["power_flow_rows"] else 'No selected-scope power-flow records were available.')}
+Branch ratings are assumptions, reactive-device capability is not validated,
+and no dynamic/frequency simulation or multi-seed statistical analysis is present.</div>
 <nav aria-label="Report contents"><h2>Contents</h2><ol>
 <li><a href="#design">Study design and metrics</a></li>
 <li><a href="#cross-scenario">Cross-scenario comparisons</a></li>
@@ -1395,3 +1589,10 @@ or optimizer was run while producing this report.</p></footer>
     report_path = root / "report.html"
     report_path.write_text(report, encoding="utf-8")
     return report_path
+
+
+def generate_synthetic_benchmark_report(directory: str | Path) -> Path:
+    """Export report CSVs, then render the HTML report from that CSV bundle."""
+
+    report_data = export_synthetic_benchmark_report_csvs(directory)
+    return generate_synthetic_benchmark_report_from_csvs(report_data)
