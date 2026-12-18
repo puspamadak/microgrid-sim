@@ -152,28 +152,269 @@ Both models are deterministic for fixed inputs; wind generation is not a stochas
 
 ### 2.5 Electrical Loads, Priority, and Demand Response
 
-Loads can use normalized hourly profiles for residential, commercial, industrial, or agricultural demand, scaled by base power and unit count. Named loads can override the profile with active-power and availability time series.
+A load is a balanced three-phase demand at a network bus, specified by nonnegative active power $P_i$ (kW) and reactive power $Q_i$ (kvar); positive values consume power. The model distinguishes requested demand, demand after scheduled demand response, and served demand. Unserved demand is tracked separately rather than being treated as negative generation.
 
-Loads may be assigned:
+#### 2.5.1 Demand Profiles and Reactive Power
 
-- a **priority weight**;
-- a minimum served fraction;
-- a maximum served fraction;
-- an interruptibility flag;
-- a maximum continuous interruption duration;
-- a recovery delay and restoration rate;
-- scheduled demand-response actions.
-
-**Prioritized shedding** allocates a required shed amount to interruptible loads in ascending priority weight order. For each load, controllable demand is:
+For a horizon of $T$ steps of duration $\Delta t_h$ hours ($\Delta t_h=\Delta t_{\min}/60$), step $t=0,\ldots,T-1$ represents the midpoint clock hour
 
 $$
-\Delta P_{\mathrm{avail}} =
-P_{\mathrm{demand}}\left(\mathrm{served}_{\max} - \mathrm{served}_{\min}\right)
+h_t = \left(h_0 + \left(t+\tfrac{1}{2}\right)\Delta t_h\right) \bmod 24,
 $$
 
-The load sheds up to the remaining shortage, reducing its served fraction. Reactive demand scales proportionally with served active demand using the load's nominal reactive-to-active ratio.
+where $h_0$ is the configured start hour.
 
-**Demand response** supports reduction, temporary power limits, load shifting with deferred energy, delayed recovery, and cancellation. Deferred energy is recovered later subject to recovery power limits. Accounting tracks requested and actual reduction, deferred, recovered, unrecovered, and cancelled energy, plus optional compensation cost.
+Each named priority load $i$ has rated active power $P_i^{\mathrm{rated}}>0$ kW. Its requested active-power profile is
+
+$$
+p_i(t)=
+\begin{cases}
+P_i^{\mathrm{profile}}(t), & \text{if active_power_profile_kw is configured},\\
+P_i^{\mathrm{rated}}, & \text{otherwise},
+\end{cases}
+$$
+
+where a one-value profile is broadcast over the horizon. An optional availability indicator $a_i(t)\in\{0,1\}$ gates the load:
+
+$$
+P_i^{0}(t)=a_i(t)\,p_i(t).
+$$
+
+Thus an unavailable load has zero active and reactive demand. The reactive rating is
+
+$$
+Q_i^{\mathrm{nom}} =
+\begin{cases}
+Q_i^{\mathrm{configured}}, & \text{if reactive_power_kvar is set},\\
+P_i^{\mathrm{rated}}\tan\!\left(\arccos(\mathrm{pf}_i)\right), & \text{otherwise},
+\end{cases}
+$$
+
+where the default $\mathrm{pf}_i=1$ gives $Q_i^{\mathrm{nom}}=0$. Defining the constant ratio
+
+$$
+\kappa_i = \frac{Q_i^{\mathrm{nom}}}{P_i^{\mathrm{rated}}},
+$$
+
+the requested reactive demand at every step is
+
+$$
+Q_i^{0}(t) = \kappa_i P_i^{0}(t).
+$$
+
+This is a constant-power-factor model, $Q_i/P_i=\kappa_i$ and $\mathrm{pf}=\cos(\arctan\kappa_i)$, evaluated at the load's demand level; it is not a voltage-dependent ZIP model at the quasi-static demand layer. When `reactive_power_kvar` is supplied it takes precedence over `power_factor`.
+
+When no named loads are configured, aggregate synthetic demand is generated from one of five normalized daily shape models. Define the Gaussian bump
+
+$$
+G(h;c,w)=\exp\!\left[-\frac{(h-c)^2}{2w^2}\right].
+$$
+
+For clock hour $h\in[0,24)$, the unnormalized shape factors are:
+
+- constant: $\tilde f_{\mathrm{const}}(h)=1$;
+- residential:
+  $\tilde f_{\mathrm{res}}(h)=0.55+0.25\,G(h;7,1.5)+0.55\,G(h;19,2.5)+0.10\,G(h;13,3.0)$;
+- commercial:
+  $\tilde f_{\mathrm{com}}(h)=0.25+\dfrac{0.75}{1+\exp(-1.5(h-8))}\left(1-\dfrac{1}{1+\exp(-1.5(h-18))}\right)$;
+- industrial:
+  $\tilde f_{\mathrm{ind}}(h)=0.78+0.12\left(1+\dfrac{h\bmod 8}{8}\right)+0.05\,G(h;12,1.0)$;
+- agricultural:
+  $\tilde f_{\mathrm{agr}}(h)=0.45+0.50\,G(h;6,1.5)+0.35\,G(h;18,2.0)$.
+
+For non-constant models, the shape factors are normalized over the simulated horizon so that their mean is one:
+
+$$
+f_m(h_t)=\frac{\tilde f_m(h_t)}{\frac{1}{T}\sum_{s=0}^{T-1}\tilde f_m(h_s)},
+$$
+
+while $f_{\mathrm{const}}(h_t)=1$. Aggregate active demand is
+
+$$
+P(t)=P_{\mathrm{base}}\,N_{\mathrm{hh}}\,f_m(h_t),
+$$
+
+where $P_{\mathrm{base}}$ is the per-household base power (kW) and $N_{\mathrm{hh}}$ is the household count. The synthetic CLI sets $P_{\mathrm{base}}=\texttt{load\_base\_kw}/N_{\mathrm{hh}}$, so the mean aggregate demand over the horizon equals `load_base_kw`. The household profile model supplies active demand only; reactive demand is carried by configured priority loads or by benchmark base-case load data.
+
+#### 2.5.2 Scheduled Demand Response
+
+Scheduled demand response acts on requested demand before served fractions or shedding. Let $\tau_t=t\,\Delta t_h$ be elapsed simulation time (hours) at step $t$. A schedule with window $[\texttt{start\_hour},\texttt{end\_hour})$ is active when
+
+$$
+\texttt{start\_hour}\le \tau_t < \texttt{end\_hour}.
+$$
+
+Multiple schedules on the same load are applied in configuration order. Let $P^{\mathrm{in}}$ and $Q^{\mathrm{in}}$ enter a schedule and $P^{\mathrm{out}}$ leave it, with reduction fraction $r\in[0,1]$, optional power limit $P_{\mathrm{lim}}\ge 0$, and shifted-energy delay $\tau_{\mathrm{delay}}\ge 0$.
+
+- **Reduction or temporary limit** (`load_reduction`, `temporary_limit`):
+
+  $$
+  P^{\mathrm{out}}=
+  \begin{cases}
+  \min(P^{\mathrm{in}},\,P_{\mathrm{lim}}), & \text{if }P_{\mathrm{lim}}\text{ is supplied},\\
+  P^{\mathrm{in}}(1-r), & \text{otherwise}.
+  \end{cases}
+  $$
+
+- **Load shifting** (`load_shifting`):
+
+  $$
+  P^{\mathrm{out}}=P^{\mathrm{in}}(1-r), \qquad
+  \Delta E_{\mathrm{def}}=\left(P^{\mathrm{in}}-P^{\mathrm{out}}\right)\Delta t_h,
+  $$
+
+  where $\Delta E_{\mathrm{def}}$ (kWh) is added to a deferred-energy batch eligible for recovery at time $\tau_t+\tau_{\mathrm{delay}}$.
+
+- **Recovery** (`recovery`): let $E_{\mathrm{due}}$ be the remaining deferred energy in batches due at or before $\tau_t$, and let the recovery power limit be
+
+  $$
+  P_{\mathrm{rec}}=
+  \begin{cases}
+  P_{\mathrm{lim}}, & \text{if supplied},\\
+  P^{\mathrm{in}}, & \text{otherwise}.
+  \end{cases}
+  $$
+
+  The recovered energy and resulting demand are
+
+  $$
+  E_{\mathrm{rec}}=\min\!\left(E_{\mathrm{due}},\,P_{\mathrm{rec}}\Delta t_h\right),
+  \qquad
+  P^{\mathrm{out}}=P^{\mathrm{in}}+\frac{E_{\mathrm{rec}}}{\Delta t_h}.
+  $$
+
+  Recovered energy is consumed from eligible batches as it is served.
+
+- **Cancellation**: an active schedule with `cancelled: true` moves all currently unreported deferred energy to cancelled and removes it from eligible recovery batches:
+
+  $$
+  E_{\mathrm{cancel}}\leftarrow E_{\mathrm{def}}-E_{\mathrm{rec}}^{\mathrm{tot}},
+  $$
+
+  where $E_{\mathrm{def}}$ is cumulative deferred energy and $E_{\mathrm{rec}}^{\mathrm{tot}}$ is cumulative recovered energy at that point. Cancelled energy is never recovered.
+
+After all schedules, with pre-schedule demand $P_i^{0},Q_i^{0}$ and post-schedule active demand $P_i^{d}$, reactive demand is scaled by the resulting active-demand ratio:
+
+$$
+Q_i^{d}(t)=
+\begin{cases}
+Q_i^{0}(t)\,\dfrac{P_i^{d}(t)}{P_i^{0}(t)}, & P_i^{0}(t)>0,\\[6pt]
+0, & P_i^{0}(t)=0.
+\end{cases}
+$$
+
+Demand-response accounting for each step records requested and actual active reduction $\max(0,P^{\mathrm{in}}-P^{\mathrm{out}})$, deferred, recovered, cancelled, and outstanding unrecovered energy
+
+$$
+E_{\mathrm{unrec}}=\max\!\left(0,\,E_{\mathrm{def}}-E_{\mathrm{rec}}^{\mathrm{tot}}-E_{\mathrm{cancel}}\right),
+$$
+
+and optional compensation
+
+$$
+C_{\mathrm{DR}} = c_{\mathrm{DR}}\,\max\!\left(0,\,P^{\mathrm{in}}-P^{\mathrm{out}}\right)\Delta t_h,
+$$
+
+where $c_{\mathrm{DR}}$ is the load's configured compensation per kWh.
+
+#### 2.5.3 Priority, Served Fractions, and Shedding
+
+After demand response, let $P_i^{d}(t)$ and $Q_i^{d}(t)$ be the demand of load $i$. Its served fraction $f_i(t)\in[0,1]$ defines served and unserved (shed) power:
+
+$$
+P_i^{\mathrm{served}}(t)=f_i(t)\,P_i^{d}(t), \qquad
+Q_i^{\mathrm{served}}(t)=f_i(t)\,Q_i^{d}(t),
+$$
+
+$$
+P_i^{\mathrm{unserved}}(t)=\left(1-f_i(t)\right)P_i^{d}(t), \qquad
+Q_i^{\mathrm{unserved}}(t)=\left(1-f_i(t)\right)Q_i^{d}(t).
+$$
+
+The component also defines a minimum served fraction $s_{\min,i}$, a maximum served fraction $s_{\max,i}$, and an interruptibility flag, with
+
+$$
+0\le s_{\min,i}\le s_{\max,i}\le 1.
+$$
+
+A non-interruptible load requires $s_{\min,i}=s_{\max,i}=1$. Otherwise service is bounded by $f_i\in[s_{\min,i},s_{\max,i}]$ in normal dispatch; when shedding is allocated, a load's fraction is first capped at $s_{\max,i}$. Reactive shedding follows active shedding through the same $f_i$, so both active and reactive served powers scale in proportion.
+
+Each load has a priority weight $w_i\ge 0$. For a required active-power shed $R\ge 0$, interruptible loads are considered in ascending $(w_i,\text{id})$ order, i.e. the lowest priority weight is shed first. Starting from fraction $f_i$, the controllable active demand is
+
+$$
+A_i=P_i^{d}\max\!\left(0,\,\min(f_i,s_{\max,i})-s_{\min,i}\right),
+$$
+
+which at full service $f_i=s_{\max,i}$ reduces to the earlier expression $P_i^{d}(s_{\max,i}-s_{\min,i})$. The allocation for each load in order is
+
+$$
+s_i=\min(R,A_i),\qquad
+f_i\leftarrow \min(f_i,s_{\max,i})-\frac{s_i}{P_i^{d}}\quad(P_i^{d}>0),\qquad
+R\leftarrow R-s_i.
+$$
+
+When $R$ reaches zero, allocation stops. If $R>0$ remains after all interruptible loads reach $s_{\min,i}$, it is reported as a `supply_shortage` dispatch violation rather than hidden by serving unbacked demand. The safe operating policy also trips all loads to $f_i=0$ when the utility import cap is saturated (Section 3.1); this global trip is an explicit exception to the per-load lower bounds.
+
+Unserved energy over the horizon is
+
+$$
+E_i^{\mathrm{unserved}}
+=\sum_{t=0}^{T-1}\left(1-f_i(t)\right)P_i^{d}(t)\,\Delta t_h,
+$$
+
+with analogous reactive unserved energy in kvarh. The priority-weighted unserved energy used by the optimizer and metrics is
+
+$$
+E_{\mathrm{weighted}}
+=\sum_i w_i E_i^{\mathrm{unserved}}.
+$$
+
+Continuous interruption duration $d_i$ increases by $\Delta t_h$ at each step where $f_i(t)<s_{\max,i}$ and resets to zero when $f_i(t)\ge s_{\max,i}$. If `max_interruption_duration_hours` $=D_i^{\max}$ is configured and $d_i>D_i^{\max}$, a `maximum_interruption_duration` violation is recorded and the expired load is prioritized for restoration. Rule-based restoration raises one eligible load's fraction by up to `restoration_fraction_per_step` per step toward $s_{\max,i}$, subject to `recovery_delay_hours`; network violations instead decrement a lower-priority interruptible load by the same restoration/emergency step, down to $s_{\min,i}$.
+
+#### 2.5.4 AC Network Load Representation
+
+At the AC-network boundary, each priority load $i$ at bus $b_i$ is represented by its served active and reactive demand:
+
+$$
+S_{L,i}(t)=P_i^{\mathrm{served}}(t)+j\,Q_i^{\mathrm{served}}(t)\quad\text{(kVA)},
+$$
+
+with `pandapower` powers converted from kW/kvar to MW/Mvar by dividing by $1000$. In the IEEE 33-bus simulator these are `pandapower` load elements with the default composition of $100\%$ constant power (`const_z_p_percent = const_i_p_percent = const_z_q_percent = const_i_q_percent = 0`, in the installed `pandapower` API), so
+
+$$
+S_{L,i}(t)\ \text{is independent of }|V_i|, \qquad
+I_{L,i}(t)=\left(\frac{S_{L,i}(t)}{V_i(t)}\right)^{*}.
+$$
+
+When per-load served profiles are supplied, the original `case33bw` loads are zeroed and the served profiles are inserted as new constant-power loads; otherwise the benchmark base-case loads are scaled by the configured `load_scale(t)` profile.
+
+Custom networks support two load representations:
+
+- `load_type="P"` is a constant-power PQ load at its bus using the configured `active_power_kw` and `reactive_power_kvar` profiles directly (a length-one profile is broadcast).
+- `load_type` in `{"R","RL","RLC"}` is a constant-impedance shunt parameterized by resistance $R$, inductance $L$, capacitance $C$, frequency $f$, and rated voltage. With angular frequency $\omega=2\pi f$,
+
+  $$
+  X=\omega L-\frac{1}{\omega C},\qquad
+  Z=R+jX,\qquad
+  Y=\frac{1}{Z}=G+jB,
+  $$
+
+  where the inductive term is zero when $L$ is omitted and the capacitive term is absent when $C$ is omitted. The balanced three-phase powers at rated line-to-line voltage $V_{\mathrm{rated}}$ (phase voltage $V_{\mathrm{ph}}=V_{\mathrm{rated}}/\sqrt{3}$) are
+
+  $$
+  P_{\mathrm{rated}}=3V_{\mathrm{ph}}^{2}G,\qquad
+  Q_{\mathrm{rated}}=-3V_{\mathrm{ph}}^{2}B,
+  $$
+
+  in W and var (divided by $1000$ for kW/kvar). Because the shunt is constant admittance, its realized demand at bus voltage magnitude $V_i$ scales with the squared per-unit voltage magnitude:
+
+  $$
+  P_i(V_i)=P_{\mathrm{rated}}\left(\frac{|V_i|}{V_{\mathrm{rated}}}\right)^2,
+  \qquad
+  Q_i(V_i)=Q_{\mathrm{rated}}\left(\frac{|V_i|}{V_{\mathrm{rated}}}\right)^2.
+  $$
+
+  A false `switching_profile` entry removes the shunt (zero demand) at that step. For impedance load types the active/reactive profile arrays are not used after construction; the physical R/L/C parameters determine the demand.
 
 ### 2.6 Conventional Generator
 
