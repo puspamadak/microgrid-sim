@@ -88,6 +88,9 @@ TIE_CURVATURE = {
     frozenset((25, 29)): -0.35,
 }
 
+# Multiply every text size by this factor (2.0 doubles all diagram fonts).
+FONT_SCALE = 2.0
+
 STYLES = {
     "load": {"facecolor": "#fdecea", "edgecolor": "#a93226"},
     "pv": {"facecolor": "#fff8dc", "edgecolor": "#a67c00"},
@@ -135,7 +138,7 @@ def _add_box(
     box_position: tuple[float, float],
     style: dict[str, str],
     *,
-    fontsize: float = 7.0,
+    fontsize: float = 7.0 * FONT_SCALE,
 ) -> None:
     axis.annotate(
         text,
@@ -175,7 +178,7 @@ def generate_network_diagram(
         raise ValueError("branch_ratings.csv contains no branches")
     radial_branches, tie_branches = _classify_branches(branch_rows)
 
-    figure, axis = plt.subplots(figsize=(24, 13))
+    figure, axis = plt.subplots(figsize=(42, 23))
 
     # Normally-open tie branches.
     for branch in tie_branches:
@@ -224,7 +227,7 @@ def generate_network_diagram(
             x_pos,
             y_pos + offset_y,
             str(bus),
-            fontsize=7.6,
+            fontsize=7.6 * FONT_SCALE,
             fontweight="bold",
             ha="center",
             va="center",
@@ -382,9 +385,9 @@ def generate_network_diagram(
     axis.legend(
         handles=legend_handles,
         loc="lower center",
-        bbox_to_anchor=(0.5, -0.01),
+        bbox_to_anchor=(0.5, 0.005),
         ncol=5,
-        fontsize=8.5,
+        fontsize=8.5 * FONT_SCALE,
         frameon=True,
         facecolor="white",
         edgecolor="#cfd8dc",
@@ -392,25 +395,26 @@ def generate_network_diagram(
 
     axis.set_title(
         "IEEE 33-bus synthetic benchmark network — constant load and source data",
-        fontsize=16,
+        fontsize=16 * FONT_SCALE,
         fontweight="bold",
         pad=14,
     )
     axis.text(
         0.5,
-        -0.075,
-        "Only constant device ratings are shown. Scenario-dependent quantities are omitted: load/reactive "
-        "multipliers, initial battery SOC, renewable and grid availability, outage timing, grid import caps, "
-        "and STATCOM on/off state.\nBranch ampacities are synthetic assumptions, not IEEE reference ratings. "
+        -0.072,
+        "Only constant device ratings are shown. Scenario-dependent quantities are omitted:\n"
+        "load/reactive multipliers, initial battery SOC, renewable and grid availability,\n"
+        "outage timing, grid import caps, and STATCOM on/off state.\n"
+        "Branch ampacities are synthetic assumptions, not IEEE reference ratings. "
         "This is a schematic topology, not a geographic map.",
         transform=axis.transAxes,
         ha="center",
         va="top",
-        fontsize=8.5,
+        fontsize=8.5 * FONT_SCALE,
         color="#37474f",
     )
     axis.set_xlim(-3.0, 27.0)
-    axis.set_ylim(-7.5, 4.0)
+    axis.set_ylim(-9.2, 4.0)
     axis.set_aspect("equal", adjustable="box")
     axis.axis("off")
 
