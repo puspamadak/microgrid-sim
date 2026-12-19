@@ -5,6 +5,7 @@ input_dataset_directory: ../../results/synthetic-benchmark
 output_directory: results/actual-simulation
 runs: 1
 seed_start: 20261217
+max_parallel_runs: 12
 controllers:
   - rule-based
   - optimization

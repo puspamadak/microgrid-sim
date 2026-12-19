@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import platform
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -74,6 +75,7 @@ class ExperimentSuiteConfig(BaseModel):
     optimization_algorithm: SuiteAlgorithm | None = None
     algorithms: tuple[SuiteAlgorithm, ...] | None = None
     statcom_modes: tuple[SuiteStatcomMode, ...] = ("configured",)
+    max_parallel_runs: int = Field(default=1, ge=1)
     runs: int = Field(default=1, gt=0)
     seed_start: int = Field(default=1729, ge=0)
     output_directory: str = "results/experiment_suite"
@@ -609,6 +611,70 @@ def _metrics_for_attempt(
     return metrics
 
 
+def _execute_suite_case(task: dict[str, Any]) -> dict[str, Any]:
+    """Run one independent case in a worker process and return its manifest entry."""
+    attempt = task["attempt"]
+    run_root = Path(task["run_root"])
+    previous = {Path(path) for path in task["previous_run_directories"]}
+    try:
+        run_config = SimulationConfig.model_validate(task["config_values"])
+        run_directory = run_simulation(
+            run_config,
+            source_config=task["source_config"],
+        )
+        metrics = _metrics_for_attempt(
+            run_directory,
+            task["scenario_id"],
+            task["controller"],
+            task["algorithm"],
+            task["statcom_mode"],
+            task["seed"],
+            task["fingerprint"],
+            task["value_of_lost_load_per_kwh"],
+        )
+        attempt.update(
+            {
+                "status": metrics["status"],
+                "run_id": run_directory.name,
+                "run_directory": str(run_directory),
+                "execution_time_seconds": metrics["execution_time_seconds"],
+                "metrics": metrics,
+            }
+        )
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
+        failed_directory = _result_failure_directory(run_root, previous)
+        attempt.update(
+            {
+                "status": "failed",
+                "run_directory": (
+                    str(failed_directory) if failed_directory is not None else None
+                ),
+                "error_type": type(error).__name__,
+                "error": str(error),
+            }
+        )
+    attempt["completed_utc"] = datetime.now(timezone.utc).isoformat()
+    return attempt
+
+
+def _record_suite_attempt(
+    suite_directory: Path,
+    state: dict[str, Any],
+    attempt: dict[str, Any],
+) -> None:
+    state["attempts"].append(attempt)
+    _write_progress(suite_directory, state)
+    with (suite_directory / "execution.log").open("a", encoding="utf-8") as stream:
+        stream.write(
+            f"status={attempt['status']} scenario={attempt['scenario']} "
+            f"strategy={attempt.get('strategy')} "
+            f"statcom={attempt.get('statcom_mode')} "
+            f"seed={attempt['random_seed']} "
+            f"run_directory={attempt.get('run_directory')} "
+            f"error={attempt.get('error', '')}\n"
+        )
+
+
 def _aggregate(records: list[dict[str, Any]], attempted_count: int) -> dict[str, Any]:
     successful = [
         item for item in records
@@ -930,6 +996,7 @@ def run_experiment_suite(
 
     suite_directory.mkdir(parents=True, exist_ok=True)
     _write_progress(suite_directory, state)
+    pending_tasks: list[dict[str, Any]] = []
     for scenario_id in sorted(selected_scenarios):
         scenario = scenario_configs[scenario_id]
         fingerprint = _scenario_fingerprint(scenario)
@@ -1005,66 +1072,70 @@ def run_experiment_suite(
                             "shared_scenario_fingerprint": fingerprint,
                             "started_utc": datetime.now(timezone.utc).isoformat(),
                         }
-                        try:
-                            run_config = SimulationConfig.model_validate(values)
-                            run_directory = run_simulation(
-                                run_config,
-                                source_config=scenario_paths[scenario_id],
-                            )
-                            metrics = _metrics_for_attempt(
-                                run_directory,
-                                scenario_id,
-                                controller,
-                                algorithm,
-                                statcom_mode,
-                                seed,
-                                fingerprint,
-                                suite_config.value_of_lost_load_per_kwh,
-                            )
-                            attempt.update(
-                                {
-                                    "status": metrics["status"],
-                                    "run_id": run_directory.name,
-                                    "run_directory": str(run_directory),
-                                    "execution_time_seconds": metrics[
-                                        "execution_time_seconds"
-                                    ],
-                                    "metrics": metrics,
-                                }
-                            )
-                        except (
-                            OSError,
-                            ValueError,
-                            RuntimeError,
-                            TypeError,
-                            KeyError,
-                        ) as error:
-                            failed_directory = _result_failure_directory(run_root, previous)
-                            attempt.update(
-                                {
-                                    "status": "failed",
-                                    "run_directory": (
-                                        str(failed_directory)
-                                        if failed_directory is not None
-                                        else None
-                                    ),
-                                    "error_type": type(error).__name__,
-                                    "error": str(error),
-                                }
-                            )
-                        attempt["completed_utc"] = datetime.now(timezone.utc).isoformat()
-                        state["attempts"].append(attempt)
-                        _write_progress(suite_directory, state)
-                        with (suite_directory / "execution.log").open(
-                            "a", encoding="utf-8"
-                        ) as stream:
-                            stream.write(
-                                f"status={attempt['status']} scenario={scenario_id} "
-                                f"strategy={strategy} statcom={statcom_mode} "
-                                f"seed={seed} "
-                                f"run_directory={attempt.get('run_directory')} "
-                                f"error={attempt.get('error', '')}\n"
-                            )
+                        pending_tasks.append(
+                            {
+                                "attempt": attempt,
+                                "config_values": values,
+                                "scenario_id": scenario_id,
+                                "controller": controller,
+                                "algorithm": algorithm,
+                                "statcom_mode": statcom_mode,
+                                "seed": seed,
+                                "fingerprint": fingerprint,
+                                "value_of_lost_load_per_kwh": (
+                                    suite_config.value_of_lost_load_per_kwh
+                                ),
+                                "source_config": str(scenario_paths[scenario_id]),
+                                "run_root": str(run_root),
+                                "previous_run_directories": [
+                                    str(path) for path in previous
+                                ],
+                            }
+                        )
+
+    if suite_config.max_parallel_runs == 1:
+        for task in pending_tasks:
+            _record_suite_attempt(
+                suite_directory, state, _execute_suite_case(task)
+            )
+    elif pending_tasks:
+        with ProcessPoolExecutor(
+            max_workers=min(suite_config.max_parallel_runs, len(pending_tasks))
+        ) as executor:
+            futures = {
+                executor.submit(_execute_suite_case, task): task
+                for task in pending_tasks
+            }
+            for future in as_completed(futures):
+                task = futures[future]
+                try:
+                    attempt = future.result()
+                except Exception as error:
+                    attempt = task["attempt"]
+                    run_root = Path(task["run_root"])
+                    previous = {
+                        Path(path)
+                        for path in task["previous_run_directories"]
+                    }
+                    failed_directory = _result_failure_directory(
+                        run_root, previous
+                    )
+                    attempt.update(
+                        {
+                            "status": "failed",
+                            "run_directory": (
+                                str(failed_directory)
+                                if failed_directory is not None
+                                else None
+                            ),
+                            "error_type": type(error).__name__,
+                            "error": str(error),
+                            "completed_utc": datetime.now(
+                                timezone.utc
+                            ).isoformat(),
+                        }
+                    )
+                _record_suite_attempt(suite_directory, state, attempt)
 
     if suite_config.frequency_scenario_config and frequency_config_path is not None:
         _run_frequency_scenario(

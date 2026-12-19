@@ -92,6 +92,7 @@ def test_suite_cli_runs_matched_controllers_exports_report_and_resumes(
         item["config"] = str(scenario_path)
     payload["runs"] = 1
     payload["output_directory"] = str(tmp_path / "experiment-suite")
+    payload["max_parallel_runs"] = 2
     payload["frequency_scenario_config"] = None
     config_path = tmp_path / "suite.yaml"
     config_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
