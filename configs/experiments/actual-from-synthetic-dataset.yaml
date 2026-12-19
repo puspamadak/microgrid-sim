@@ -8,7 +8,16 @@ seed_start: 20261217
 controllers:
   - rule-based
   - optimization
-optimization_algorithm: pso
+algorithms:
+  - pso
+  - ga
+  - fa
+  - gwo
+  - nsga2
+  - smo-fa
+statcom_modes:
+  - "off"
+  - "on"
 value_of_lost_load_per_kwh: 1.0
 scenarios:
   - id: ieee33-normal

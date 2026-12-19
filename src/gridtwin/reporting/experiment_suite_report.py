@@ -166,6 +166,7 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
             item.get("input_data_scenario"),
             item.get("controller"),
             item.get("strategy"),
+            item.get("statcom_mode"),
             item.get("random_seed"),
             item.get("status"),
             item.get("execution_time_seconds"),
@@ -175,7 +176,11 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
         for item in manifest
     ]
     group_rows: list[tuple[Any, ...]] = []
-    for group_id, group in sorted(summary["results_by_scenario_controller"].items()):
+    comparison_groups = summary.get(
+        "results_by_scenario_strategy_statcom",
+        summary["results_by_scenario_controller"],
+    )
+    for group_id, group in sorted(comparison_groups.items()):
         statistics = group["metrics"]
         group_rows.append(
             (
@@ -201,6 +206,8 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
         (
             item.get("scenario"),
             item.get("controller"),
+            item.get("strategy"),
+            item.get("statcom_mode"),
             item.get("random_seed"),
             item.get("error_type"),
             item.get("error"),
@@ -210,7 +217,9 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
         if item.get("status") == "failed"
     ]
     if not failure_rows:
-        failure_rows = [("none", "All attempted runs have persisted run records.", "", "", "", "")]
+        failure_rows = [
+            ("none", "All attempted runs have persisted run records.", "", "", "", "", "", "")
+        ]
 
     comparison_images = [
         _image(path, path.stem.replace("_", " ").title())
@@ -234,7 +243,8 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
             run_images.append(
                 _image(
                     path,
-                    f"{item['scenario']} / {item['controller']} / seed "
+                    f"{item['scenario']} / {item.get('strategy', item['controller'])} / "
+                    f"STATCOM {item.get('statcom_mode', 'configured')} / seed "
                     f"{item['random_seed']}: {path.stem.replace('_', ' ')}",
                 )
             )
@@ -254,7 +264,8 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
             continue
         run_label = (
             item.get("scenario"),
-            item.get("controller"),
+            item.get("strategy", item.get("controller")),
+            item.get("statcom_mode", "configured"),
             item.get("random_seed"),
         )
         bus_ids = {row.get("bus") for row in bus_rows if row.get("bus")}
@@ -384,13 +395,24 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
         for scenario_config in scenario_configs.values()
         for device in scenario_config.get("statcoms", [])
     }
+    configured_statcom_modes = configuration.get("manifest", {}).get(
+        "statcom_modes", ["configured"]
+    )
+    statcom_mode_note = (
+        "The configured STATCOM mode is used."
+        if "configured" in configured_statcom_modes
+        else "Cases include STATCOM "
+        + " and ".join(configured_statcom_modes)
+        + "."
+    )
     statcom_note = (
         "Configured STATCOM(s): "
         + ", ".join(
             f"bus {bus}, {rating:g} kvar rated"
             for bus, rating in sorted(statcom_devices)
         )
-        + "."
+        + ". "
+        + statcom_mode_note
         if statcom_devices
         else "No STATCOM is configured."
     )
@@ -422,8 +444,9 @@ code {{ overflow-wrap: anywhere; }} footer {{ color: #526371; font-size: .85rem;
 <h1>GridTwin Simulation Experiment Suite</h1>
 <p>Suite <code>{html.escape(summary['suite_id'])}</code> ·
 <span class="status">{html.escape(summary['status'])}</span></p>
-<p>Matched rule-based and optimization EMS runs across
-{summary['scenario_count']} IEEE-33 operating scenarios.
+<p>Matched EMS strategy and STATCOM-mode runs across
+{summary['scenario_count']} IEEE-33 operating scenarios
+({summary['strategy_count']} strategies; {summary['statcom_mode_count']} STATCOM modes).
 This report is self-contained and works offline. All suite comparison plots and
 available per-run simulation plots are embedded below.</p>
 {profile_source_note}
@@ -444,11 +467,11 @@ solver settings, random seeds, and measured execution time.</p></section>
          "Line-loading limit (%)", "Explicit line ratings (kA)"), scenario_rows)}
 </section>
 
-<section><h2>Controller comparison</h2>
+<section><h2>Strategy and STATCOM comparison</h2>
 <p>Physical comparison metrics come from persisted simulation outcomes; optimizer objectives
 are reported separately and are not used as a substitute for dispatch results. Mean and sample
 standard deviation are available in <code>suite_summary.json</code> for each metric.</p>
-{_table(("Scenario / controller", "Attempts", "Completed", "Infeasible",
+{_table(("Scenario / strategy / STATCOM", "Attempts", "Completed", "Infeasible",
  "Assessment incomplete", "Failed",
          "Feasibility rate", "Mean operating cost", "Mean unserved energy (kWh)",
          "Mean weighted unserved (kWh·weight)", "Mean renewable utilization",
@@ -458,10 +481,12 @@ standard deviation are available in <code>suite_summary.json</code> for each met
 </section>
 
 <section><h2>Run execution status</h2>
-{_table(("Scenario", "Input dataset scenario", "Controller", "Algorithm", "Seed",
+{_table(("Scenario", "Input dataset scenario", "Controller", "Strategy", "STATCOM",
+         "Seed",
          "Status", "Runtime (s)", "Run directory", "Failure"), run_rows)}
 <h3>Failures and infeasible runs</h3>
-{_table(("Scenario", "Controller", "Seed", "Error type", "Reason", "Artifacts"),
+{_table(("Scenario", "Controller", "Strategy", "STATCOM", "Seed", "Error type",
+         "Reason", "Artifacts"),
         failure_rows)}
 </section>
 
@@ -471,7 +496,8 @@ per-load results, network snapshots, power-flow snapshots, bus voltages, branch 
 constraint violations, and simulation log. Per-run plots below are generated from these saved
 measurements; unavailable measurements remain explicit.</p>
 <h3>Network summary</h3>
-{_table(("Scenario", "Controller", "Seed", "Buses", "Branches", "Minimum voltage (p.u.)",
+{_table(("Scenario", "Strategy", "STATCOM", "Seed", "Buses", "Branches",
+         "Minimum voltage (p.u.)",
          "Maximum voltage (p.u.)", "Mean active losses (kW)", "Mean reactive losses (kvar)",
          "Active loss energy (kWh)", "Reactive loss energy (kvarh)",
          "Maximum branch current (A)", "Branch with maximum current",
@@ -482,7 +508,7 @@ measurements; unavailable measurements remain explicit.</p>
 Relative current utilization is a visualization metric normalized against the maximum observed
 branch current in the selected snapshot or simulation and does not represent thermal capacity or
 overload status.</p>
-{_table(("Scenario", "Controller", "Seed", "Branch ID", "From bus", "To bus",
+{_table(("Scenario", "Strategy", "STATCOM", "Seed", "Branch ID", "From bus", "To bus",
          "Active power (kW)", "Reactive power (kvar)", "Current (A)",
          "Rated current (A)", "Thermal loading (%)",
          "Relative Current Utilization (%)", "Active losses (kW)",

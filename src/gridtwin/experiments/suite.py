@@ -25,6 +25,7 @@ from gridtwin.experiments.simulation import run_simulation
 
 SuiteController = Literal["rule-based", "optimization"]
 SuiteAlgorithm = Literal["pso", "ga", "gwo", "fa", "smo-fa", "nsga2"]
+SuiteStatcomMode = Literal["configured", "off", "on"]
 DATASET_SCENARIOS = frozenset(
     {
         "normal",
@@ -70,7 +71,9 @@ class ExperimentSuiteConfig(BaseModel):
 
     scenarios: tuple[SuiteScenario, ...]
     controllers: tuple[SuiteController, ...] = ("rule-based", "optimization")
-    optimization_algorithm: SuiteAlgorithm = "pso"
+    optimization_algorithm: SuiteAlgorithm | None = None
+    algorithms: tuple[SuiteAlgorithm, ...] | None = None
+    statcom_modes: tuple[SuiteStatcomMode, ...] = ("configured",)
     runs: int = Field(default=1, gt=0)
     seed_start: int = Field(default=1729, ge=0)
     output_directory: str = "results/experiment_suite"
@@ -101,6 +104,19 @@ class ExperimentSuiteConfig(BaseModel):
             raise ValueError(
                 "suite manifest must include both rule-based and optimization controllers"
             )
+        if self.algorithms is not None:
+            if not self.algorithms:
+                raise ValueError("suite algorithms must not be empty")
+            if len(self.algorithms) != len(set(self.algorithms)):
+                raise ValueError("suite algorithms must be unique")
+            if self.optimization_algorithm is not None:
+                raise ValueError(
+                    "use either algorithms or optimization_algorithm, not both"
+                )
+        if not self.statcom_modes:
+            raise ValueError("suite statcom_modes must not be empty")
+        if len(self.statcom_modes) != len(set(self.statcom_modes)):
+            raise ValueError("suite statcom_modes must be unique")
         if not self.output_directory.strip():
             raise ValueError("suite output_directory must not be empty")
         input_scenarios = {
@@ -125,6 +141,13 @@ class ExperimentSuiteConfig(BaseModel):
                 "input_data_scenario requires input_dataset_directory"
             )
         return self
+
+    @property
+    def effective_algorithms(self) -> tuple[SuiteAlgorithm, ...]:
+        """Return configured optimization algorithms with legacy PSO fallback."""
+        if self.algorithms is not None:
+            return self.algorithms
+        return (self.optimization_algorithm or "pso",)
 
 
 def load_experiment_suite_config(path: str | Path) -> ExperimentSuiteConfig:
@@ -459,6 +482,7 @@ def _scenario_fingerprint(config: SimulationConfig) -> str:
         "optimization_objective_mode",
         "random_seed",
         "output_directory",
+        "statcoms",
     ):
         values.pop(key, None)
     return _fingerprint(values)
@@ -518,6 +542,11 @@ def _completed_artifact(attempt: dict[str, Any]) -> bool:
         summary.get("schema_version")
         and metadata.get("random_seed") == attempt.get("random_seed")
         and config.ems == expected_ems
+        and config.optimization_algorithm == attempt.get("algorithm")
+        and (
+            attempt.get("statcom_mode") == "configured"
+            or bool(config.statcoms) == (attempt.get("statcom_mode") == "on")
+        )
         and _scenario_fingerprint(config)
         == attempt.get("shared_scenario_fingerprint")
     )
@@ -546,6 +575,8 @@ def _metrics_for_attempt(
     run_directory: Path,
     scenario_id: str,
     controller: str,
+    algorithm: SuiteAlgorithm | None,
+    statcom_mode: SuiteStatcomMode,
     seed: int,
     fingerprint: str,
     value_of_lost_load_per_kwh: float | None,
@@ -558,6 +589,9 @@ def _metrics_for_attempt(
         {
             "scenario": scenario_id,
             "controller": controller,
+            "strategy": algorithm or "rule-based",
+            "algorithm": algorithm,
+            "statcom_mode": statcom_mode,
             "seed": seed,
             "run_id": run_directory.name,
             "run_directory": str(run_directory),
@@ -628,17 +662,42 @@ def _aggregate(records: list[dict[str, Any]], attempted_count: int) -> dict[str,
 
 def _aggregate_suite(attempts: list[dict[str, Any]]) -> dict[str, Any]:
     latest = _latest_attempts(attempts)
-    groups: dict[str, dict[str, Any]] = {}
+    strategy_groups: dict[str, dict[str, Any]] = {}
+    controller_groups: dict[str, dict[str, Any]] = {}
     scenario_ids = sorted(
         REQUIRED_SCENARIOS | {item["scenario"] for item in latest}
     )
+    strategy_keys = sorted(
+        {
+            (
+                item["scenario"],
+                item.get("strategy") or item.get("algorithm") or item["controller"],
+                item.get("statcom_mode", "configured"),
+            )
+            for item in latest
+        }
+    )
+    for scenario_id, strategy, statcom_mode in strategy_keys:
+        group = [
+            item
+            for item in latest
+            if item["scenario"] == scenario_id
+            and (item.get("strategy") or item.get("algorithm") or item["controller"])
+            == strategy
+            and item.get("statcom_mode", "configured") == statcom_mode
+        ]
+        strategy_groups[
+            f"{scenario_id}/{strategy}/statcom-{statcom_mode}"
+        ] = _aggregate(group, attempted_count=len(group))
     for scenario_id in scenario_ids:
         for controller in ("rule-based", "optimization"):
             group = [
-                item for item in latest
-                if item["scenario"] == scenario_id and item["controller"] == controller
+                item
+                for item in latest
+                if item["scenario"] == scenario_id
+                and item["controller"] == controller
             ]
-            groups[f"{scenario_id}/{controller}"] = _aggregate(
+            controller_groups[f"{scenario_id}/{controller}"] = _aggregate(
                 group,
                 attempted_count=len(group),
             )
@@ -667,10 +726,20 @@ def _aggregate_suite(attempts: list[dict[str, Any]]) -> dict[str, Any]:
         "status": status,
         "scenario_count": len(scenario_ids),
         "controller_count": 2,
+        "strategy_count": len(
+            {
+                item.get("strategy") or item.get("algorithm") or item["controller"]
+                for item in latest
+            }
+        ),
+        "statcom_mode_count": len(
+            {item.get("statcom_mode", "configured") for item in latest}
+        ),
         "run_count": len(latest),
         "status_counts": status_counts,
         "validation": summarize_validation_runs(validation_entries),
-        "results_by_scenario_controller": groups,
+        "results_by_scenario_controller": controller_groups,
+        "results_by_scenario_strategy_statcom": strategy_groups,
         "limitations": [
             "AC power flow is steady-state and does not establish dynamic frequency stability.",
             "Frequency response, when included, is a separate reduced-order dynamic model.",
@@ -725,6 +794,17 @@ def run_experiment_suite(
     scenario_configs = {
         name: load_config(path) for name, path in scenario_paths.items()
     }
+    if "on" in suite_config.statcom_modes:
+        missing_statcoms = [
+            scenario_id
+            for scenario_id, config in scenario_configs.items()
+            if not config.statcoms
+        ]
+        if missing_statcoms:
+            raise ValueError(
+                "STATCOM-on mode requires configured STATCOM devices for: "
+                + ", ".join(sorted(missing_statcoms))
+            )
     scenario_input_map = {
         item.id: item.input_data_scenario
         for item in suite_config.scenarios
@@ -801,7 +881,8 @@ def run_experiment_suite(
                     "pandapower": version("pandapower"),
                 },
                 "random_seeds": list(seed_values),
-                "optimization_algorithm": suite_config.optimization_algorithm,
+                "optimization_algorithms": list(suite_config.effective_algorithms),
+                "statcom_modes": list(suite_config.statcom_modes),
                 "network_solver_settings": {
                     scenario_id: {
                         "algorithm": config.power_flow_algorithm,
@@ -853,97 +934,137 @@ def run_experiment_suite(
         scenario = scenario_configs[scenario_id]
         fingerprint = _scenario_fingerprint(scenario)
         for controller in selected_controllers:
-            for seed in seed_values:
-                run_key = f"{scenario_id}/{controller}/{seed}"
-                latest = {
-                    item["run_key"]: item
-                    for item in state["attempts"]
-                }.get(run_key)
-                if latest is not None and _completed_artifact(latest):
-                    state.setdefault("skipped_runs", []).append(run_key)
-                    _write_progress(suite_directory, state)
-                    continue
-                run_root = suite_directory / "runs" / scenario_id / controller / f"seed-{seed}"
-                previous = set(run_root.iterdir()) if run_root.exists() else set()
-                values = scenario.model_dump(mode="python")
-                values.update({"random_seed": seed, "output_directory": str(run_root)})
-                if controller == "rule-based":
-                    values.update(
-                        {
-                            "ems": "rule-based",
-                            "optimization_algorithm": None,
-                            "optimization_objective_mode": "economic",
+            algorithms: tuple[SuiteAlgorithm | None, ...] = (
+                (None,)
+                if controller == "rule-based"
+                else suite_config.effective_algorithms
+            )
+            for algorithm in algorithms:
+                strategy = algorithm or "rule-based"
+                for statcom_mode in suite_config.statcom_modes:
+                    for seed in seed_values:
+                        run_key = (
+                            f"{scenario_id}/{strategy}/statcom-{statcom_mode}/{seed}"
+                        )
+                        latest = {
+                            item["run_key"]: item
+                            for item in state["attempts"]
+                        }.get(run_key)
+                        if latest is not None and _completed_artifact(latest):
+                            state.setdefault("skipped_runs", []).append(run_key)
+                            _write_progress(suite_directory, state)
+                            continue
+                        run_root = (
+                            suite_directory
+                            / "runs"
+                            / scenario_id
+                            / strategy
+                            / f"statcom-{statcom_mode}"
+                            / f"seed-{seed}"
+                        )
+                        previous = set(run_root.iterdir()) if run_root.exists() else set()
+                        values = scenario.model_dump(mode="python")
+                        values.update(
+                            {
+                                "random_seed": seed,
+                                "output_directory": str(run_root),
+                                "statcoms": scenario.statcoms
+                                if statcom_mode in {"on", "configured"}
+                                else (),
+                            }
+                        )
+                        if controller == "rule-based":
+                            values.update(
+                                {
+                                    "ems": "rule-based",
+                                    "optimization_algorithm": None,
+                                    "optimization_objective_mode": "economic",
+                                }
+                            )
+                        else:
+                            values.update(
+                                {
+                                    "ems": "optimization",
+                                    "optimization_algorithm": algorithm,
+                                    "optimization_objective_mode": (
+                                        "multi_objective"
+                                        if algorithm == "nsga2"
+                                        else "economic"
+                                    ),
+                                }
+                            )
+                        attempt: dict[str, Any] = {
+                            "run_key": run_key,
+                            "scenario": scenario_id,
+                            "controller": controller,
+                            "strategy": strategy,
+                            "algorithm": algorithm,
+                            "statcom_mode": statcom_mode,
+                            "input_data_scenario": scenario_input_map.get(scenario_id),
+                            "random_seed": seed,
+                            "shared_scenario_fingerprint": fingerprint,
+                            "started_utc": datetime.now(timezone.utc).isoformat(),
                         }
-                    )
-                else:
-                    algorithm = suite_config.optimization_algorithm
-                    values.update(
-                        {
-                            "ems": "optimization",
-                            "optimization_algorithm": algorithm,
-                            "optimization_objective_mode": (
-                                "multi_objective" if algorithm == "nsga2" else "economic"
-                            ),
-                        }
-                    )
-                attempt: dict[str, Any] = {
-                    "run_key": run_key,
-                    "scenario": scenario_id,
-                    "controller": controller,
-                    "strategy": (
-                        "rule-based" if controller == "rule-based"
-                        else suite_config.optimization_algorithm
-                    ),
-                    "input_data_scenario": scenario_input_map.get(scenario_id),
-                    "random_seed": seed,
-                    "shared_scenario_fingerprint": fingerprint,
-                    "started_utc": datetime.now(timezone.utc).isoformat(),
-                }
-                try:
-                    run_config = SimulationConfig.model_validate(values)
-                    run_directory = run_simulation(
-                        run_config,
-                        source_config=scenario_paths[scenario_id],
-                    )
-                    metrics = _metrics_for_attempt(
-                        run_directory,
-                        scenario_id,
-                        controller,
-                        seed,
-                        fingerprint,
-                        suite_config.value_of_lost_load_per_kwh,
-                    )
-                    attempt.update(
-                        {
-                            "status": metrics["status"],
-                            "run_id": run_directory.name,
-                            "run_directory": str(run_directory),
-                            "execution_time_seconds": metrics["execution_time_seconds"],
-                            "metrics": metrics,
-                        }
-                    )
-                except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
-                    failed_directory = _result_failure_directory(run_root, previous)
-                    attempt.update(
-                        {
-                            "status": "failed",
-                            "run_directory": (
-                                str(failed_directory) if failed_directory is not None else None
-                            ),
-                            "error_type": type(error).__name__,
-                            "error": str(error),
-                        }
-                    )
-                attempt["completed_utc"] = datetime.now(timezone.utc).isoformat()
-                state["attempts"].append(attempt)
-                _write_progress(suite_directory, state)
-                with (suite_directory / "execution.log").open("a", encoding="utf-8") as stream:
-                    stream.write(
-                        f"status={attempt['status']} scenario={scenario_id} "
-                        f"controller={controller} seed={seed} "
-                        f"run_directory={attempt.get('run_directory')} "
-                        f"error={attempt.get('error', '')}\n"
-                    )
+                        try:
+                            run_config = SimulationConfig.model_validate(values)
+                            run_directory = run_simulation(
+                                run_config,
+                                source_config=scenario_paths[scenario_id],
+                            )
+                            metrics = _metrics_for_attempt(
+                                run_directory,
+                                scenario_id,
+                                controller,
+                                algorithm,
+                                statcom_mode,
+                                seed,
+                                fingerprint,
+                                suite_config.value_of_lost_load_per_kwh,
+                            )
+                            attempt.update(
+                                {
+                                    "status": metrics["status"],
+                                    "run_id": run_directory.name,
+                                    "run_directory": str(run_directory),
+                                    "execution_time_seconds": metrics[
+                                        "execution_time_seconds"
+                                    ],
+                                    "metrics": metrics,
+                                }
+                            )
+                        except (
+                            OSError,
+                            ValueError,
+                            RuntimeError,
+                            TypeError,
+                            KeyError,
+                        ) as error:
+                            failed_directory = _result_failure_directory(run_root, previous)
+                            attempt.update(
+                                {
+                                    "status": "failed",
+                                    "run_directory": (
+                                        str(failed_directory)
+                                        if failed_directory is not None
+                                        else None
+                                    ),
+                                    "error_type": type(error).__name__,
+                                    "error": str(error),
+                                }
+                            )
+                        attempt["completed_utc"] = datetime.now(timezone.utc).isoformat()
+                        state["attempts"].append(attempt)
+                        _write_progress(suite_directory, state)
+                        with (suite_directory / "execution.log").open(
+                            "a", encoding="utf-8"
+                        ) as stream:
+                            stream.write(
+                                f"status={attempt['status']} scenario={scenario_id} "
+                                f"strategy={strategy} statcom={statcom_mode} "
+                                f"seed={seed} "
+                                f"run_directory={attempt.get('run_directory')} "
+                                f"error={attempt.get('error', '')}\n"
+                            )
 
     if suite_config.frequency_scenario_config and frequency_config_path is not None:
         _run_frequency_scenario(
@@ -971,6 +1092,8 @@ def run_experiment_suite(
         {
             "scenario": item["scenario"],
             "controller": item["controller"],
+            "strategy": item.get("strategy"),
+            "statcom_mode": item.get("statcom_mode"),
             "seed": item["random_seed"],
             "error_type": item.get("error_type"),
             "error": item.get("error"),
