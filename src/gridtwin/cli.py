@@ -91,7 +91,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     suite = commands.add_parser(
         "experiment-suite",
-        help="run the matched six-scenario EMS research suite",
+        help="run the configured IEEE-33 EMS research suite",
     )
     suite.add_argument("--config", required=True, help="path to the suite YAML manifest")
     suite.add_argument(

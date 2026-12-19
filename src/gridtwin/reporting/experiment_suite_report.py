@@ -88,19 +88,27 @@ def _scenario_description(identifier: str, config: dict[str, Any]) -> str:
         f"priority {item['priority_weight']:g})"
         for item in config.get("loads", [])
     ]
-    generation = [
-        f"{source} {item['capacity_kw']:g} kW at bus {item['bus']}"
-        for source in ("pv", "wind")
-        if (item := config.get(source)) is not None
-    ]
+    generation = []
+    for key in ("pv", "pvs", "wind", "winds"):
+        devices = config.get(key, [])
+        if not isinstance(devices, list):
+            devices = [devices] if devices else []
+        generation.extend(
+            f"{key.rstrip('s')} {item['capacity_kw']:g} kW at bus {item['bus']}"
+            for item in devices
+        )
+    batteries = config.get("batteries", [])
+    if not isinstance(batteries, list):
+        batteries = [batteries] if batteries else []
     battery = config.get("battery")
-    battery_text = (
-        f"{battery['capacity_kwh']:g} kWh at bus {battery['bus']}, "
-        f"SOC {battery['initial_soc']:g} initially "
-        f"({battery['min_soc']:g}–{battery['max_soc']:g})"
-        if battery
-        else "none configured"
-    )
+    if battery:
+        batteries.append(battery)
+    battery_text = ", ".join(
+        f"{item['capacity_kwh']:g} kWh at bus {item['bus']}, "
+        f"SOC {item['initial_soc']:g} initially "
+        f"({item['min_soc']:g}–{item['max_soc']:g})"
+        for item in batteries
+    ) or "none configured"
     ratings = config.get("line_ratings_ka") or []
     valid_rating_count = sum(
         validate_branch_rating_ka(item[1])[0] is not None
@@ -132,11 +140,19 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
     manifest = _read_json(root / "run_manifest.json")
     metrics = _read_json(root / "metrics.json")
     scenario_configs = configuration["scenario_configurations"]
+    input_data_scenarios = configuration.get("input_data_scenarios", {})
+    input_dataset_directory = configuration.get("input_dataset_directory")
 
     scenario_rows = [
         (
             identifier,
-            _scenario_description(identifier, scenario_config),
+            _scenario_description(identifier, scenario_config)
+            + (
+                f" Profiles imported from dataset scenario "
+                f"{input_data_scenarios[identifier]!r}."
+                if identifier in input_data_scenarios
+                else ""
+            ),
             scenario_config.get("min_voltage_pu"),
             scenario_config.get("max_voltage_pu"),
             scenario_config.get("max_line_loading_pct"),
@@ -147,6 +163,7 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
     run_rows = [
         (
             item.get("scenario"),
+            item.get("input_data_scenario"),
             item.get("controller"),
             item.get("strategy"),
             item.get("random_seed"),
@@ -199,6 +216,13 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
         _image(path, path.stem.replace("_", " ").title())
         for path in sorted((root / "plots").glob("*.png"))
     ]
+    profile_source_note = (
+        f"<p>Physical simulations use profiles imported from "
+        f"<code>{html.escape(str(input_dataset_directory))}</code>; the source "
+        "profiles and branch ratings remain synthetic dataset assumptions.</p>"
+        if input_dataset_directory
+        else ""
+    )
     run_images: list[str] = []
     for item in manifest:
         if item.get("status") not in {
@@ -355,6 +379,21 @@ def generate_suite_report(suite_directory: str | Path) -> Path:
         ("Suite fingerprint", summary.get("suite_fingerprint")),
         ("Random seeds", summary.get("seed_values")),
     ]
+    statcom_devices = {
+        (device.get("bus"), device.get("rated_reactive_power_kvar"))
+        for scenario_config in scenario_configs.values()
+        for device in scenario_config.get("statcoms", [])
+    }
+    statcom_note = (
+        "Configured STATCOM(s): "
+        + ", ".join(
+            f"bus {bus}, {rating:g} kvar rated"
+            for bus, rating in sorted(statcom_devices)
+        )
+        + "."
+        if statcom_devices
+        else "No STATCOM is configured."
+    )
 
     body = f"""<!doctype html>
 <html lang="en">
@@ -383,8 +422,11 @@ code {{ overflow-wrap: anywhere; }} footer {{ color: #526371; font-size: .85rem;
 <h1>GridTwin Simulation Experiment Suite</h1>
 <p>Suite <code>{html.escape(summary['suite_id'])}</code> ·
 <span class="status">{html.escape(summary['status'])}</span></p>
-<p>Matched rule-based and optimization EMS runs across six IEEE-33 operating scenarios.
-This report is self-contained and works offline.</p>
+<p>Matched rule-based and optimization EMS runs across
+{summary['scenario_count']} IEEE-33 operating scenarios.
+This report is self-contained and works offline. All suite comparison plots and
+available per-run simulation plots are embedded below.</p>
+{profile_source_note}
 <p>Attempts: {summary['run_count']} · seeds: {_cell(summary['seed_values'])} ·
 completed: {summary['status_counts']['completed']} ·
 infeasible: {summary['status_counts']['infeasible']} ·
@@ -416,8 +458,8 @@ standard deviation are available in <code>suite_summary.json</code> for each met
 </section>
 
 <section><h2>Run execution status</h2>
-{_table(("Scenario", "Controller", "Algorithm", "Seed", "Status", "Runtime (s)",
-         "Run directory", "Failure"), run_rows)}
+{_table(("Scenario", "Input dataset scenario", "Controller", "Algorithm", "Seed",
+         "Status", "Runtime (s)", "Run directory", "Failure"), run_rows)}
 <h3>Failures and infeasible runs</h3>
 {_table(("Scenario", "Controller", "Seed", "Error type", "Reason", "Artifacts"),
         failure_rows)}
@@ -464,19 +506,20 @@ voltage constraints, and configured thermal constraints are evaluated separately
 <li>The unmodified pandapower case33bw contains placeholder 99999 kA branch ratings.
 Runs without explicit line ratings have no thermal-feasibility assessment; their loading
 percentages are not physical ratings.</li>
-<li>The network-constraints scenario uses explicit 0.15 kA screening limits as a study
-assumption. These are not verified conductor ampacities or a validated benchmark case.</li>
-<li>DER use unity-power-factor defaults except the islanding scenario's grid-forming
-battery, which has a Volt-var inverter. No STATCOM is configured; load reactive demand
-follows configured power factors.</li>
+<li>Configured branch ratings are study assumptions and are not independently validated
+conductor ampacities or a reference benchmark case.</li>
+<li>Loads use configured power factors and DER reactive-control settings. {statcom_note}</li>
 <li>The islanding case disables utility exchange in EMS dispatch but the IEEE-33 AC
 solver does not model islanded slack-bus reconfiguration; AC results during the outage
 are diagnostic only, not a validated islanded network solution.</li>
+<li>The input dataset records grid availability transitions, not reconnection
+synchronization measurements. Reconnection checks therefore use assumed differences
+of 0.01 p.u. voltage, 1 degree phase angle, and 0.02 Hz frequency.</li>
 <li>AC power flow is steady-state at independent snapshots. It does not provide frequency
 stability, electromagnetic transient, protection, synchronization, or dynamic voltage evidence.</li>
 <li>Frequency response uses a separate reduced-order aggregate model; it is not coupled to
 the IEEE-33 AC network.</li>
-<li>Profiles are deterministic synthetic inputs. Optimizers are heuristic; no MILP,
+<li>Optimizers are heuristic; no MILP,
 global-optimality, statistical-significance, or hardware-performance claim is made.</li>
 </ul>
 </section>

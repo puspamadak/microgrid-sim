@@ -1,0 +1,115 @@
+# Physical model template for results/synthetic-benchmark input profiles.
+# Profile values, initial battery SOC, grid events, and branch ratings are
+# loaded from the selected dataset scenario by the suite runner.
+environment: ieee33
+duration_hours: 1
+timestep_minutes: 1
+random_seed: 20261217
+load_model: constant
+load_base_kw: 1
+profile_start_hour: 0
+grid_import_limit_kw: 1400
+grid_export_limit_kw: 400
+min_voltage_pu: 0.95
+max_voltage_pu: 1.05
+max_line_loading_pct: 100
+optimization_population_size: 12
+optimization_iterations: 20
+optimization_horizon_steps: 1
+optimization_convergence_patience: 5
+optimization_convergence_tolerance: 0.01
+optimization_convergence_min_generations: 10
+optimization_objective_direction: min
+optimization_diversity_tolerance: 1.0e-6
+grid:
+  start_time: "00:00"
+  require_reconnection_measurements: true
+loads:
+  - id: hospital-1
+    bus: 2
+    active_power_kw: 180
+    reactive_power_kvar: 48
+    priority_weight: 12
+  - id: hospital-2
+    bus: 18
+    active_power_kw: 150
+    reactive_power_kvar: 42
+    priority_weight: 12
+  - id: industrial-1
+    bus: 7
+    active_power_kw: 260
+    reactive_power_kvar: 70
+    priority_weight: 7
+  - id: industrial-2
+    bus: 14
+    active_power_kw: 220
+    reactive_power_kvar: 58
+    priority_weight: 6.5
+  - id: industrial-3
+    bus: 21
+    active_power_kw: 190
+    reactive_power_kvar: 52
+    priority_weight: 6
+  - id: commercial-1
+    bus: 24
+    active_power_kw: 140
+    reactive_power_kvar: 38
+    priority_weight: 4.5
+  - id: residential-1
+    bus: 29
+    active_power_kw: 110
+    reactive_power_kvar: 30
+    priority_weight: 2.5
+  - id: residential-2
+    bus: 33
+    active_power_kw: 90
+    reactive_power_kvar: 24
+    priority_weight: 2
+pvs:
+  - id: pv-1
+    bus: 5
+    capacity_kw: 320
+    profile_model: constant
+  - id: pv-2
+    bus: 12
+    capacity_kw: 280
+    profile_model: constant
+winds:
+  - id: wind-1
+    bus: 25
+    capacity_kw: 260
+    profile_model: constant
+  - id: wind-2
+    bus: 32
+    capacity_kw: 220
+    profile_model: constant
+batteries:
+  - id: battery-1
+    bus: 24
+    capacity_kwh: 400
+    max_charge_power_kw: 180
+    max_discharge_power_kw: 180
+    charge_efficiency: 0.95
+    discharge_efficiency: 0.95
+    min_soc: 0.1
+    max_soc: 0.9
+    initial_soc: 0.5
+    grid_forming: true
+  - id: battery-2
+    bus: 30
+    capacity_kwh: 320
+    max_charge_power_kw: 150
+    max_discharge_power_kw: 150
+    charge_efficiency: 0.95
+    discharge_efficiency: 0.95
+    min_soc: 0.1
+    max_soc: 0.9
+    initial_soc: 0.5
+    grid_forming: true
+statcoms:
+  - id: statcom-1
+    bus: 18
+    rated_reactive_power_kvar: 200
+    min_reactive_power_kvar: -150
+    max_reactive_power_kvar: 200
+    mode: volt_var_droop

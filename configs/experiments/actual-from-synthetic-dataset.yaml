@@ -1,0 +1,37 @@
+# Run the physical IEEE-33 simulator against saved scenario input profiles.
+# The resulting outputs are actual GridTwin simulation records; source profiles
+# and assumed branch ratings remain synthetic dataset inputs.
+input_dataset_directory: ../../results/synthetic-benchmark
+output_directory: results/actual-simulation
+runs: 1
+seed_start: 20261217
+controllers:
+  - rule-based
+  - optimization
+optimization_algorithm: pso
+value_of_lost_load_per_kwh: 1.0
+scenarios:
+  - id: ieee33-normal
+    config: scenarios/ieee33-synthetic-inputs.yaml
+    input_data_scenario: normal
+  - id: ieee33-excess-renewable
+    config: scenarios/ieee33-synthetic-inputs.yaml
+    input_data_scenario: excess-renewable
+  - id: ieee33-high-demand
+    config: scenarios/ieee33-synthetic-inputs.yaml
+    input_data_scenario: high-demand
+  - id: ieee33-grid-outage-islanding
+    config: scenarios/ieee33-synthetic-inputs.yaml
+    input_data_scenario: grid-outage-islanding
+  - id: ieee33-battery-depletion
+    config: scenarios/ieee33-synthetic-inputs.yaml
+    input_data_scenario: battery-depletion
+  - id: ieee33-network-constraints
+    config: scenarios/ieee33-synthetic-inputs.yaml
+    input_data_scenario: network-voltage-constraints
+  - id: ieee33-line-overload
+    config: scenarios/ieee33-synthetic-inputs.yaml
+    input_data_scenario: line-overload
+  - id: ieee33-reactive-shortage
+    config: scenarios/ieee33-synthetic-inputs.yaml
+    input_data_scenario: reactive-shortage

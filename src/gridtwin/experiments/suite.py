@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import platform
@@ -24,6 +25,18 @@ from gridtwin.experiments.simulation import run_simulation
 
 SuiteController = Literal["rule-based", "optimization"]
 SuiteAlgorithm = Literal["pso", "ga", "gwo", "fa", "smo-fa", "nsga2"]
+DATASET_SCENARIOS = frozenset(
+    {
+        "normal",
+        "high-demand",
+        "excess-renewable",
+        "grid-outage-islanding",
+        "battery-depletion",
+        "network-voltage-constraints",
+        "line-overload",
+        "reactive-shortage",
+    }
+)
 REQUIRED_SCENARIOS = frozenset(
     {
         "ieee33-normal",
@@ -34,6 +47,10 @@ REQUIRED_SCENARIOS = frozenset(
         "ieee33-network-constraints",
     }
 )
+SUPPORTED_SCENARIOS = REQUIRED_SCENARIOS | {
+    "ieee33-line-overload",
+    "ieee33-reactive-shortage",
+}
 
 
 class SuiteScenario(BaseModel):
@@ -43,6 +60,7 @@ class SuiteScenario(BaseModel):
 
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]*$")
     config: str = Field(min_length=1)
+    input_data_scenario: str | None = None
 
 
 class ExperimentSuiteConfig(BaseModel):
@@ -58,6 +76,7 @@ class ExperimentSuiteConfig(BaseModel):
     output_directory: str = "results/experiment_suite"
     value_of_lost_load_per_kwh: float | None = Field(default=None, ge=0)
     frequency_scenario_config: str | None = None
+    input_dataset_directory: str | None = None
 
     @model_validator(mode="after")
     def validate_manifest(self) -> "ExperimentSuiteConfig":
@@ -65,7 +84,7 @@ class ExperimentSuiteConfig(BaseModel):
         if len(ids) != len(set(ids)):
             raise ValueError("suite scenario ids must be unique")
         missing = REQUIRED_SCENARIOS - set(ids)
-        unexpected = set(ids) - REQUIRED_SCENARIOS
+        unexpected = set(ids) - SUPPORTED_SCENARIOS
         if missing:
             raise ValueError(
                 "suite manifest is missing required scenarios: "
@@ -84,6 +103,27 @@ class ExperimentSuiteConfig(BaseModel):
             )
         if not self.output_directory.strip():
             raise ValueError("suite output_directory must not be empty")
+        input_scenarios = {
+            item.input_data_scenario
+            for item in self.scenarios
+            if item.input_data_scenario is not None
+        }
+        if self.input_dataset_directory is not None:
+            if not self.input_dataset_directory.strip():
+                raise ValueError("input_dataset_directory must not be empty")
+            missing_inputs = [
+                item.id for item in self.scenarios
+                if item.input_data_scenario not in DATASET_SCENARIOS
+            ]
+            if missing_inputs:
+                raise ValueError(
+                    "dataset-backed scenarios require a supported input_data_scenario: "
+                    + ", ".join(sorted(missing_inputs))
+                )
+        elif input_scenarios:
+            raise ValueError(
+                "input_data_scenario requires input_dataset_directory"
+            )
         return self
 
 
@@ -94,6 +134,289 @@ def load_experiment_suite_config(path: str | Path) -> ExperimentSuiteConfig:
     if not isinstance(payload, dict):
         raise ValueError("experiment-suite configuration root must be a YAML mapping")
     return ExperimentSuiteConfig.model_validate(payload)
+
+
+def _read_csv(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        raise FileNotFoundError(f"synthetic dataset input is missing: {path}")
+    with path.open(encoding="utf-8", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def _dataset_bool(value: str, *, field: str, scenario: str, step: int) -> bool:
+    normalized = value.strip().lower()
+    if normalized not in {"true", "false"}:
+        raise ValueError(
+            f"invalid {field} value for {scenario} at step {step}: {value!r}"
+        )
+    return normalized == "true"
+
+
+def _apply_dataset_inputs(
+    config: SimulationConfig,
+    dataset_directory: Path,
+    dataset_scenario: str,
+) -> SimulationConfig:
+    """Apply one scenario's saved synthetic inputs to a physical run config."""
+
+    metadata = json.loads((dataset_directory / "metadata.json").read_text(encoding="utf-8"))
+    configuration = json.loads(
+        (dataset_directory / "configuration.json").read_text(encoding="utf-8")
+    )
+    expected_steps = int(metadata["duration_minutes"]) // int(metadata["timestep_minutes"])
+    if config.time_steps != expected_steps:
+        raise ValueError(
+            f"scenario config has {config.time_steps} steps but dataset has {expected_steps}"
+        )
+    if config.timestep_minutes != int(metadata["timestep_minutes"]):
+        raise ValueError(
+            "scenario timestep does not match the synthetic dataset timestep"
+        )
+    if dataset_scenario not in metadata.get("scenarios", ()):
+        raise ValueError(
+            f"synthetic dataset has no scenario {dataset_scenario!r}"
+        )
+
+    source_rows = [
+        row for row in _read_csv(dataset_directory / "source_availability.csv")
+        if row.get("scenario") == dataset_scenario
+    ]
+    source_rows.sort(key=lambda row: int(row["step"]))
+    steps = config.time_steps
+    if len(source_rows) != steps or [int(row["step"]) for row in source_rows] != list(range(steps)):
+        raise ValueError(
+            f"source availability for {dataset_scenario!r} must contain "
+            f"exactly {steps} ordered steps"
+        )
+
+    source_configuration = {
+        kind: {
+            item["id"]: item
+            for item in configuration.get(kind, [])
+        }
+        for kind in ("pv", "wind")
+    }
+    profile_updates: dict[str, list[dict[str, Any]]] = {}
+    for kind, devices, input_suffix in (
+        ("pv", config.pv_devices, "available_kw"),
+        ("wind", config.wind_devices, "available_kw"),
+    ):
+        dataset_devices = source_configuration[kind]
+        if {device.id for device in devices} != set(dataset_devices):
+            raise ValueError(
+                f"configured {kind} device IDs do not match synthetic input data"
+            )
+        for device in devices:
+            field = f"{device.id}_{input_suffix}"
+            if field not in source_rows[0]:
+                raise ValueError(f"synthetic source data lacks column {field!r}")
+            profile = tuple(float(row[field]) for row in source_rows)
+            input_capacity = float(dataset_devices[device.id]["capacity_kw"])
+            if abs(device.capacity_kw - input_capacity) > 1e-9:
+                raise ValueError(
+                    f"{kind} device {device.id!r} capacity does not match the dataset"
+                )
+            updated = device.model_dump(mode="python")
+            updated["generation_profile_kw"] = profile
+            updated["availability_profile"] = (True,) * steps
+            profile_updates[kind] = profile_updates.get(kind, [])
+            profile_updates[kind].append(updated)
+
+    switching_rows = [
+        row for row in _read_csv(dataset_directory / "load_switching.csv")
+        if row.get("scenario") == dataset_scenario
+    ]
+    requested_rows = [
+        row for row in _read_csv(dataset_directory / "load_results.csv")
+        if row.get("scenario") == dataset_scenario
+        and row.get("controller") == "rule-based"
+        and row.get("statcom") == "off"
+        and not row.get("algorithm")
+    ]
+    dataset_loads = {
+        item["id"]: item for item in configuration.get("loads", [])
+    }
+    if {load.id for load in config.loads} != set(dataset_loads):
+        raise ValueError("configured load IDs do not match synthetic input data")
+    switching_by_key = {
+        (row["load_id"], int(row["step"])): row for row in switching_rows
+    }
+    requested_by_key: dict[tuple[str, int], dict[str, str]] = {}
+    for row in requested_rows:
+        key = (row["load_id"], int(row["step"]))
+        if key in requested_by_key:
+            raise ValueError(
+                f"duplicate requested load input for {dataset_scenario!r}: {key}"
+            )
+        requested_by_key[key] = row
+    updated_loads = []
+    for load in config.loads:
+        input_load = dataset_loads[load.id]
+        if (
+            load.bus != int(input_load["bus"])
+            or abs(load.active_power_kw - float(input_load["kw"])) > 1e-9
+            or abs(
+                load.nominal_reactive_power_kvar - float(input_load["kvar"])
+            ) > 1e-9
+            or abs(load.priority_weight - float(input_load["weight"])) > 1e-9
+        ):
+            raise ValueError(
+                f"configured load {load.id!r} rating, bus, or priority does not match the dataset"
+            )
+        active_profile = []
+        availability = []
+        for step in range(steps):
+            key = (load.id, step)
+            switching = switching_by_key.get(key)
+            requested = requested_by_key.get(key)
+            if switching is None or requested is None:
+                raise ValueError(
+                    f"missing requested load input for {dataset_scenario!r}: {key}"
+                )
+            active_profile.append(float(requested["requested_active_power_kw"]))
+            availability.append(
+                _dataset_bool(
+                    switching["available"],
+                    field="load availability",
+                    scenario=dataset_scenario,
+                    step=step,
+                )
+            )
+        updated = load.model_dump(mode="python")
+        updated["active_power_profile_kw"] = tuple(active_profile)
+        updated["availability_profile"] = tuple(availability)
+        updated_loads.append(updated)
+
+    battery_rows = [
+        row for row in _read_csv(dataset_directory / "battery_initial_socs.csv")
+        if row.get("scenario") == dataset_scenario
+    ]
+    battery_inputs = {row["battery_id"]: row for row in battery_rows}
+    if len(battery_inputs) != len(battery_rows):
+        raise ValueError(f"duplicate battery input for {dataset_scenario!r}")
+    battery_soc = {
+        identifier: float(row["initial_soc"])
+        for identifier, row in battery_inputs.items()
+    }
+    dataset_batteries = {
+        item["id"]: item for item in configuration.get("batteries", [])
+    }
+    updated_batteries = []
+    for battery in config.battery_devices:
+        if battery.id not in battery_soc:
+            raise ValueError(
+                f"synthetic dataset has no initial SOC for battery {battery.id!r}"
+            )
+        input_battery = dataset_batteries.get(battery.id)
+        battery_input = battery_inputs.get(battery.id)
+        if (
+            input_battery is None
+            or battery_input is None
+            or battery.bus != int(input_battery["bus"])
+            or abs(battery.capacity_kwh - float(input_battery["capacity_kwh"])) > 1e-9
+            or abs(
+                battery.capacity_kwh - float(battery_input["capacity_kwh"])
+            ) > 1e-9
+            or abs(
+                battery.max_discharge_power_kw
+                - float(battery_input["max_discharge_power_kw"])
+            ) > 1e-9
+            or abs(
+                battery.max_charge_power_kw
+                - float(battery_input["max_discharge_power_kw"])
+            ) > 1e-9
+        ):
+            raise ValueError(
+                f"configured battery {battery.id!r} ratings or bus do not match "
+                "the dataset's documented battery assumptions"
+            )
+        updated = battery.model_dump(mode="python")
+        updated["initial_soc"] = battery_soc[battery.id]
+        updated_batteries.append(updated)
+    if set(battery_soc) != {battery.id for battery in config.battery_devices}:
+        raise ValueError("configured battery IDs do not match synthetic input data")
+
+    grid_rows = [
+        row for row in _read_csv(dataset_directory / "grid_availability.csv")
+        if row.get("scenario") == dataset_scenario
+    ]
+    grid_rows.sort(key=lambda row: int(row["step"]))
+    if len(grid_rows) != steps or [int(row["step"]) for row in grid_rows] != list(range(steps)):
+        raise ValueError(
+            f"grid availability for {dataset_scenario!r} must contain "
+            f"exactly {steps} ordered steps"
+        )
+    grid_states = tuple(
+        _dataset_bool(
+            row["grid_available"],
+            field="grid availability",
+            scenario=dataset_scenario,
+            step=step,
+        )
+        for step, row in enumerate(grid_rows)
+    )
+    start_hour, start_minute = map(int, config.grid.start_time.split(":"))
+    start_minute_of_day = start_hour * 60 + start_minute
+    grid_events = []
+    for step in range(1, steps):
+        if grid_states[step] == grid_states[step - 1]:
+            continue
+        event_minute = (start_minute_of_day + step * config.timestep_minutes) % 1440
+        event = {
+            "time": f"{event_minute // 60:02d}:{event_minute % 60:02d}",
+            "action": "reconnect" if grid_states[step] else "disconnect",
+        }
+        if grid_states[step]:
+            event.update({
+                "voltage_difference_pu": 0.01,
+                "phase_angle_difference_degree": 1.0,
+                "frequency_difference_hz": 0.02,
+            })
+        grid_events.append(event)
+    grid = config.grid.model_dump(mode="python")
+    grid["available_at_start"] = grid_states[0]
+    grid["events"] = grid_events
+
+    branch_ratings = [
+        row for row in _read_csv(dataset_directory / "branch_ratings.csv")
+        if row.get("valid", "").lower() == "true"
+    ]
+    line_ratings = []
+    for row in branch_ratings:
+        identifier = row["branch_id"].removeprefix("line_")
+        line_ratings.append((int(identifier), float(row["rated_current_ka"])))
+    if not line_ratings:
+        raise ValueError("synthetic dataset contains no valid branch ratings")
+    dataset_grid = configuration.get("grid", {})
+    if (
+        abs(config.effective_grid_import_limit_kw - float(dataset_grid["import_limit_kw"])) > 1e-9
+        or abs(config.effective_grid_export_limit_kw - float(dataset_grid["export_limit_kw"])) > 1e-9
+    ):
+        raise ValueError("configured grid limits do not match the synthetic dataset")
+    dataset_statcom = configuration.get("statcom", {})
+    if (
+        len(config.statcoms) != 1
+        or config.statcoms[0].bus != int(dataset_statcom["bus"])
+        or abs(
+            config.statcoms[0].rated_reactive_power_kvar
+            - float(dataset_statcom["rated_reactive_power_kvar"])
+        ) > 1e-9
+    ):
+        raise ValueError("configured STATCOM does not match the synthetic dataset")
+
+    values = config.model_dump(mode="python")
+    values.update({
+        "pv": None,
+        "pvs": profile_updates.get("pv", []),
+        "wind": None,
+        "winds": profile_updates.get("wind", []),
+        "battery": None,
+        "batteries": updated_batteries,
+        "loads": updated_loads,
+        "grid": grid,
+        "line_ratings_ka": line_ratings,
+    })
+    return SimulationConfig.model_validate(values)
 
 
 def _new_suite_directory(root: Path) -> Path:
@@ -306,7 +629,10 @@ def _aggregate(records: list[dict[str, Any]], attempted_count: int) -> dict[str,
 def _aggregate_suite(attempts: list[dict[str, Any]]) -> dict[str, Any]:
     latest = _latest_attempts(attempts)
     groups: dict[str, dict[str, Any]] = {}
-    for scenario_id in sorted(REQUIRED_SCENARIOS):
+    scenario_ids = sorted(
+        REQUIRED_SCENARIOS | {item["scenario"] for item in latest}
+    )
+    for scenario_id in scenario_ids:
         for controller in ("rule-based", "optimization"):
             group = [
                 item for item in latest
@@ -339,7 +665,7 @@ def _aggregate_suite(attempts: list[dict[str, Any]]) -> dict[str, Any]:
         "schema_version": "gridtwin.experiment-suite.v1",
         "analysis_mode": "matched_quasi_static_ems_suite",
         "status": status,
-        "scenario_count": len(REQUIRED_SCENARIOS),
+        "scenario_count": len(scenario_ids),
         "controller_count": 2,
         "run_count": len(latest),
         "status_counts": status_counts,
@@ -350,7 +676,6 @@ def _aggregate_suite(attempts: list[dict[str, Any]]) -> dict[str, Any]:
             "Frequency response, when included, is a separate reduced-order dynamic model.",
             "Thermal assessment is unavailable for any run without explicit line-rating overrides.",
             "The optimization controller is heuristic; no MILP or global-optimality claim is made.",
-            "Synthetic deterministic profiles do not represent forecast uncertainty.",
         ],
     }
 
@@ -400,6 +725,24 @@ def run_experiment_suite(
     scenario_configs = {
         name: load_config(path) for name, path in scenario_paths.items()
     }
+    scenario_input_map = {
+        item.id: item.input_data_scenario
+        for item in suite_config.scenarios
+        if item.input_data_scenario is not None
+    }
+    input_dataset_directory: Path | None = None
+    if suite_config.input_dataset_directory is not None:
+        input_dataset_directory = Path(suite_config.input_dataset_directory)
+        if not input_dataset_directory.is_absolute():
+            input_dataset_directory = (
+                manifest_path.parent / input_dataset_directory
+            ).resolve()
+        for scenario_id, input_scenario in scenario_input_map.items():
+            scenario_configs[scenario_id] = _apply_dataset_inputs(
+                scenario_configs[scenario_id],
+                input_dataset_directory,
+                input_scenario,
+            )
     seed_values = tuple(
         range(suite_config.seed_start, suite_config.seed_start + suite_config.runs)
     )
@@ -434,6 +777,12 @@ def run_experiment_suite(
             "scenario_config_paths": {
                 name: str(scenario_paths[name]) for name in scenario_configs
             },
+            "input_dataset_directory": (
+                str(input_dataset_directory)
+                if input_dataset_directory is not None
+                else None
+            ),
+            "input_data_scenarios": scenario_input_map,
         }
         _write_json(suite_directory / "configuration.json", config_payload)
         _write_json(
@@ -545,6 +894,7 @@ def run_experiment_suite(
                         "rule-based" if controller == "rule-based"
                         else suite_config.optimization_algorithm
                     ),
+                    "input_data_scenario": scenario_input_map.get(scenario_id),
                     "random_seed": seed,
                     "shared_scenario_fingerprint": fingerprint,
                     "started_utc": datetime.now(timezone.utc).isoformat(),
