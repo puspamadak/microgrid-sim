@@ -413,9 +413,9 @@ def _synthetic_benchmark(args: argparse.Namespace) -> int:
         plot_paths = generate_synthetic_benchmark_plots(directory)
         report_path = generate_synthetic_benchmark_report(directory)
     except (OSError, TypeError, ValueError, ValidationError, yaml.YAMLError, RuntimeError) as error:
-        print(f"Synthetic benchmark failed: {error}")
+        print(f"Benchmark failed: {error}")
         return 2
-    print(f"Synthetic benchmark: {directory}")
+    print(f"Benchmark{directory}")
     print(f"HTML report: {report_path}")
     print(f"Plots: {len(plot_paths)}")
     return 0

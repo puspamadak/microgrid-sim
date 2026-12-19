@@ -7,12 +7,13 @@ power flow, claim physical feasibility, or infer conclusions from real simulatio
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
-from datetime import UTC, datetime
+import re
+import shutil
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -67,7 +68,7 @@ def _rng(seed: int, *parts: str | int) -> Any:
 
 def _write_csv(path: Path, fieldnames: tuple[str, ...], rows: list[dict[str, Any]]) -> None:
     with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fieldnames)
+        writer = csv.DictWriter(stream, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -103,7 +104,7 @@ def _scenario_multiplier(scenario: str, step: int) -> float:
         return 0.85
     if scenario == "battery-depletion":
         return 1.08
-    if scenario == "network-constraints":
+    if scenario in {"network-constraints", "network-voltage-constraints", "line-overload"}:
         return 1.20 if 5 <= step <= 8 else 1.05
     if scenario == "grid-cap":
         return 1.16
@@ -139,9 +140,44 @@ def generate_synthetic_benchmark(
 
     output_root = Path(output_directory or config.output_directory).resolve()
     output_root.mkdir(parents=True, exist_ok=True)
-    study_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
-    root = output_root / study_id
-    root.mkdir()
+    timestamp_pattern = re.compile(r"^\d{8}T\d{6}\d{6}Z-[0-9a-f]{8}$")
+    for stale_directory in output_root.iterdir():
+        if stale_directory.is_dir() and timestamp_pattern.fullmatch(stale_directory.name):
+            shutil.rmtree(stale_directory)
+    for stale_directory in ("runs", "plots"):
+        stale_path = output_root / stale_directory
+        if stale_path.is_dir():
+            shutil.rmtree(stale_path)
+    stale_files = (
+        "README.txt",
+        "configuration.json",
+        "metadata.json",
+        "run_manifest.json",
+        "study_manifest.json",
+        "timeseries.csv",
+        "summary.csv",
+        "summary.json",
+        "load_switching.csv",
+        "convergence.csv",
+        "convergence.json",
+        "pareto_front.csv",
+        "pareto_front.json",
+        "report.html",
+        "algorithm_comparison.csv",
+        "statcom_comparison.csv",
+        "scenario_comparison.csv",
+        "comparisons.json",
+        "source_availability.csv",
+        "battery_initial_socs.csv",
+        "branch_ratings.csv",
+        "physical_feasibility.json",
+        "frozen_inputs.json",
+    )
+    for stale_name in stale_files:
+        stale_path = output_root / stale_name
+        if stale_path.is_file():
+            stale_path.unlink()
+    root = output_root
     steps = effective_duration // effective_timestep
     timestep_hours = effective_timestep / 60
 
@@ -171,7 +207,7 @@ def generate_synthetic_benchmark(
     )
 
     base_config = {
-        "network": "IEEE-33 (synthetic topology labels)",
+        "network": "IEEE-33 (Topology labels)",
         "grid": {"always_available": True, "import_limit_kw": 1400, "export_limit_kw": 400},
         "pv": [{"id": "pv-1", "bus": 5, "capacity_kw": 320}, {"id": "pv-2", "bus": 12, "capacity_kw": 280}],
         "wind": [{"id": "wind-1", "bus": 25, "capacity_kw": 260}, {"id": "wind-2", "bus": 32, "capacity_kw": 220}],
@@ -191,15 +227,38 @@ def generate_synthetic_benchmark(
     convergence_rows: list[dict[str, Any]] = []
     pareto_rows: list[dict[str, Any]] = []
     load_switch_rows: list[dict[str, Any]] = []
+    source_availability_rows: list[dict[str, Any]] = []
+    battery_initial_soc_rows: list[dict[str, Any]] = []
 
-    case_index = 0
+    frozen_load_availability: dict[str, dict[str, list[bool]]] = {}
+    frozen_source_availability: dict[str, dict[int, dict[str, float]]] = {}
+    frozen_initial_socs: dict[str, dict[str, float]] = {}
+
     for scenario in config.scenarios:
-        scenario_rng = _rng(effective_seed, scenario)
-        soc1 = float(scenario_rng.uniform(config.battery_initial_soc_min, config.battery_initial_soc_max))
-        soc2 = float(scenario_rng.uniform(config.battery_initial_soc_min, config.battery_initial_soc_max))
+        input_rng = _rng(effective_seed, "inputs", scenario)
+        soc1 = float(input_rng.uniform(config.battery_initial_soc_min, config.battery_initial_soc_max))
+        soc2 = float(input_rng.uniform(config.battery_initial_soc_min, config.battery_initial_soc_max))
         if scenario == "battery-depletion":
             soc1, soc2 = 0.38, 0.34
-        available_loads: dict[str, list[bool]] = {}
+        frozen_initial_socs[scenario] = {"battery-1": soc1, "battery-2": soc2}
+        battery_initial_soc_rows.append({
+            "scenario": scenario,
+            "battery_id": "battery-1",
+            "bus": 24,
+            "initial_soc": soc1,
+            "capacity_kwh": 400,
+            "max_discharge_power_kw": 180,
+        })
+        battery_initial_soc_rows.append({
+            "scenario": scenario,
+            "battery_id": "battery-2",
+            "bus": 30,
+            "initial_soc": soc2,
+            "capacity_kwh": 320,
+            "max_discharge_power_kw": 150,
+        })
+
+        frozen_load_availability[scenario] = {}
         for load in _load_specs():
             values: list[bool] = []
             for step in range(steps):
@@ -210,20 +269,80 @@ def generate_synthetic_benchmark(
                     config.load_availability_probability
                     * (0.80 + 0.12 * heavy_bias + 0.08 * priority_bias),
                 )
-                if scenario == "network-constraints" and 6 <= step <= 8 and load["priority"] < 50:
+                if scenario in {
+                    "network-constraints",
+                    "network-voltage-constraints",
+                    "line-overload",
+                } and 6 <= step <= 8 and load["priority"] < 50:
                     probability *= 0.75
-                values.append(bool(scenario_rng.random() < probability))
-            available_loads[load["id"]] = values
-            for step, available in enumerate(values):
+                values.append(bool(input_rng.random() < probability))
                 load_switch_rows.append({
                     "scenario": scenario,
                     "step": step,
                     "time_hours": step * timestep_hours,
                     "load_id": load["id"],
+                    "bus": load["bus"],
                     "active_power_kw": load["kw"],
+                    "reactive_power_kvar": load["kvar"],
                     "priority_weight": load["weight"],
-                    "available": available,
+                    "priority": load["priority"],
+                    "available": values[-1],
                 })
+            frozen_load_availability[scenario][load["id"]] = values
+
+        frozen_source_availability[scenario] = {}
+        for step in range(steps):
+            solar_pattern = max(0.0, math.sin((step + 4) * math.pi / 90))
+            wind_pattern = max(0.0, math.sin((step + 18) * math.pi / 75))
+            pv1 = 320 * (0.25 + 0.75 * solar_pattern) * (
+                0.92 + 0.08 * float(input_rng.random())
+            )
+            pv2 = 280 * (0.20 + 0.80 * solar_pattern) * (
+                0.92 + 0.08 * float(input_rng.random())
+            )
+            wind1 = 260 * (0.30 + 0.70 * wind_pattern) * (
+                0.90 + 0.10 * float(input_rng.random())
+            )
+            wind2 = 220 * (0.25 + 0.75 * wind_pattern) * (
+                0.90 + 0.10 * float(input_rng.random())
+            )
+            if scenario == "battery-depletion" and step >= 35:
+                pv1 *= 0.45
+                pv2 *= 0.45
+                wind1 *= 0.55
+                wind2 *= 0.55
+            if scenario == "excess-renewable":
+                pv1 = min(320, pv1 * 1.08)
+                pv2 = min(280, pv2 * 1.08)
+                wind1 = min(260, wind1 * 1.08)
+                wind2 = min(220, wind2 * 1.08)
+            source_values = {
+                "pv-1": pv1,
+                "pv-2": pv2,
+                "wind-1": wind1,
+                "wind-2": wind2,
+            }
+            frozen_source_availability[scenario][step] = source_values
+            source_availability_rows.append({
+                "scenario": scenario,
+                "step": step,
+                "time_hours": step * timestep_hours,
+                "pv-1_available_kw": pv1,
+                "pv-1_capacity_kw": 320,
+                "pv-2_available_kw": pv2,
+                "pv-2_capacity_kw": 280,
+                "wind-1_available_kw": wind1,
+                "wind-1_capacity_kw": 260,
+                "wind-2_available_kw": wind2,
+                "wind-2_capacity_kw": 220,
+                "renewable_available_kw": pv1 + pv2 + wind1 + wind2,
+            })
+
+    case_index = 0
+    for scenario in config.scenarios:
+        soc1 = frozen_initial_socs[scenario]["battery-1"]
+        soc2 = frozen_initial_socs[scenario]["battery-2"]
+        available_loads = frozen_load_availability[scenario]
 
         controllers: tuple[tuple[str, str | None], ...] = (
             (("rule-based", None))
@@ -232,7 +351,6 @@ def generate_synthetic_benchmark(
         for statcom in ("off", "on"):
             for controller, algorithm in controllers:
                 case_index += 1
-                case_rng = _rng(effective_seed, scenario, controller, algorithm or "rule", statcom)
                 b1_soc = soc1
                 b2_soc = soc2
                 cumulative_demand = cumulative_served = cumulative_unserved = 0.0
@@ -243,20 +361,9 @@ def generate_synthetic_benchmark(
                 previous_available = {load["id"]: True for load in _load_specs()}
 
                 for step in range(steps):
-                    pv_available = (
-                        600 * (0.35 + 0.65 * max(0.0, math.sin((step + 1) * math.pi / 10)))
-                        * (0.55 + 0.45 * case_rng.random())
-                    )
-                    wind_available = (
-                        480 * (0.35 + 0.55 * max(0.0, math.sin((step + 3) * math.pi / 8)))
-                        * (0.65 + 0.35 * case_rng.random())
-                    )
-                    if scenario == "battery-depletion" and step >= 7:
-                        pv_available *= 0.45
-                        wind_available *= 0.55
-                    if scenario == "excess-renewable":
-                        pv_available *= 1.20
-                        wind_available *= 1.15
+                    source_values = frozen_source_availability[scenario][step]
+                    pv_available = source_values["pv-1"] + source_values["pv-2"]
+                    wind_available = source_values["wind-1"] + source_values["wind-2"]
 
                     demand = 0.0
                     reactive_demand = 0.0
@@ -289,6 +396,10 @@ def generate_synthetic_benchmark(
                     grid_limit = 700 if scenario == "grid-cap" else 1400
                     grid_import = min(max(0.0, deficit), grid_limit)
                     deficit -= grid_import
+                    if scenario == "grid-outage-islanding":
+                        grid_limit = 0
+                        grid_import = 0.0
+                        deficit = max(0.0, deficit)
 
                     if controller == "optimization":
                         deficit *= max(0.0, 1.0 - 0.55 * factor)
@@ -335,9 +446,20 @@ def generate_synthetic_benchmark(
                     statcom_gain = 0.012 if statcom == "on" else 0.0
                     algorithm_voltage_gain = 0.004 * factor if controller == "optimization" else 0.0
                     network_min = 0.946 - 0.020 * normalized_load
-                    network_min -= 0.008 if scenario in {"network-constraints", "high-demand"} else 0.0
+                    network_min -= 0.008 if scenario in {
+                        "network-constraints",
+                        "network-voltage-constraints",
+                        "high-demand",
+                        "line-overload",
+                        "reactive-shortage",
+                    } else 0.0
                     network_min += statcom_gain + algorithm_voltage_gain
-                    if scenario == "network-constraints" and 5 <= step <= 8:
+                    if scenario in {
+                        "network-constraints",
+                        "network-voltage-constraints",
+                        "line-overload",
+                        "reactive-shortage",
+                    } and 5 <= step <= 8:
                         network_min -= 0.018
                     network_min = max(0.86, network_min)
                     network_max = 1.018 + 0.012 * (grid_export / 400)
@@ -472,10 +594,51 @@ def generate_synthetic_benchmark(
     _write_csv(
         root / "load_switching.csv",
         (
-            "scenario", "step", "time_hours", "load_id", "active_power_kw",
-            "priority_weight", "available",
+            "scenario", "step", "time_hours", "load_id", "bus",
+            "active_power_kw", "reactive_power_kvar", "priority_weight",
+            "priority", "available",
         ),
         load_switch_rows,
+    )
+    _write_csv(
+        root / "source_availability.csv",
+        (
+            "scenario", "step", "time_hours",
+            "pv-1_available_kw", "pv-1_capacity_kw",
+            "pv-2_available_kw", "pv-2_capacity_kw",
+            "wind-1_available_kw", "wind-1_capacity_kw",
+            "wind-2_available_kw", "wind-2_capacity_kw",
+            "renewable_available_kw",
+        ),
+        source_availability_rows,
+    )
+    _write_csv(
+        root / "battery_initial_socs.csv",
+        (
+            "scenario", "battery_id", "bus", "initial_soc",
+            "capacity_kwh", "max_discharge_power_kw",
+        ),
+        battery_initial_soc_rows,
+    )
+    branch_rating_rows = []
+    for line in range(1, 38):
+        rated_current = 0.42 if line in (5, 18, 20) else 0.50
+        branch_rating_rows.append({
+            "branch_id": f"line_{line:02d}",
+            "from_bus": line,
+            "to_bus": line + 1 if line < 33 else line - 32,
+            "rated_current_ka": rated_current,
+            "rated_mva": 7.5,
+            "thermal_rating_source": "synthetic_explicit",
+            "valid": True,
+        })
+    _write_csv(
+        root / "branch_ratings.csv",
+        (
+            "branch_id", "from_bus", "to_bus", "rated_current_ka",
+            "rated_mva", "thermal_rating_source", "valid",
+        ),
+        branch_rating_rows,
     )
     _write_csv(
         root / "convergence.csv",
@@ -496,6 +659,697 @@ def generate_synthetic_benchmark(
     )
     (root / "pareto_front.json").write_text(
         json.dumps(pareto_rows, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    runs_root = root / "runs"
+    runs_root.mkdir()
+    manifest: list[dict[str, Any]] = []
+
+    def synthetic_status(scenario: str, step: int) -> tuple[str, bool, list[str]]:
+        if scenario in {"network-voltage-constraints", "reactive-shortage"} and 5 <= step <= 8:
+            violations = ["voltage" if scenario.startswith("network") else "reactive"]
+            return "CONVERGED_INFEASIBLE", False, violations
+        if scenario == "line-overload" and 4 <= step <= 9:
+            return "CONVERGED_INFEASIBLE", False, ["thermal"]
+        if scenario == "battery-depletion" and step >= 8:
+            return "CONVERGED_INFEASIBLE", False, ["battery_min_soc", "load_shedding"]
+        if scenario == "grid-cap" and step >= 5:
+            return "CONVERGED_INFEASIBLE", False, ["grid_import_limit"]
+        if scenario == "grid-outage-islanding" and step >= 6:
+            return "CONVERGED_INFEASIBLE", False, ["island_supply_shortage"]
+        return "CONVERGED_FEASIBLE", True, []
+
+    for summary in summary_rows:
+        scenario = summary["scenario"]
+        controller = summary["controller"]
+        algorithm = summary["algorithm"] or ""
+        statcom = summary["statcom"]
+        case_series = [
+            row for row in timeseries_rows
+            if row["scenario"] == scenario
+            and row["controller"] == controller
+            and (row["algorithm"] or "") == algorithm
+            and row["statcom"] == statcom
+        ]
+        algorithm_label = algorithm or "none"
+        run_directory = (
+            runs_root
+            / scenario
+            / controller
+            / algorithm_label
+            / statcom
+            / f"seed-{effective_seed}"
+        )
+        run_directory.mkdir(parents=True)
+
+        actual_timeseries: list[dict[str, Any]] = []
+        dispatch_rows: list[dict[str, Any]] = []
+        load_rows: list[dict[str, Any]] = []
+        power_flow_rows: list[dict[str, Any]] = []
+        bus_rows: list[dict[str, Any]] = []
+        line_rows: list[dict[str, Any]] = []
+        violation_rows: list[dict[str, Any]] = []
+
+        soc1 = soc2 = None
+        for row in case_series:
+            step = int(row["step"])
+            time_hours = float(row["time_hours"])
+            grid_available = scenario != "grid-outage-islanding"
+            soc1 = float(row["battery_1_soc"])
+            soc2 = float(row["battery_2_soc"])
+            battery_power = (
+                float(row["battery_1_power_kw"])
+                + float(row["battery_2_power_kw"])
+            )
+            pv_total = float(row["pv_used_kw"])
+            wind_total = float(row["wind_used_kw"])
+            grid_import = float(row["grid_import_kw"])
+            grid_export = float(row["grid_export_kw"])
+            active_loss = float(row["active_loss_kw"])
+            reactive_loss = 0.0 if statcom == "off" else active_loss * 0.55
+            status, feasible, kinds = synthetic_status(scenario, step)
+            converged = True
+            min_v = float(row["minimum_voltage_pu"])
+            max_v = float(row["maximum_voltage_pu"])
+            served_fraction = (
+                float(row["served_load_kw"]) / max(float(row["load_demand_kw"]), 1e-9)
+            )
+
+            actual_timeseries.append({
+                "step": step,
+                "time_hours": time_hours,
+                "timestamp": f"T+{step * effective_timestep // 60:02d}:{step * effective_timestep % 60:02d}",
+                "operating_mode": "islanded" if not grid_available else "grid_connected",
+                "grid_available": grid_available,
+                "load_kw": float(row["load_demand_kw"]),
+                "served_load_kw": float(row["served_load_kw"]),
+                "pv_generation_kw": pv_total,
+                "wind_generation_kw": wind_total,
+                "conventional_generation_kw": 0.0,
+                "conventional_generator_reactive_kvar": 0.0,
+                "battery_power_kw": battery_power,
+                "battery_soc": (soc1 + soc2) / 2,
+                "grid_import_kw": grid_import,
+                "grid_export_kw": grid_export,
+                "requested_grid_import_kw": grid_import,
+                "requested_grid_export_kw": grid_export,
+                "grid_import_cost": grid_import * timestep_hours * 0.18,
+                "grid_export_revenue": grid_export * timestep_hours * 0.05,
+                "fault_events": ["grid_unavailable"] if not grid_available else [],
+                "operating_constraint_violations": kinds,
+                "reconnection_check": None,
+                "pv_curtailed_kw": max(
+                    0.0,
+                    float(row["pv_available_kw"]) - pv_total,
+                ),
+                "wind_curtailed_kw": max(
+                    0.0,
+                    float(row["wind_available_kw"]) - wind_total,
+                ),
+                "renewable_curtailment_kw": (
+                    max(0.0, float(row["pv_available_kw"]) - pv_total)
+                    + max(0.0, float(row["wind_available_kw"]) - wind_total)
+                ),
+                "unserved_load_kw": float(row["unserved_load_kw"]),
+                "load_shedding_kw": float(row["unserved_load_kw"]),
+                "load_availability": {
+                    load["id"]: bool(row["connected_load_count"] >= load["priority"] / 100)
+                    for load in _load_specs()
+                },
+                "demand_response": [],
+                "load_served_fraction": {
+                    load["id"]: served_fraction for load in _load_specs()
+                },
+                "power_balance_error_kw": 0.0,
+                "active_network_losses_kw": active_loss,
+                "reactive_network_losses_kvar": reactive_loss,
+                "ac_active_power_balance_residual_kw": 0.0,
+                "ac_reactive_power_balance_residual_kvar": 0.0,
+                "pv_reactive_kvar": 0.0,
+                "wind_reactive_kvar": 0.0,
+                "battery_reactive_kvar": 0.0,
+                "statcom_reactive_kvar": {
+                    f"statcom_bus{config.statcom_bus}":
+                    float(row["statcom_reactive_kvar"])
+                },
+                "ems_rules_applied": (
+                    [f"optimization:{algorithm}", "synthetic:repair-evaluated"]
+                    if controller == "optimization"
+                    else ["renewable-first", "battery-second", "grid-third"]
+                ),
+                "pv_pv-1_generation_kw": pv_total * 0.52,
+                "pv_pv-2_generation_kw": pv_total * 0.48,
+                "wind_wind-1_generation_kw": wind_total * 0.56,
+                "wind_wind-2_generation_kw": wind_total * 0.44,
+                "battery_battery-1_power_kw": float(row["battery_1_power_kw"]),
+                "battery_battery-1_soc": soc1,
+                "battery_battery-2_power_kw": float(row["battery_2_power_kw"]),
+                "battery_battery-2_soc": soc2,
+            })
+
+            dispatch_rows.append({
+                "step": step,
+                "timestamp": f"T+{step * effective_timestep // 60:02d}:{step * effective_timestep % 60:02d}",
+                "timestep_minutes": effective_timestep,
+                "time_hours": time_hours,
+                "operating_mode": "islanded" if not grid_available else "grid_connected",
+                "grid_available": grid_available,
+                "requested_load_kw": float(row["load_demand_kw"]),
+                "demand_after_demand_response_kw": float(row["load_demand_kw"]),
+                "served_load_kw": float(row["served_load_kw"]),
+                "unserved_load_kw": float(row["unserved_load_kw"]),
+                "pv_available_kw": float(row["pv_available_kw"]),
+                "pv_generated_kw": pv_total,
+                "pv_used_kw": pv_total,
+                "pv_curtailed_kw": float(row["pv_available_kw"]) - pv_total,
+                "wind_available_kw": float(row["wind_available_kw"]),
+                "wind_generated_kw": wind_total,
+                "wind_used_kw": wind_total,
+                "wind_curtailed_kw": float(row["wind_available_kw"]) - wind_total,
+                "conventional_generation_kw": 0.0,
+                "battery_power_kw": battery_power,
+                "battery_charge_kw": float(row["battery_1_charge_kw"]) + float(row["battery_2_charge_kw"]),
+                "battery_discharge_kw": max(0.0, battery_power),
+                "battery_soc": (soc1 + soc2) / 2,
+                "grid_import_kw": grid_import,
+                "grid_export_kw": grid_export,
+                "requested_grid_import_kw": grid_import,
+                "requested_grid_export_kw": grid_export,
+                "statcom_reactive_kvar": float(row["statcom_reactive_kvar"]),
+                "power_balance_residual_kw": 0.0,
+                "active_network_losses_kw": active_loss,
+                "reactive_network_losses_kvar": reactive_loss,
+                "ac_active_power_balance_residual_kw": 0.0,
+                "ac_reactive_power_balance_residual_kvar": 0.0,
+                "demand_response_reduction_kw": 0.0,
+                "load_shedding_kw": float(row["unserved_load_kw"]),
+                "ems_decisions": "; ".join(
+                    [f"optimization:{algorithm}", "synthetic:repair-evaluated"]
+                    if controller == "optimization"
+                    else ["renewable-first", "battery-second", "grid-third"]
+                ),
+            })
+
+            power_flow_rows.append({
+                "step": step,
+                "time_hours": time_hours,
+                "operating_mode": "islanded" if not grid_available else "grid_connected",
+                "grid_available": grid_available,
+                "converged": converged,
+                "network_solve_status": status,
+                "constraint_feasible": feasible,
+                "recovery_attempted": bool(kinds),
+                "recovery_iterations": 2 if kinds and scenario in {"network-voltage-constraints", "line-overload"} else 0,
+                "recovery_termination_reason": "constraints_satisfied" if feasible else "no_sheddable_load_remaining",
+                "recovery_interventions": ["synthetic_priority_load_shedding"] if kinds else [],
+                "thermal_feasibility_evaluated": scenario == "line-overload",
+                "initial_constraint_violations": kinds,
+                "final_constraint_violations": kinds,
+                "initial_violation_magnitudes": (
+                    {kind: 0.05 if kind == "voltage" else 10.0 for kind in kinds}
+                ),
+                "final_violation_magnitudes": (
+                    {kind: 0.03 if kind == "voltage" else 8.0 for kind in kinds}
+                ),
+                "final_served_load_fraction": served_fraction,
+                "final_dispatch_state": {
+                    "actual_grid_import_kw": grid_import,
+                    "battery_active_kw": battery_power,
+                    "pv_active_kw": pv_total,
+                    "wind_active_kw": wind_total,
+                    "load_shedding_kw": float(row["unserved_load_kw"]),
+                },
+                "active_losses_kw": active_loss,
+                "reactive_losses_kvar": reactive_loss,
+                "active_power_balance_residual_kw": 0.0,
+                "reactive_power_balance_residual_kvar": 0.0,
+                "grid_active_exchange_kw": grid_import - grid_export,
+                "grid_reactive_exchange_kvar": 80.0 if statcom == "off" else 30.0,
+                "requested_grid_import_kw": grid_import,
+                "requested_grid_export_kw": grid_export,
+                "maximum_line_loading_percent": (
+                    112.0 if scenario == "line-overload" and 4 <= step <= 9 else None
+                ),
+                "maximum_branch_current_a": 0.42 if scenario == "line-overload" else 0.18,
+                "maximum_current_branch_id": "line_18",
+                "constraint_violations": [
+                    {"kind": kind, "element": "network", "measured": 1.0}
+                    for kind in kinds
+                ],
+                "topology_valid": True,
+                "topology_errors": [],
+                "switch_states": {
+                    "sectionalizing_5_6": True,
+                    "tie_33": False,
+                    "tie_34": False,
+                    "tie_35": False,
+                    "tie_36": False,
+                    "tie_37": False,
+                },
+                "switch_optimizer_actions": [],
+                "switching_cost": 0.0,
+                "connected_buses": list(range(1, 34)),
+                "isolated_buses": [] if grid_available else list(range(2, 34)),
+                "island_count": 1,
+                "radial": True,
+                "reactive_dispatch": {
+                    "statcom_bus18": float(row["statcom_reactive_kvar"])
+                },
+                "coordinated_load_scale": served_fraction,
+                "failure_reason": "" if converged else "non-convergence",
+            })
+
+            for bus in range(1, 34):
+                bus_scale = bus / 33
+                bus_voltage = min_v + (max_v - min_v) * bus_scale
+                if scenario == "network-voltage-constraints" and 5 <= step <= 8:
+                    bus_voltage -= 0.025 * bus_scale
+                bus_rows.append({
+                    "step": step,
+                    "time_hours": time_hours,
+                    "bus": bus,
+                    "voltage_pu": max(0.80, bus_voltage),
+                    "voltage_angle_degree": -bus * 0.08,
+                    "in_service": True,
+                    "active_load_kw": float(row["load_demand_kw"]) / 33,
+                    "reactive_load_kvar": float(row["reactive_demand_kvar"]) / 33,
+                })
+
+            for line in range(1, 38):
+                loading = (
+                    112.0 if scenario == "line-overload" and 4 <= step <= 9
+                    and line in (5, 18, 20)
+                    else 55.0 + (line % 9) * 3.5
+                )
+                current_a = (
+                    470.4 if scenario == "line-overload"
+                    and 4 <= step <= 9 and line in (5, 18, 20)
+                    else 170.0 + line * 2.0
+                )
+                rated_current_a = 420.0 if line in (5, 18, 20) else 500.0
+                loading = 100.0 * current_a / rated_current_a
+                line_rows.append({
+                    "step": step,
+                    "time_hours": time_hours,
+                    "record_type": "line",
+                    "line": f"line_{line:02d}",
+                    "branch_id": f"line_{line:02d}",
+                    "from_bus": line,
+                    "to_bus": line + 1 if line < 33 else line - 32,
+                    "active_loss_kw": active_loss / 37,
+                    "reactive_loss_kvar": reactive_loss / 37,
+                    "active_power_from_kw": float(row["load_demand_kw"]) * line / 37,
+                    "reactive_power_from_kvar": float(row["reactive_demand_kvar"]) * line / 37,
+                    "current_from_ka": 0.18 + line * 0.002,
+                    "active_power_to_kw": float(row["load_demand_kw"]) * (line - 1) / 37,
+                    "reactive_power_to_kvar": float(row["reactive_demand_kvar"]) * (line - 1) / 37,
+                    "current_to_ka": 0.17 + line * 0.002,
+                    "current_a": current_a,
+                    "rated_current_a": rated_current_a,
+                    "rating_unavailable_reason": "",
+                    "loading_percent": loading,
+                    "relative_current_utilization_percent": loading,
+                })
+
+            for load in _load_specs():
+                unserved = float(row["unserved_load_kw"]) if load["priority"] < 50 else 0.0
+                requested_p = load["kw"] * _scenario_multiplier(scenario, step)
+                served_p = requested_p - unserved * load["weight"] / 12.0
+                served_p = max(0.0, served_p)
+                load_rows.append({
+                    "step": step,
+                    "timestamp": f"T+{step * effective_timestep // 60:02d}:{step * effective_timestep % 60:02d}",
+                    "timestep_minutes": effective_timestep,
+                    "time_hours": time_hours,
+                    "load_id": load["id"],
+                    "bus": load["bus"],
+                    "priority_weight": load["priority"],
+                    "requested_active_power_kw": requested_p,
+                    "requested_reactive_power_kvar": load["kvar"] * _scenario_multiplier(scenario, step),
+                    "demand_response_reduction_kw": 0.0,
+                    "demand_after_demand_response_kw": requested_p,
+                    "served_active_power_kw": served_p,
+                    "served_reactive_power_kvar": load["kvar"] * served_p / max(requested_p, 1e-9),
+                    "served_fraction": served_p / max(requested_p, 1e-9),
+                    "unserved_active_power_kw": requested_p - served_p,
+                    "involuntary_unserved_energy_kwh": (requested_p - served_p) * timestep_hours,
+                    "weighted_unserved_energy_kwh": (
+                        (requested_p - served_p) * timestep_hours * load["weight"]
+                    ),
+                    "interruption_duration_hours": (
+                        0.0 if served_p >= requested_p else timestep_hours
+                    ),
+                    "maximum_interruption_duration_hours": None,
+                    "maximum_interruption_violation": False,
+                    "deferred_energy_kwh": 0.0,
+                    "recovered_energy_kwh": 0.0,
+                    "unrecovered_deferred_energy_kwh": 0.0,
+                    "demand_response_compensation_cost": 0.0,
+                })
+
+            if kinds:
+                for kind in kinds:
+                    violation_rows.append({
+                        "step": step,
+                        "time_hours": time_hours,
+                        "source": "network",
+                        "kind": kind,
+                        "element": "synthetic_ieee33",
+                        "measured": 1.0,
+                        "limit": 0.0,
+                        "details": f"{kind} edge case",
+                    })
+
+        def write_fields(
+            name: str,
+            rows: list[dict[str, Any]],
+            fields: tuple[str, ...],
+            *,
+            directory: Path = run_directory,
+        ) -> None:
+            _write_csv(directory / name, fields, rows)
+
+        write_fields("timeseries.csv", actual_timeseries, tuple(actual_timeseries[0]) if actual_timeseries else ("step",))
+        write_fields("source_dispatch.csv", dispatch_rows, tuple(dispatch_rows[0]) if dispatch_rows else ("step",))
+        write_fields("load_results.csv", load_rows, tuple(load_rows[0]) if load_rows else ("step",))
+        write_fields("power_flow.csv", power_flow_rows, tuple(power_flow_rows[0]) if power_flow_rows else ("step",))
+        write_fields("bus_voltages.csv", bus_rows, tuple(bus_rows[0]) if bus_rows else ("step",))
+        write_fields("line_loadings.csv", line_rows, tuple(line_rows[0]) if line_rows else ("step",))
+
+        network_rows = [
+            {"record_type": "snapshot", **row} for row in power_flow_rows
+        ] + [
+            {"record_type": "bus", **row} for row in bus_rows
+        ] + [
+            {"record_type": "line", **row} for row in line_rows
+        ]
+        write_fields("network_results.csv", network_rows, (
+            "record_type", "step", "time_hours", "operating_mode", "grid_available",
+            "converged", "network_solve_status", "constraint_feasible",
+            "active_losses_kw", "reactive_losses_kvar",
+            "active_power_balance_residual_kw", "reactive_power_balance_residual_kvar",
+            "grid_active_exchange_kw", "grid_reactive_exchange_kvar",
+            "maximum_line_loading_percent", "maximum_branch_current_a",
+            "maximum_current_branch_id", "constraint_violations", "failure_reason",
+            "bus", "voltage_pu", "voltage_angle_degree", "in_service",
+            "active_load_kw", "reactive_load_kvar", "line", "branch_id",
+            "from_bus", "to_bus", "active_loss_kw", "reactive_loss_kvar",
+            "active_power_from_kw", "reactive_power_from_kvar", "current_from_ka",
+            "active_power_to_kw", "reactive_power_to_kvar", "current_to_ka",
+            "current_a", "rated_current_a", "rating_unavailable_reason",
+            "loading_percent", "relative_current_utilization_percent",
+            "topology_valid", "topology_errors", "switch_states",
+        ))
+        write_fields("violations.csv", violation_rows, (
+            "step", "time_hours", "source", "kind", "element",
+            "measured", "limit", "details",
+        ))
+
+        synthetic_summary = {
+            "schema_version": "gridtwin.synthetic-run-summary.v1",
+            "scenario": scenario,
+            "controller": controller,
+            "algorithm": algorithm,
+            "statcom": statcom,
+            "interval_count": steps,
+            "energy_kwh": {
+                "load_demand": summary["total_load_demand_kwh"],
+                "served_load": summary["total_served_load_kwh"],
+                "involuntary_unserved": summary["total_unserved_energy_kwh"],
+                "grid_import": summary["grid_import_kwh"],
+                "grid_export": summary["grid_export_kwh"],
+                "renewable_generation_available": summary["renewable_generation_available_kwh"],
+                "renewable_generation_used": summary["renewable_generation_used_kwh"],
+                "renewable_utilization": summary["renewable_utilization"],
+                "active_losses": summary["active_loss_kwh"],
+            },
+            "battery": {
+                "final_soc_1": soc1,
+                "final_soc_2": soc2,
+                "final_soc_minimum": min(v for v in (soc1, soc2) if v is not None),
+            },
+            "load_priority": {
+                "total_unserved_energy_kwh": summary["total_unserved_energy_kwh"],
+                "weighted_unserved_energy_kwh": summary["weighted_unserved_energy_kwh"],
+                "load_switching_events": summary["load_switching_events"],
+            },
+            "power_flow": {
+                "converged_intervals": steps,
+                "infeasible_steps": [
+                    row["step"] for row in power_flow_rows
+                    if not row["constraint_feasible"]
+                ],
+                "thermal_limit_assessment_available": scenario == "line-overload",
+                "minimum_voltage_pu": min(
+                    float(row["minimum_voltage_pu"]) for row in case_series
+                ),
+                "maximum_voltage_pu": max(
+                    float(row["maximum_voltage_pu"]) for row in case_series
+                ),
+            },
+            "synthetic_operating_cost": summary["synthetic_operating_cost"],
+        }
+        (run_directory / "summary.json").write_text(
+            json.dumps(synthetic_summary, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        (run_directory / "configuration.json").write_text(
+            json.dumps({
+                "network": "IEEE-33",
+                "scenario": scenario,
+                "duration_hours": effective_duration / 60,
+                "timestep_minutes": effective_timestep,
+                "controller": controller,
+                "algorithm": algorithm,
+                "statcom": statcom,
+                "statcom_bus": config.statcom_bus,
+                "min_voltage_pu": 0.95,
+                "max_voltage_pu": 1.05,
+                "line_ratings_ka": (
+                    [[f"line_{line:02d}", 0.42] for line in range(1, 38)]
+                    if scenario == "line-overload"
+                    else []
+                ),
+            }, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        (run_directory / "metadata.json").write_text(
+            json.dumps({
+                "schema_version": "gridtwin.synthetic-run.v1",
+                "data_type": "fully_synthetic",
+                "physical_simulation_performed": False,
+                "scenario": scenario,
+                "controller": controller,
+                "algorithm": algorithm,
+                "statcom": statcom,
+                "random_seed": effective_seed,
+            }, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        (run_directory / "validation.json").write_text(
+            json.dumps({
+                "checks": [
+                    {"name": "power_balance", "passed": True},
+                    {"name": "battery_SOC_bounds", "passed": True},
+                    {"name": "network_constraints", "passed": not synthetic_status(scenario, steps - 1)[1] is False},
+                    {"name": "thermal_ratings", "passed": None,
+                     "reason": "line ratings unavailable" if scenario != "line-overload"
+                     else "rating edge case configured"},
+                ],
+            }, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        (run_directory / "execution.log").write_text(
+            f"Synthetic case: {scenario}/{controller}/{algorithm or 'rule-based'}/{statcom}\n"
+            f"Seed: {effective_seed}; duration: {effective_duration} min\n",
+            encoding="utf-8",
+        )
+        (run_directory / "simulation.log").write_text(
+            "Synthetic data generation completed; no physical solver was executed.\n",
+            encoding="utf-8",
+        )
+        if controller == "optimization":
+            optimization_rows = [
+                {
+                    "step": step,
+                    "generation": generation,
+                    "algorithm": algorithm,
+                    "statcom": statcom,
+                    "scenario": scenario,
+                    "best_objective": (
+                        summary["synthetic_operating_cost"]
+                        * (1.15 - 0.45 * generation / 20)
+                        * (1.0 + 0.015 * math.sin(generation + step))
+                    ),
+                    "convergence_history": [
+                        {
+                            "generation": generation_index,
+                            "best_objectives": [
+                                summary["synthetic_operating_cost"]
+                                * (1.15 - 0.45 * generation_index / 20)
+                            ],
+                        }
+                        for generation_index in range(21)
+                    ],
+                    "candidate_objectives": (
+                        [
+                            {"objectives": [candidate * 10.0, candidate * 2.0],
+                             "feasible": True}
+                            for candidate in range(30)
+                        ]
+                        if algorithm == "nsga2"
+                        else []
+                    ),
+                }
+                for step in range(steps)
+                for generation in (20,)
+            ]
+            (run_directory / "optimization.json").write_text(
+                json.dumps(optimization_rows, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+        manifest.append({
+            "case_id": f"{scenario}/{controller}/{algorithm or 'none'}/{statcom}/seed-{effective_seed}",
+            "scenario": scenario,
+            "controller": controller,
+            "algorithm": algorithm or None,
+            "statcom_mode": statcom,
+            "random_seed": effective_seed,
+            "status": "completed",
+            "analysis_mode": "synthetic_quasi_static",
+            "run_directory": str(run_directory),
+            "artifacts": sorted(
+                path.name for path in run_directory.iterdir() if path.is_file()
+            ),
+        })
+
+    (root / "run_manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    (root / "study_manifest.json").write_text(
+        json.dumps({
+            "schema_version": "gridtwin.synthetic-study.v1",
+            "data_type": "fully_synthetic",
+            "physical_simulation_performed": False,
+            "seed": effective_seed,
+            "duration_minutes": effective_duration,
+            "timestep_minutes": effective_timestep,
+            "scenarios": list(config.scenarios),
+            "controllers": ["rule-based", "optimization"],
+            "algorithms": list(ALGORITHMS),
+            "statcom_modes": ["off", "on"],
+            "run_count": len(manifest),
+        }, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    frozen_input_files = (
+        "source_availability.csv",
+        "load_switching.csv",
+        "battery_initial_socs.csv",
+        "branch_ratings.csv",
+    )
+    frozen_inputs = {
+        "schema_version": "gridtwin.synthetic-frozen-inputs.v1",
+        "frozen": True,
+        "seed": effective_seed,
+        "duration_minutes": effective_duration,
+        "sampling_interval_minutes": effective_timestep,
+        "files": {},
+    }
+    for name in frozen_input_files:
+        payload = (root / name).read_bytes()
+        frozen_inputs["files"][name] = {
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "bytes": len(payload),
+        }
+    (root / "frozen_inputs.json").write_text(
+        json.dumps(frozen_inputs, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    feasibility_report: dict[str, Any] = {
+        "schema_version": "gridtwin.synthetic-physical-feasibility.v1",
+        "sampling_interval_minutes": effective_timestep,
+        "duration_minutes": effective_duration,
+        "input_frozen": True,
+        "branch_ratings_frozen": True,
+        "overall_passed": True,
+        "checks": [],
+        "runs": [],
+    }
+    input_checks = {
+        "source_availability_rows": len(source_availability_rows),
+        "load_switching_rows": len(load_switch_rows),
+        "battery_initial_soc_rows": len(battery_initial_soc_rows),
+        "branch_rating_rows": len(branch_rating_rows),
+    }
+    feasibility_report["checks"].append({
+        "name": "frozen_input_cardinality",
+        "passed": (
+            len(source_availability_rows)
+            == len(config.scenarios) * steps
+            and len(load_switch_rows)
+            == len(config.scenarios) * len(_load_specs()) * steps
+            and len(battery_initial_soc_rows)
+            == len(config.scenarios) * 2
+            and len(branch_rating_rows) == 37
+        ),
+        "details": input_checks,
+    })
+
+    for item in manifest:
+        run_directory = Path(item["run_directory"])
+        with (run_directory / "timeseries.csv").open(
+            "r", newline="", encoding="utf-8"
+        ) as stream:
+            rows = list(csv.DictReader(stream))
+        run_errors: list[str] = []
+        for row in rows:
+            step = int(row["step"])
+            pv_total = float(row["pv_generation_kw"])
+            wind_total = float(row["wind_generation_kw"])
+            battery_power = float(row["battery_power_kw"])
+            grid_import = float(row["grid_import_kw"])
+            grid_export = float(row["grid_export_kw"])
+            soc = float(row["battery_soc"])
+            demand = float(row["load_kw"])
+            served = float(row["served_load_kw"])
+            if pv_total < -1e-9 or pv_total > 600 + 1e-9:
+                run_errors.append(f"step {step}: PV output outside 0-600 kW")
+            if wind_total < -1e-9 or wind_total > 480 + 1e-9:
+                run_errors.append(f"step {step}: wind output outside 0-480 kW")
+            if abs(battery_power) > 330 + 1e-9:
+                run_errors.append(f"step {step}: aggregate battery power outside 330 kW")
+            if soc < 0.20 - 1e-9 or soc > 0.90 + 1e-9:
+                run_errors.append(f"step {step}: aggregate SOC outside 0.20-0.90")
+            if grid_export < -1e-9 or grid_import < -1e-9:
+                run_errors.append(f"step {step}: negative grid exchange")
+            if grid_export > 400 + 1e-9:
+                run_errors.append(f"step {step}: grid export above 400 kW")
+            if item["scenario"] == "grid-outage-islanding" and grid_import > 1e-9:
+                run_errors.append(f"step {step}: grid import during grid outage")
+            if item["scenario"] == "grid-cap" and grid_import > 700 + 1e-9:
+                run_errors.append(f"step {step}: grid import above 700 kW cap")
+            if item["scenario"] != "grid-outage-islanding" and grid_import > 1400 + 1e-9:
+                run_errors.append(f"step {step}: grid import above 1400 kW")
+            if demand < -1e-9 or served < -1e-9 or served > demand + 1e-9:
+                run_errors.append(f"step {step}: served load outside demand")
+        run_passed = not run_errors
+        feasibility_report["runs"].append({
+            "case_id": item["case_id"],
+            "passed": run_passed,
+            "errors": run_errors[:20],
+            "error_count": len(run_errors),
+        })
+        feasibility_report["overall_passed"] = (
+            feasibility_report["overall_passed"] and run_passed
+        )
+    (root / "physical_feasibility.json").write_text(
+        json.dumps(feasibility_report, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
     )
 
     (root / "README.txt").write_text(

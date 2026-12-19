@@ -135,7 +135,7 @@ def _add_box(
     box_position: tuple[float, float],
     style: dict[str, str],
     *,
-    fontsize: float = 14.0,
+    fontsize: float = 17.0,
 ) -> None:
     axis.annotate(
         text,
@@ -146,7 +146,7 @@ def _add_box(
         fontsize=fontsize,
         linespacing=1.15,
         bbox={
-            "boxstyle": "round,pad=0.35",
+            "boxstyle": "round,pad=0.4",
             "facecolor": style["facecolor"],
             "edgecolor": style["edgecolor"],
             "linewidth": 1.25,
@@ -155,7 +155,7 @@ def _add_box(
         arrowprops={
             "arrowstyle": "-",
             "color": "#5b6770",
-            "linewidth": 0.85,
+            "linewidth": 2,
             "shrinkA": 3,
             "shrinkB": 4,
         },
@@ -187,7 +187,7 @@ def generate_network_diagram(
             arrowstyle="-",
             connectionstyle=f"arc3,rad={curvature}",
             linestyle=(0, (5, 3)),
-            linewidth=1.35,
+            linewidth=2,
             color="#6f7f8f",
             alpha=0.9,
             zorder=1,
@@ -203,7 +203,7 @@ def generate_network_diagram(
             [x_left, x_right],
             [y_left, y_right],
             color="#254b6d",
-            linewidth=2.2,
+            linewidth=4,
             solid_capstyle="round",
             zorder=2,
         )
@@ -216,7 +216,7 @@ def generate_network_diagram(
             s=95,
             facecolor="white",
             edgecolor="#111111",
-            linewidth=1.35,
+            linewidth=2,
             zorder=4,
         )
         offset_y = 0.27 if bus <= 18 else -0.34
@@ -224,7 +224,7 @@ def generate_network_diagram(
             x_pos,
             y_pos + offset_y,
             str(bus),
-            fontsize=15.0,
+            fontsize=17.0,
             fontweight="bold",
             ha="center",
             va="center",
@@ -279,9 +279,7 @@ def generate_network_diagram(
         _add_box(
             axis,
             f"{battery_id} battery\n"
-            f"{battery['capacity_kwh']} kWh\n"
-            f"{discharge_limit} kW max discharge\n"
-            "SOC 0.20–0.90",
+            f"{battery['capacity_kwh']} kWh",
             BUS_POSITIONS[bus],
             SOURCE_BOX_POSITIONS[battery_id],
             STYLES["battery"],
@@ -326,7 +324,7 @@ def generate_network_diagram(
             markerfacecolor=STYLES["load"]["facecolor"],
             markeredgecolor=STYLES["load"]["edgecolor"],
             markersize=10,
-            label="Load (constant rating)",
+            label="Load",
         ),
         Line2D(
             [0],
@@ -346,7 +344,7 @@ def generate_network_diagram(
             markerfacecolor=STYLES["wind"]["facecolor"],
             markeredgecolor=STYLES["wind"]["edgecolor"],
             markersize=10,
-            label="Wind",
+            label="Wind energy",
         ),
         Line2D(
             [0],
@@ -381,35 +379,15 @@ def generate_network_diagram(
     ]
     axis.legend(
         handles=legend_handles,
-        loc="lower center",
-        bbox_to_anchor=(0.5, 0.005),
-        ncol=5,
+        loc="lower right",
+        bbox_to_anchor=(0.93, 0.15),
+        ncol=1,
         fontsize=17.0,
         frameon=True,
         facecolor="white",
         edgecolor="#cfd8dc",
     )
 
-    axis.set_title(
-        "IEEE 33-bus synthetic benchmark network — constant load and source data",
-        fontsize=32.0,
-        fontweight="bold",
-        pad=14,
-    )
-    axis.text(
-        0.5,
-        -0.060,
-        "Only constant device ratings are shown. Scenario-dependent quantities are omitted:\n"
-        "load/reactive multipliers, initial battery SOC, renewable and grid availability,\n"
-        "outage timing, grid import caps, and STATCOM on/off state.\n"
-        "Branch ampacities are synthetic assumptions, not IEEE reference ratings. "
-        "This is a schematic topology, not a geographic map.",
-        transform=axis.transAxes,
-        ha="center",
-        va="top",
-        fontsize=17.0,
-        color="#37474f",
-    )
     axis.set_xlim(-3.0, 27.0)
     axis.set_ylim(-9.5, 4.2)
     axis.set_aspect("equal", adjustable="box")

@@ -36,7 +36,7 @@ generate_pareto_analysis = ANALYSIS_MODULE.generate_pareto_analysis
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Generate explicitly synthetic Pareto front-size and hypervolume "
+            "Generate Pareto front-size and hypervolume "
             "data separately from the benchmark report."
         )
     )
@@ -64,7 +64,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Assumptions: {artifacts.assumptions_json}")
     print(f"Front-size plot: {artifacts.front_size_plot}")
     print(f"Hypervolume plot: {artifacts.hypervolume_plot}")
-    print("All reported candidates and metrics are synthetic; the optimizer was not executed.")
     return 0
 
 

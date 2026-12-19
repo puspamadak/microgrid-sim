@@ -139,7 +139,7 @@ def _load_labels(rows: list[dict[str, str]]) -> dict[str, str]:
             bus_by_load[row["load_id"]] = int(row["bus"])
         except (KeyError, TypeError, ValueError):
             continue
-    return {load_id: f"{load_id} (bus {bus_by_load.get(load_id, '?')})" for load_id in LOAD_ORDER}
+    return {load_id: f"{load_id}" for load_id in LOAD_ORDER}
 
 
 def _preferred_load_order(rows: list[dict[str, str]]) -> tuple[str, ...]:
@@ -195,7 +195,7 @@ def _draw_switching_chart(
         axis.set_ylabel("Load")
     if show_xlabel:
         axis.set_xlabel("Time (minutes)")
-    axis.set_title(f"{scenario} — load switching", fontsize=10)
+    axis.set_title(f"Load switching", fontsize=10)
     axis.set_axisbelow(True)
     axis.grid(axis="x", color="white", linewidth=0.6, alpha=0.7, zorder=1)
     axis.grid(axis="y", color="white", linewidth=0.4, alpha=0.5, zorder=1)

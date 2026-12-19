@@ -185,10 +185,46 @@ without a physical power-flow simulation:
 
 The command writes seeded time-series and summary CSV/JSON files, load-switch
 records, optimizer convergence records, NSGA-II Pareto candidates, plots, and
-an offline `report.html`. The data contains 2 PV, 2 wind, 2 batteries, an always-
-available grid, 8 weighted loads, six optimizer algorithms, rule-based EMS, and
-STATCOM off/on cases. It is explicitly marked `fully_synthetic`; it does not
-run AC power flow and must not be presented as physical feasibility evidence.
+an offline `report.html`. The data contains 2 PV, 2 wind, 2 batteries, 8
+weighted loads, six optimizer-labelled cases, rule-based EMS, and STATCOM
+off/on cases. Grid availability is scenario-specific. It is explicitly marked
+`fully_synthetic`; it does not run AC power flow and must not be presented as
+physical feasibility evidence. Synthetic output is overwritten in place under
+`results/synthetic-benchmark/`; it is not stored in timestamped run directories.
+
+To replot and compare an existing dataset without rerunning the benchmark:
+
+```sh
+.venv/bin/python scripts/visualize_synthetic_benchmark.py \
+  --dataset-dir results/synthetic-benchmark
+```
+
+The standalone script reads the saved CSV files, writes benchmark-level PNGs
+and a full plot set for every scenario, EMS/optimizer, and STATCOM mode under
+each case's `plots/` directory, and refreshes comparison tables and the offline
+report. Each case includes a network diagram with branch thermal loading and bus
+voltage, plus a current-flow map. It does not regenerate simulation data or
+rerun power flow. Use `--case-id <id>` to render one manifest case while
+debugging instead of rebuilding the full case gallery.
+
+To write only selected plot types for every case, pass their PNG filenames or
+stems with `--plots` (omit `--case-id` to include all manifest cases):
+
+```sh
+.venv/bin/python scripts/visualize_synthetic_benchmark.py \
+  --dataset-dir results/synthetic-benchmark \
+  --plots optimizer_convergence network_branch_loading_map
+```
+
+Only the selected plot files are regenerated; existing unselected plot files
+are left untouched. Comparison tables and the offline report are still refreshed.
+The HTML research report and its `plots/report/` figures use only `normal`,
+`high-demand`, `excess-renewable`, `grid-outage-islanding`, `battery-depletion`,
+`network-voltage-constraints`, `line-overload`, and `reactive-shortage`.
+`grid-cap` and `load-restoration` remain in the raw benchmark but are excluded
+from that report. The report preserves observed outcomes and flags synthetic
+optimizer costs/traces, assumed branch ratings, and unvalidated reactive
+capability rather than changing data to match expected conclusions.
 
 ## Multiple distributed resources and local-first dispatch
 

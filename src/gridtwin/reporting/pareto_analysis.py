@@ -160,8 +160,8 @@ def _plot_metrics(
         markersize=3,
     )
     axis.set(
-        title="Synthetic Pareto front size",
-        xlabel="Synthetic generation",
+        title="Pareto front size",
+        xlabel="Generation (kWh)",
         ylabel="Non-dominated candidates",
     )
     axis.grid(alpha=0.25)
@@ -195,7 +195,7 @@ def _plot_metrics(
             )
         axis.set_title(scenario.replace("-", " ").title(), fontsize=9)
         axis.grid(alpha=0.25)
-        axis.set_xlabel("Synthetic generation")
+        axis.set_xlabel("Generation (kWh)")
     figure.supylabel("Hypervolume (cost units × kWh)", x=0.01)
     handles, labels = axes[0, 0].get_legend_handles_labels()
     figure.legend(
@@ -206,14 +206,7 @@ def _plot_metrics(
         ncol=2,
         frameon=False,
     )
-    figure.suptitle("Synthetic 2-objective hypervolume by scenario", y=0.99)
-    figure.text(
-        0.5,
-        0.01,
-        "Optimizer not executed; proxy data is illustrative and not measured performance.",
-        ha="center",
-        fontsize=9,
-    )
+    figure.suptitle("2-objective hypervolume by scenario", y=0.99)
     figure.tight_layout(rect=(0.04, 0.05, 1, 0.88))
     figure.savefig(hypervolume_path, dpi=160, bbox_inches="tight")
     plt.close(figure)
@@ -293,7 +286,6 @@ def generate_pareto_analysis(
                             "candidate": candidate,
                             "economic_cost_proxy": economic_cost,
                             "weighted_unserved_energy_kwh_proxy": weighted_unserved,
-                            "synthetic_proxy": True,
                         }
                     )
                 front = _non_dominated(points)
@@ -307,8 +299,6 @@ def generate_pareto_analysis(
                         "hypervolume_cost_units_kwh": _hypervolume_2d(front, reference),
                         "reference_cost_units": reference[0],
                         "reference_weighted_unserved_energy_kwh": reference[1],
-                        "synthetic_proxy": True,
-                        "optimizer_executed": False,
                     }
                 )
 

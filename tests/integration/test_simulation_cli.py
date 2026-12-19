@@ -371,7 +371,7 @@ def test_ieee33_smoke_persists_power_flow_and_regenerates_plots(tmp_path: Path) 
     assert (run_directory / "plots" / "power_balance.png").is_file()
 
     plots = generate_simulation_plots(run_directory)
-    assert len(plots) == 26
+    assert len(plots) == 27
     assert all(path.is_file() and path.stat().st_size > 0 for path in plots)
     assert {path.name for path in plots} >= {
         "grid_import_export.png",
@@ -389,6 +389,7 @@ def test_ieee33_smoke_persists_power_flow_and_regenerates_plots(tmp_path: Path) 
         "branch_currents.png",
         "relative_current_utilization.png",
         "network_branch_current_map.png",
+        "network_branch_loading_map.png",
     }
 
 
@@ -411,7 +412,7 @@ def test_failed_power_flow_interval_is_saved_and_plotting_continues(
     assert "forced test failure" in flow_row["failure_reason"]
     assert summary["power_flow"]["failed_intervals"] == [0]
     assert summary["power_flow"]["network_constraints_feasible_on_converged_intervals"] is None
-    assert len(generate_simulation_plots(run_directory)) == 26
+    assert len(generate_simulation_plots(run_directory)) == 27
 
 
 def test_optimizer_algorithm_override_is_executed_and_recorded(tmp_path: Path) -> None:

@@ -1,6 +1,6 @@
 seed: 20261217
 duration_minutes: 60
-timestep_minutes: 5
+timestep_minutes: 1
 output_directory: results/synthetic-benchmark
 grid_always_available: true
 statcom_bus: 18
@@ -15,4 +15,8 @@ scenarios:
   - excess-renewable
   - battery-depletion
   - grid-cap
-  - network-constraints
+  - grid-outage-islanding
+  - network-voltage-constraints
+  - line-overload
+  - reactive-shortage
+  - load-restoration

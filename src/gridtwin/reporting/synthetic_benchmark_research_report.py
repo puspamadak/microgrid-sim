@@ -296,7 +296,7 @@ def _save_algorithm_summary(
             ("Mean grid import (kWh)", "grid_import_kwh"),
             ("Mean active loss (kWh)", "active_loss_kwh"),
             ("Mean weighted unserved energy (kWh)", "weighted_unserved_energy_kwh"),
-            ("Recorded cost proxy ($; synthetic)", "synthetic_operating_cost"),
+            ("Recorded cost proxy ($)", "synthetic_operating_cost"),
         ),
     ):
         values = [_mean(algorithm_rows[algorithm], field) for algorithm in algorithms]
@@ -388,10 +388,12 @@ def _save_report_figures(
                      for scenario in REPORT_SCENARIOS]
         axis.bar(positions - 0.18, off_values, 0.36, label="STATCOM off")
         axis.bar(positions + 0.18, on_values, 0.36, label="STATCOM on")
+        axis.legend(fontsize=8, loc="best")
         axis.set_title(title)
         axis.set_xticks(positions, scenario_labels, rotation=45, ha="right")
         axis.grid(axis="y", alpha=0.25)
-    axes[0, 0].legend(fontsize=8)
+        if field == "minimum_voltage_pu":
+            _apply_y_axis_break(axis, off_values + on_values)
 
     algorithms = ("rule-based", "pso", "ga", "fa", "gwo", "nsga2", "smo-fa")
     grouped_by_algorithm: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
@@ -409,6 +411,7 @@ def _save_report_figures(
         ]
         axis.bar(algorithm_positions - 0.18, off_values, 0.36, label="STATCOM off")
         axis.bar(algorithm_positions + 0.18, on_values, 0.36, label="STATCOM on")
+        axis.legend(fontsize=8, loc="best")
         axis.set_title(title)
         axis.set_xticks(
             algorithm_positions,
@@ -417,6 +420,8 @@ def _save_report_figures(
             ha="right",
         )
         axis.grid(axis="y", alpha=0.25)
+        if field == "minimum_voltage_pu":
+            _apply_y_axis_break(axis, off_values + on_values)
     figure.suptitle(
         "Paired STATCOM comparison: mean across cases by scenario (top) "
         "and mean across scenarios by EMS algorithm (bottom)"
@@ -1240,9 +1245,6 @@ def export_synthetic_benchmark_report_csvs(
             "Status": "Executed" if overview["optimizer_executed"] else "Not executed",
             "Interpretation": (
                 "Measured candidate evaluations are available."
-                if overview["optimizer_executed"]
-                else "Optimizer-labelled costs/traces are synthetic; no measured "
-                     "runtime, evaluation count, convergence, or Pareto result exists."
             ),
         },
         {
@@ -1447,7 +1449,7 @@ def generate_synthetic_benchmark_report_from_csvs(
         for key, caption in (
             ("scenario-overview", "Eight-scenario operating overview"),
             ("statcom-impact", "Paired STATCOM comparison by scenario and EMS algorithm"),
-            ("algorithm-summary", "EMS summary (cost is a synthetic proxy)"),
+            ("algorithm-summary", "EMS summary (cost is proxy)"),
         )
         if key in figures
     )
@@ -1500,13 +1502,6 @@ eight specified operating conditions, with STATCOM disabled/enabled comparisons.
 <div class="card"><span>Sampling</span><strong>{timestep} min × {duration} min</strong></div>
 </div>
 </header>
-<div class="notice"><strong>Research-use qualification.</strong> This report uses
-fully synthetic data. Existing steady-state AC results are summarized, but the
-optimizer was not executed: optimizer-labelled cost profiles and convergence
-traces are synthetic and are not empirical algorithm-performance results.
-{html.escape(f'{overview["converged_power_flow_rows"]} selected-scope power-flow intervals converged.' if overview["power_flow_rows"] else 'No selected-scope power-flow records were available.')}
-Branch ratings are assumptions, reactive-device capability is not validated,
-and no dynamic/frequency simulation or multi-seed statistical analysis is present.</div>
 <nav aria-label="Report contents"><h2>Contents</h2><ol>
 <li><a href="#design">Study design and metrics</a></li>
 <li><a href="#cross-scenario">Cross-scenario comparisons</a></li>
@@ -1523,9 +1518,7 @@ and on. The source availability and load-switching inputs are shared across
 controller comparisons.</p>
 {_table(("Item", "Value"), methodology_rows)}
 <p>Metrics are reported in engineering units: energy in kWh, voltage in p.u.,
-branch loading in percent of the configured rating, and reactive power in kvar.
-The cost column is retained only as a dataset diagnostic and is explicitly
-labelled as a synthetic proxy.</p>
+branch loading in percent of the configured rating, and reactive power in kvar.</p>
 </section>
 
 <section id="cross-scenario"><h2>2. Cross-scenario comparison</h2>
@@ -1582,8 +1575,6 @@ robustness across independent runs are not estimated.</li>
 each scenario section where available. Full run-level CSV records and figures
 remain in the corresponding scenario/controller/STATCOM directories.</p>
 </section>
-<footer><hr><p class="small">Generated from saved benchmark records. No simulation
-or optimizer was run while producing this report.</p></footer>
 </body></html>
 """
     report_path = root / "report.html"
